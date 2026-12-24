@@ -47,7 +47,7 @@ static void draw_stage(void) {
     vita2d_start_drawing();
     vita2d_clear_screen();
     vita2d_pgf_draw_text(g_font, 40, 44, RGBA8(255,255,255,255), 1.4f,
-                         "Couch Commander - CC Updater v01.62");
+                         "Couch Commander - CC Updater v01.63");
     int first = g_stage_n > STAGE_LINES ? g_stage_n - STAGE_LINES : 0;
     for (int i = first; i < g_stage_n; i++) {
         unsigned int col = (i == g_stage_n - 1)
@@ -463,24 +463,84 @@ static void write_result(int ok, const char *stage, int err) {
     sceIoWrite(fd, buf, n);
     sceIoClose(fd);
 }
-/* One full attempt: fresh extract + generated head.bin + promote.
-   op: 0=PromotePkg (VitaShell's op), 1=PromotePkgWithRif. */
-static int try_promote(int op, const char **stage_out) {
-    const char *pkg = "ux0:ptmp/pkg";
-    *stage_out = "helper extract";
-    int r = vpk_extract(UPDATE_VPK_PATH, pkg);
-    if (r < 0) {
-        pkg = DATA_DIR "/update_pkg";
-        r = vpk_extract(UPDATE_VPK_PATH, pkg);
-    }
+/* v01.63: VitaShell/VHBB helper promote, verbatim shape.
+   Every hardware-proven helper self-update (VitaShell
+   VSUPDATER, VHBB VHBBUPDT1, EasyVPK) does exactly this:
+   PAF argp {0x180000,-1,-1,1,-1,-1}, load promoter, Init,
+   SYNC scePromoterUtilityPromotePkgWithRif(staged, 1), Exit,
+   unload promoter, unload PAF. No async PromotePkg in the
+   helper (proven only from a main app installing OTHER
+   titles), no GetState poll needed (sync), no in-place copy
+   before it. PSVitaAlive async variant also exists; sync
+   WithRif is the majority-proven helper path. */
+static int promoter_run_sync_withrif(const char *path) {
+    static uint32_t argp[] = { 0x180000, 0xFFFFFFFF, 0xFFFFFFFF,
+                               1, 0xFFFFFFFF, 0xFFFFFFFF };
+    int result = 0;
+    SceSysmoduleOpt opt;
+    memset(&opt, 0, sizeof(opt));
+    opt.flags = sizeof(opt);
+    opt.result = &result;
+    opt.unused[0] = -1; opt.unused[1] = -1;
+    int r = sceSysmoduleLoadModuleInternalWithArg(
+        SCE_SYSMODULE_INTERNAL_PAF, sizeof(argp), argp, &opt);
+    boot_log("helper ScePaf load 0x%08x", r);
     if (r < 0) return r;
-    *stage_out = "helper head.bin";
-    r = make_head_bin(pkg);
+    r = sceSysmoduleLoadModuleInternal(
+        SCE_SYSMODULE_INTERNAL_PROMOTER_UTIL);
+    boot_log("helper promoter module load 0x%08x", r);
     if (r < 0) return r;
-    *stage_out = op ? "helper promote-rif" : "helper promote";
+    r = scePromoterUtilityInit();
+    boot_log("helper promoter init 0x%08x", r);
+    if (r < 0) return r;
     draw_msg("Installing update - do not close...");
-    r = promoter_run(op, pkg);
-    boot_log("updater try_promote op=%d pkg=%s rc=0x%08x", op, pkg, r);
+    r = scePromoterUtilityPromotePkgWithRif(path, 1);
+    boot_log("helper PromotePkgWithRif(%s,1) sync rc=0x%08x", path, r);
+    int er = scePromoterUtilityExit();
+    boot_log("helper promoter exit 0x%08x", er);
+    sceSysmoduleUnloadModuleInternal(
+        SCE_SYSMODULE_INTERNAL_PROMOTER_UTIL);
+    SceSysmoduleOpt opt2;
+    memset(&opt2, 0, sizeof(opt2));
+    sceSysmoduleUnloadModuleInternalWithArg(
+        SCE_SYSMODULE_INTERNAL_PAF, 0, NULL, &opt2);
+    return r;
+}
+/* Promote the staged new main. Main staged it at
+   ux0:data/cc_pkg (extract + head.bin) before launching us,
+   VitaShell-style; if staging is missing (old main), extract
+   update.vpk there ourselves. Verify TITLE_ID before promote
+   (VitaShell/VHBB helpers all check), verify eboot after. */
+static int try_promote_staged(const char **stage_out) {
+    const char *pkg = "ux0:data/cc_pkg";
+    *stage_out = "helper stage";
+    SceIoStat st;
+    int r = 0;
+    if (sceIoGetstat("ux0:data/cc_pkg/sce_sys/param.sfo", &st) < 0) {
+        boot_log("staged pkg missing - extracting update.vpk");
+        r = vpk_extract(UPDATE_VPK_PATH, pkg);
+        if (r >= 0) { *stage_out = "helper head.bin"; r = make_head_bin(pkg); }
+        if (r < 0) return r;
+    }
+    int sfo_size = 0;
+    unsigned char *sfo = read_file_alloc(
+        "ux0:data/cc_pkg/sce_sys/param.sfo", &sfo_size);
+    char tid[16] = "";
+    if (sfo) sfo_get_string(sfo, sfo_size, "TITLE_ID", tid, sizeof(tid));
+    free(sfo);
+    boot_log("staged TITLE_ID=%s", tid);
+    if (strcmp(tid, "CCMD00001")) return -321;
+    *stage_out = "helper promote-rif";
+    r = promoter_run_sync_withrif(pkg);
+    if (r >= 0) {
+        if (sceIoGetstat("ux0:app/CCMD00001/eboot.bin", &st) < 0
+            || st.st_size <= 0) {
+            boot_log("promote ok but eboot missing!");
+            return -320;
+        }
+        boot_log("promote verified eboot=%lld bytes",
+                 (long long)st.st_size);
+    }
     return r;
 }
 
@@ -619,65 +679,6 @@ static int try_inplace(const char **stage_out) {
     }
     return r;
 }
-/* v01.59: promote ONLY after the main title process is gone.
-   Hardware: main LoadExec'd the helper, so the helper occupied
-   the CCMD00001 slot -- promoter refused over the "running"
-   title 0x80101114 at every escalation including
-   rename+promote (app0: is mounted from ux0:app/CCMD00001, so
-   renaming it out from under the running process cannot clear
-   the running-title registration either). The bubble helper
-   (CCMDUPD01, its own title) therefore polls
-   sceAppMgrGetIdByName("CCMD00001") until it reports
-   not-found, destroying a lingering main title with
-   sceAppMgrDestroyAppByName (VitaShell deleteApp pattern) if
-   it has not exited on its own. Only then does it promote. */
-static int main_title_running(SceUID *pid_out) {
-    SceUID pid = 0;
-    int r = sceAppMgrGetIdByName(&pid, "CCMD00001");
-    if (pid_out) *pid_out = pid;
-    if (r >= 0) return 1;
-    if (r == (int)0x80802012) return 0; /* SCE_APPMGR_ERROR_NOT_FOUND */
-    boot_log("wait main closed: GetIdByName rc=0x%08x", r);
-    return -1; /* unknown: caller treats as closed after delay */
-}
-static void wait_main_closed(void) {
-    /* v01.61: capped and logged. v01.59 waited 8s + destroy +
-       15s + 1s settle = the ~25s hang in Justin's video, then
-       promoted anyway. Main ExitProcess'd right after launching
-       us (PSVitaAlive shape), so it should already be gone;
-       poll 5s, destroy once, poll 5s more, then proceed --
-       in-place from the bubble works even if a stale
-       registration lingers, and every step is on screen. */
-    for (int i = 0; i < 20; i++) { /* up to ~5s */
-        SceUID pid = 0;
-        int run = main_title_running(&pid);
-        if (run == 0) {
-            boot_log("main CCMD00001 closed after %dms", i * 250);
-            return;
-        }
-        if (run < 0) {
-            boot_log("main check unknown - proceeding");
-            return;
-        }
-        if (i % 4 == 0)
-            boot_log("waiting main close... pid=0x%08x t=%ds",
-                     pid, i / 4);
-        sceKernelDelayThread(250 * 1000);
-    }
-    SceUID pid = 0;
-    if (main_title_running(&pid) == 1) {
-        int dr = sceAppMgrDestroyAppByName("CCMD00001");
-        boot_log("DestroyAppByName CCMD00001 rc=0x%08x", dr);
-        for (int i = 0; i < 20; i++) { /* up to ~5s teardown */
-            if (main_title_running(NULL) != 1) {
-                boot_log("main gone after destroy %dms", i * 250);
-                return;
-            }
-            sceKernelDelayThread(250 * 1000);
-        }
-        boot_log("main STILL registered - in-place will bypass");
-    }
-}
 int main(int argc, char *argv[]) {
     /* v01.61: this helper ONLY installs as its own bubble title
        (CCMDUPD01). If an old main LoadExec'd us into the
@@ -691,7 +692,7 @@ int main(int argc, char *argv[]) {
     vita2d_init_advanced(1024 * 1024);
     sceSysmoduleLoadModule(SCE_SYSMODULE_PGF);
     g_font = vita2d_load_default_pgf();
-    boot_log("CC Updater v01.62 boot argc=%d argv1=%s%s", argc,
+    boot_log("CC Updater v01.63 boot argc=%d argv1=%s%s", argc,
              argc > 1 && argv[1] ? argv[1] : "(none)",
              from_main ? " (main slot!)" : " (bubble)");
     if (from_main) {
@@ -714,37 +715,26 @@ int main(int argc, char *argv[]) {
         sceKernelExitProcess(0);
         return 0;
     }
-    /* Bubble title: main is not running (it exited after
-       launching us). Install order v01.61:
-       1. in-place copy over ux0:app/CCMD00001 -- deterministic,
-          no promoter/app.db involved, eboot before param.sfo,
-          backup restored on failure. This is the step that
-          could never work from the main slot.
-       2. plain PromotePkg to sync app.db/LiveArea registration
-          (VitaShell op, async + GetState poll, soft exit --
-          PSVitaAlive rules). Non-fatal if in-place already
-          landed: a 0x80101114 here no longer fails the update.
-       3. only if in-place failed: PromotePkg, then
-          PromotePkgWithRif, as the install itself.
-       Delete+promote and rename+promote escalations are GONE:
-       they destroyed/renamed the installed title and still
-       returned 0x80101114 on hardware. */
-    wait_main_closed();
-    const char *stage = "helper in-place";
-    int r = try_inplace(&stage);
-    if (r >= 0) {
-        boot_log("in-place OK - syncing registration (promote)");
-        const char *st2 = stage;
-        int pr = try_promote(0, &st2);
-        boot_log("promote sync rc=0x%08x (non-fatal)", pr);
-    } else {
-        boot_log("in-place failed rc=0x%08x - trying promote", r);
-        r = try_promote(0, &stage);
-        if (r < 0) {
-            boot_log("promote failed rc=0x%08x - WithRif", r);
-            sceKernelDelayThread(2000 * 1000);
-            r = try_promote(1, &stage);
-        }
+    /* Bubble title. v01.63 pure proven flow (VitaShell /
+       VHBB / EasyVPK / PSVitaAlive research): DestroyOtherApp
+       FIRST (guarantees old main dead before promote -- the
+       missing piece in every 0x80101114 failure; no
+       wait-closed poll, no DestroyAppByName in any proven
+       helper), then sync PromotePkgWithRif of the staged
+       pkg. In-place copy is ONLY a fallback if promote
+       fails -- never before it (v01.61 copy-then-promote
+       hybrid appears in no proven app, and a failing
+       promote-sync could destroy the good in-place install
+       while reporting ok). */
+    {
+        int dr = sceAppMgrDestroyOtherApp();
+        boot_log("DestroyOtherApp rc=0x%08x", dr);
+    }
+    const char *stage = "helper promote-rif";
+    int r = try_promote_staged(&stage);
+    if (r < 0) {
+        boot_log("promote failed rc=0x%08x - in-place fallback", r);
+        r = try_inplace(&stage);
     }
     boot_log("finished stage=%s rc=0x%08x", stage, r);
     write_result(r >= 0, stage, r);
@@ -755,12 +745,16 @@ int main(int argc, char *argv[]) {
        (by-name 0x60000 was proven helper->main; URI fallback)
        and exit immediately. No LoadExec. */
     sceKernelDelayThread((r >= 0 ? 3000 : 6000) * 1000);
-    int lr = sceAppMgrLaunchAppByName(0x60000, "CCMD00001", NULL);
-    boot_log("relaunch main by-name rc=0x%08x", lr);
+    /* Proven helper->main: LaunchAppByUri 0xFFFFF (VitaShell/
+       VHBB/PSVitaAlive both directions), 250ms settle (VHBB),
+       ExitProcess. ByName 0x60000 only as fallback. */
+    sceKernelDelayThread(250 * 1000);
+    int lr = sceAppMgrLaunchAppByUri(
+        0xFFFFF, "psgm:play?titleid=CCMD00001");
+    boot_log("relaunch main by-uri 0xFFFFF rc=0x%08x", lr);
     if (lr < 0) {
-        lr = sceAppMgrLaunchAppByUri(
-            0xFFFFF, "psgm:play?titleid=CCMD00001");
-        boot_log("relaunch main by-uri rc=0x%08x", lr);
+        lr = sceAppMgrLaunchAppByName(0x60000, "CCMD00001", NULL);
+        boot_log("relaunch main by-name rc=0x%08x", lr);
     }
     sceKernelExitProcess(0);
     return 0;

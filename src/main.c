@@ -1,6 +1,6 @@
 #define _GNU_SOURCE
 /*
- * Couch Commander for PS Vita — v01.62
+ * Couch Commander for PS Vita — v01.63
  * Network universal remote: Smart TVs + smart lights over Wi-Fi.
  * (Vita has no IR blaster; this is the no-blaster half of the Android app,
  *  reusing its design, icon, colors, device model and protocol logic.)
@@ -70,9 +70,9 @@
  * (param.sfo APP_VER, "01.19" form). Numeric components are what
  * the update checker compares against the GitHub release tag, so
  * v01.20 / v1.20 / v02.00 all read as newer than 01.19. */
-#define CC_VERSION_STR "01.62"
+#define CC_VERSION_STR "01.63"
 #define CC_VERSION_MAJOR 1
-#define CC_VERSION_MINOR 62
+#define CC_VERSION_MINOR 63
 #define CC_USER_AGENT "CouchCommander-Vita/" CC_VERSION_STR
 /* GitHub repo the update checker polls (releases?per_page=2, so
  * the panel can show the latest AND previous release notes).
@@ -4471,6 +4471,8 @@ static int promoter_run(int op, const char *arg) {
                 if (r < 0) break;
                 sceKernelDelayThread(100 * 1000);
                 waited += 100;
+                if (waited % 5000 == 0)
+                    boot_log("promoter still working %ds", waited/1000);
             }
             boot_log("update install promoter state=%d waited=%dms "
                      "r=0x%08x", state, waited, r);
@@ -4483,10 +4485,12 @@ static int promoter_run(int op, const char *arg) {
                     r = (result == (int)0x80870005) ? 0 : result;
             } else if (r >= 0) r = -200;
         }
+        /* v01.63: soft Exit only, never unload promoter/PAF in
+           main (PSVitaAlive: aggressive unload after promote
+           hangs on device; VitaShell unloads only in its
+           helper, which exits right after). */
         scePromoterUtilityExit();
     }
-    sceSysmoduleUnloadModuleInternal(
-        SCE_SYSMODULE_INTERNAL_PROMOTER_UTIL);
     return r;
 }
 /* Helper-title self-update (v01.36). Hardware v01.34 -> v01.35
@@ -4519,7 +4523,7 @@ static int update_install_worker(SceSize args, void *argp) {
     upd_stage("clear old helper");
     int dr = promoter_run(2, HELPER_TITLEID);
     boot_log("helper delete stale bubble rc=0x%08x", dr);
-    const char *pkg = "ux0:ptmp/helper";
+    const char *pkg = "ux0:data/cc_helper_pkg";
     int r = -1;
     for (int attempt = 0; attempt < 2 && r < 0; attempt++) {
         upd_stage("extract helper");
@@ -4527,7 +4531,7 @@ static int update_install_worker(SceSize args, void *argp) {
         if (r < 0 && attempt == 0) {
             boot_log("helper extract to %s failed 0x%08x, data dir",
                      pkg, r);
-            pkg = DATA_DIR "/helper_pkg";
+            pkg = "ux0:data/cc_helper_pkg2";
             r = vpk_extract("app0:updater.vpk", pkg);
         }
         if (r < 0) break;
@@ -4541,6 +4545,43 @@ static int update_install_worker(SceSize args, void *argp) {
     if (r < 0) {
         g_upd_err = r;
         boot_log("helper install failed err=0x%08x (staged VPK kept)", r);
+        update_finish(UPD_RES_INSTALL_ERROR);
+        return sceKernelExitDeleteThread(0);
+    }
+    /* v01.63 proven flow (VitaShell/VHBB/PSVitaAlive): verify the
+       helper bubble really landed, then fully stage the NEW main
+       (extract + head.bin + TITLE_ID check) BEFORE launching the
+       helper. Helper then only DestroyOtherApp + sync
+       PromotePkgWithRif + relaunch. Staging shallow on ux0:data
+       like every proven app (ux0:data/pkg etc), not ux0:ptmp. */
+    {
+        SceIoStat hst;
+        if (sceIoGetstat("ux0:app/" HELPER_TITLEID "/eboot.bin", &hst) < 0
+            || hst.st_size <= 0) {
+            g_upd_err = -320;
+            boot_log("helper bubble verify FAILED after promote");
+            update_finish(UPD_RES_INSTALL_ERROR);
+            return sceKernelExitDeleteThread(0);
+        }
+        boot_log("helper bubble verified eboot=%lld bytes",
+                 (long long)hst.st_size);
+    }
+    upd_stage("stage update");
+    r = vpk_extract(UPDATE_VPK_PATH, "ux0:data/cc_pkg");
+    if (r >= 0) r = make_head_bin("ux0:data/cc_pkg");
+    if (r >= 0) {
+        int sfo_size = 0;
+        unsigned char *sfo = read_file_alloc(
+            "ux0:data/cc_pkg/sce_sys/param.sfo", &sfo_size);
+        char tid[16] = "";
+        if (sfo) sfo_get_string(sfo, sfo_size, "TITLE_ID", tid, sizeof(tid));
+        free(sfo);
+        if (strcmp(tid, "CCMD00001")) r = -321;
+        boot_log("staged new main TITLE_ID=%s rc=0x%08x", tid, r);
+    }
+    if (r < 0) {
+        g_upd_err = r;
+        boot_log("stage new main failed err=0x%08x (not exiting)", r);
         update_finish(UPD_RES_INSTALL_ERROR);
         return sceKernelExitDeleteThread(0);
     }
@@ -10045,7 +10086,7 @@ static void draw_settings(void) {
     Palette p = pal();
     char subtitle[96];
     snprintf(subtitle, sizeof(subtitle),
-             "Couch Commander for PS Vita v%s - update test", CC_VERSION_STR);
+             "Couch Commander for PS Vita v%s", CC_VERSION_STR);
     draw_header("Settings", subtitle);
     const char *themes[3] = { "OLED true black (Vita 1000)", "LCD dark (Vita 2000)", "Light" };
     char label[192];
