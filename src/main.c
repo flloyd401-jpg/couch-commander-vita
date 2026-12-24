@@ -3300,6 +3300,14 @@ static int https_fetch_mbed(const char *url, const char *accept,
             boot_log("update mbed tls %s via %s failed rc=-0x%04x "
                      "verify=0x%x, next candidate",
                      host, ip, -rc, flags);
+            { const mbedtls_x509_crt *pc = mbedtls_ssl_get_peer_cert(&ssl);
+              if (pc) { char ib[256];
+                mbedtls_x509_dn_gets(ib, sizeof(ib), &pc->issuer);
+                boot_log("update peer issuer=%s valid %04d-%02d-%02d.."
+                         "%04d-%02d-%02d", ib, pc->valid_from.year,
+                         pc->valid_from.mon, pc->valid_from.day,
+                         pc->valid_to.year, pc->valid_to.mon,
+                         pc->valid_to.day); } }
             mbedtls_x509_crt_free(&ca); mbedtls_ssl_free(&ssl);
             mbedtls_ssl_config_free(&conf); mbedtls_ctr_drbg_free(&drbg);
             mbedtls_entropy_free(&entropy);
