@@ -13,7 +13,7 @@ include("${VITASDK}/share/vita.cmake" REQUIRED)
 
 set(VITA_APP_NAME "Couch Commander")
 set(VITA_TITLEID "CCMD00001")
-set(VITA_VERSION "01.23")
+set(VITA_VERSION "01.24")
 
 set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -Wall -Os -ffunction-sections -fdata-sections")
 # Release would append -O3 AFTER -Os, bloating .text past a page boundary

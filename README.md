@@ -5,7 +5,7 @@ The Vita has no IR blaster, so this controls **Smart TVs and smart lights
 over Wi-Fi** — same design, couch-buddy icon, colors, device model and
 protocol logic as the Android app. Native 960×544 layout.
 
-Title ID: `CCMD00001` · Version 01.23 · Config: `ux0:data/couchcommander/config.txt`
+Title ID: `CCMD00001` · Version 01.24 · Config: `ux0:data/couchcommander/config.txt`
 
 ## Install
 
@@ -21,6 +21,12 @@ Works on Vita 1000 (OLED) and 2000 (LCD) / PSTV. Default theme is OLED
 true black; switch to **LCD dark** in Settings on a 2000, or Light.
 
 ## What works in v1
+
+**Roku wake keeps your input (v01.24)** — wake is Home + PowerOn
+only, never a launch/input switch, matching Android v7.13 (which
+removed `launch/tvinput.hdmi1`; Vita never sent it, and its redundant
+second Home is dropped). Confirmation is the power probe:
+`power-mode=PowerOn` plus `active-app` reporting a real app.
 
 **Roku power OFF fixed (v01.23)** — power-on worked in v01.22 but
 turning a Roku off was one fire-and-forget `PowerOff` with no

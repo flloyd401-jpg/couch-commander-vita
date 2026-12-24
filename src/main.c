@@ -4435,9 +4435,12 @@ static void wake_send_round(int idx) {
                      g_wake_stage);
     char buf[512]; int st = 0;
     if (d->platform == PL_ROKU) {
-        /* Always Home + PowerOn + Home, even if the TV claims
+        /* Always Home + PowerOn only, even if the TV claims
            PowerOn: a dark-panel/screensaver Hisense ignores a
-           bare PowerOn but Home wakes the panel. */
+           bare PowerOn but Home wakes the panel. Never launch an
+           input/app here -- waking must not switch the TV to
+           HDMI 1 (Android v7.13 removed launch/tvinput.hdmi1;
+           Vita never sent it, and now matches Home/PowerOn). */
         http_request(d->ip, 8060, "POST", "/keypress/Home", "",
                      buf, sizeof(buf), &st);
         stage_diag(idx, "stage %d: Roku Home -> HTTP %d",
@@ -4446,10 +4449,9 @@ static void wake_send_round(int idx) {
                      buf, sizeof(buf), &st);
         stage_diag(idx, "stage %d: Roku PowerOn -> HTTP %d",
                   g_wake_stage, st);
-        http_request(d->ip, 8060, "POST", "/keypress/Home", "",
-                     buf, sizeof(buf), &st);
-        stage_diag(idx, "stage %d: Roku Home(2) -> HTTP %d",
-                  g_wake_stage, st);
+        /* Wake confirmation is the power probe: power-mode=PowerOn
+           plus /query/active-app reporting a real app (wake_pump /
+           PWR_ON). No launch, no input switch. */
     } else if (platform_is_adb(d->platform)) {
         g_adb_sig_only = 1;
         int ok = adb_connect(idx);
