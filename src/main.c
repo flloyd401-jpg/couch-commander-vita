@@ -1,6 +1,6 @@
 #define _GNU_SOURCE
 /*
- * Couch Commander for PS Vita — v01.49
+ * Couch Commander for PS Vita — v01.50
  * Network universal remote: Smart TVs + smart lights over Wi-Fi.
  * (Vita has no IR blaster; this is the no-blaster half of the Android app,
  *  reusing its design, icon, colors, device model and protocol logic.)
@@ -70,9 +70,9 @@
  * (param.sfo APP_VER, "01.19" form). Numeric components are what
  * the update checker compares against the GitHub release tag, so
  * v01.20 / v1.20 / v02.00 all read as newer than 01.19. */
-#define CC_VERSION_STR "01.49"
+#define CC_VERSION_STR "01.50"
 #define CC_VERSION_MAJOR 1
-#define CC_VERSION_MINOR 49
+#define CC_VERSION_MINOR 50
 #define CC_USER_AGENT "CouchCommander-Vita/" CC_VERSION_STR
 /* GitHub repo the update checker polls (releases?per_page=2, so
  * the panel can show the latest AND previous release notes).
@@ -2750,6 +2750,15 @@ static int g_upd_dialog_open = 0;
 static int g_upd_dialog_mode = UPD_DLG_OPTIONS;
 static int g_upd_url_return = UPD_DLG_OPTIONS; /* mode View URL came from */
 static int g_upd_saved_focus = 0;
+/* After the update dialog opens/closes, swallow input until every
+   button + touch is released (and a short grace passes). Hardware
+   v01.47: Circle/Later on the v01.48 prompt exited to LiveArea --
+   the dismiss press (or a bounce/repeat of it) leaked into the
+   Settings screen underneath, whose bottom row is Exit app, and
+   the Later touch target overlaps that row. Never let the press
+   that dismisses a modal also act on the screen below it. */
+static long long g_input_swallow_until = 0;
+static int g_input_swallow_release = 0;
 static long long g_launch_ms = 0;   /* set in main before the loop */
 static int g_upd_auto_done = 0;     /* auto-check fired (or manual did) */
 static int g_upd_uptodate_shown = 0; /* up-to-date dialog: once per launch */
@@ -4578,6 +4587,8 @@ static void update_check_start(int manual) {
 }
 static void update_dialog_open(int mode) {
     int fresh = !g_upd_dialog_open;
+    if (fresh) { g_input_swallow_release = 1;
+                 g_input_swallow_until = now_ms() + 250; }
     if (fresh) g_upd_saved_focus = g_focus;
     g_upd_dialog_open = 1;
     g_upd_dialog_mode = mode;
@@ -4589,7 +4600,12 @@ static void update_dialog_open(int mode) {
 }
 static void update_dialog_close(void) {
     g_upd_dialog_open = 0;
-    g_focus = g_upd_saved_focus;
+    /* Never restore focus onto Settings' Exit app row (id 6, the
+       bottom row): a stray Cross after dismissing would quit. */
+    g_focus = (g_upd_saved_focus == 6) ? 9 : g_upd_saved_focus;
+    g_input_swallow_release = 1;
+    g_input_swallow_until = now_ms() + 350;
+    boot_log("update dialog closed (Later/Close), focus=%d", g_focus);
 }
 static void update_download_start(void) {
     if (!g_upd_asset_url[0]) {
@@ -8019,10 +8035,10 @@ static void draw_header(const char *title, const char *subtitle) {
             /* Edition badge beside the home title, clear of the
                subtitle pill below and the screen's right edge. */
             int bx = 96 + title_w + 14;
-            int bw = text_w(0.92f, "Vita edition - update test") + 24;
+            int bw = text_w(0.92f, "Vita edition") + 24;
             rrect(bx, 17, bw, 27, 13, p.card);
             rrect_outline(bx, 17, bw, 27, 13, 1, accent(), p.card);
-            text_at(bx + 12, 37, accent(), 0.92f, "Vita edition - update test");
+            text_at(bx + 12, 37, accent(), 0.92f, "Vita edition");
         }
     } else {
         text_at(96, 46, p.ink, 1.7f, title);
@@ -9796,14 +9812,14 @@ static void draw_settings(void) {
     Palette p = pal();
     char subtitle[96];
     snprintf(subtitle, sizeof(subtitle),
-             "Couch Commander for PS Vita v%s - update test", CC_VERSION_STR);
+             "Couch Commander for PS Vita v%s", CC_VERSION_STR);
     draw_header("Settings", subtitle);
     const char *themes[3] = { "OLED true black (Vita 1000)", "LCD dark (Vita 2000)", "Light" };
     char label[192];
     int y = 88, bh = 28, gap = 1;
-    snprintf(label, sizeof(label), "Theme: %s", themes[g_theme]);
+    snprintf(label, sizeof(label), "Theme: %s", themes[clampi(g_theme, 0, 2)]);
     ui_button(180, y, 600, bh, 0, label, 0); y += bh + gap;
-    snprintf(label, sizeof(label), "Accent: %s", ACCENT_NAMES[g_accent]);
+    snprintf(label, sizeof(label), "Accent: %s", ACCENT_NAMES[clampi(g_accent, 0, N_ACCENTS - 1)]);
     ui_button(180, y, 600, bh, 1, label, 0);
     /* accent preview dots inside the accent row */
     for (int i = 0; i < N_ACCENTS; i++)
@@ -9834,7 +9850,7 @@ static void draw_settings(void) {
                  "ADB key: (none yet - tap to create)");
     ui_button(120, y, 720, bh, 7, label, 0); y += bh + gap;
     snprintf(label, sizeof(label), "L/R buttons: %s",
-             LR_MODE_NAMES[g_lr_mode]);
+             LR_MODE_NAMES[clampi(g_lr_mode, 0, 3)]);
     ui_button(180, y, 600, bh, 8, label, 0); y += bh + gap;
     /* GitHub update check: manual row shows last-checked time,
        auto row is the persisted toggle (default on). */
@@ -10071,6 +10087,16 @@ static void lr_action(int dir) {
     else { set_brightness(idx, d->brightness + dir * 10, 0); save_config(); }
 }
 static void handle_input(Input *in) {
+    if (g_input_swallow_release) {
+        if ((in->held & (SCE_CTRL_CROSS | SCE_CTRL_CIRCLE |
+                         SCE_CTRL_SQUARE | SCE_CTRL_TRIANGLE |
+                         SCE_CTRL_UP | SCE_CTRL_DOWN |
+                         SCE_CTRL_LEFT | SCE_CTRL_RIGHT)) ||
+            in->touch_down)
+            return; /* dismiss press still down: eat it */
+        if (now_ms() < g_input_swallow_until) return;
+        g_input_swallow_release = 0;
+    }
     if (g_upd_dialog_open) { update_dialog_input(in); return; }
     /* Brightness slider touch drag: capture on touch-down inside the
        (generous) hit rect, track x live, final send + save on release.
@@ -10296,7 +10322,18 @@ static void handle_input(Input *in) {
                 : "Auto-check off - manual check still works");
         }
         else if (activate == 11) { g_screen = SCR_DIAG; g_focus = 0; }
-        else if (activate == 6) { save_config_now(); sceKernelExitProcess(0); }
+        else if (activate == 6) {
+            /* Two-step: scrolling to the bottom of Settings lands
+               on Exit app; one stray Cross must not quit (the
+               reported Settings-scroll "crash"). */
+            static long long exit_armed_ms = 0;
+            if (exit_armed_ms && now_ms() - exit_armed_ms < 3000) {
+                boot_log("exit app confirmed");
+                save_config_now(); sceKernelExitProcess(0);
+            }
+            exit_armed_ms = now_ms();
+            set_status("Exit app? Press Cross again to exit");
+        }
         break;
     case SCR_DIAG:
         if (back) { g_screen = SCR_SETTINGS; g_focus = 11; }
