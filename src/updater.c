@@ -593,7 +593,7 @@ static int try_inplace(const char **stage_out) {
 }
 int main(int argc, char *argv[]) {
     (void)argc; (void)argv;
-    boot_log("updater helper boot v01.54");
+    boot_log("updater helper boot v01.55");
     vita2d_init_advanced(1024 * 1024);
     sceSysmoduleLoadModule(SCE_SYSMODULE_PGF);
     g_font = vita2d_load_default_pgf();
