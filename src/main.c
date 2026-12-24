@@ -1,6 +1,6 @@
 #define _GNU_SOURCE
 /*
- * Couch Commander for PS Vita — v01.58
+ * Couch Commander for PS Vita — v01.59
  * Network universal remote: Smart TVs + smart lights over Wi-Fi.
  * (Vita has no IR blaster; this is the no-blaster half of the Android app,
  *  reusing its design, icon, colors, device model and protocol logic.)
@@ -70,9 +70,9 @@
  * (param.sfo APP_VER, "01.19" form). Numeric components are what
  * the update checker compares against the GitHub release tag, so
  * v01.20 / v1.20 / v02.00 all read as newer than 01.19. */
-#define CC_VERSION_STR "01.58"
+#define CC_VERSION_STR "01.59"
 #define CC_VERSION_MAJOR 1
-#define CC_VERSION_MINOR 58
+#define CC_VERSION_MINOR 59
 #define CC_USER_AGENT "CouchCommander-Vita/" CC_VERSION_STR
 /* GitHub repo the update checker polls (releases?per_page=2, so
  * the panel can show the latest AND previous release notes).
@@ -4608,6 +4608,22 @@ static int helper_cleanup_worker(SceSize args, void *argp) {
 }
 static int update_start_thread(int downloading);
 static void update_cleanup_start(void) {
+    /* v01.59: swap in a helper SELF staged by an in-place update.
+       The helper could not overwrite updater.self while executing
+       it, so it left updater.self.ccnew; main is not running it
+       now, so the rename is safe. Do this before any update work
+       so the next handoff LoadExecs the new helper. */
+    {
+        SceIoStat sst;
+        if (sceIoGetstat("ux0:app/CCMD00001/updater.self.ccnew",
+                         &sst) >= 0) {
+            sceIoRemove("ux0:app/CCMD00001/updater.self");
+            int sr = sceIoRename(
+                "ux0:app/CCMD00001/updater.self.ccnew",
+                "ux0:app/CCMD00001/updater.self");
+            boot_log("staged updater.self swap rc=0x%08x", sr);
+        }
+    }
     SceIoStat st;
     int has_result =
         sceIoGetstat(DATA_DIR "/update_result.txt", &st) >= 0;
@@ -4853,6 +4869,11 @@ static void update_pump(void) {
                returns an error): URI then by-name, with a settle
                delay before ExitProcess so the shell launch is
                not torn down with us. */
+            /* v01.59: helper in the main slot installs in-place
+               first (promote there is 0x80101114 -- title still
+               running); if that fails it launches the helper
+               bubble and exits this slot, and the bubble waits
+               for CCMD00001 to close before promoting. */
             boot_log("LoadExec app0:updater.self in-place");
             {
                 SceIoStat hst;
