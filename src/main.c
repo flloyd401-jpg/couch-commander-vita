@@ -1,6 +1,6 @@
 #define _GNU_SOURCE
 /*
- * Couch Commander for PS Vita — v01.45
+ * Couch Commander for PS Vita — v01.46
  * Network universal remote: Smart TVs + smart lights over Wi-Fi.
  * (Vita has no IR blaster; this is the no-blaster half of the Android app,
  *  reusing its design, icon, colors, device model and protocol logic.)
@@ -70,9 +70,9 @@
  * (param.sfo APP_VER, "01.19" form). Numeric components are what
  * the update checker compares against the GitHub release tag, so
  * v01.20 / v1.20 / v02.00 all read as newer than 01.19. */
-#define CC_VERSION_STR "01.45"
+#define CC_VERSION_STR "01.46"
 #define CC_VERSION_MAJOR 1
-#define CC_VERSION_MINOR 45
+#define CC_VERSION_MINOR 46
 #define CC_USER_AGENT "CouchCommander-Vita/" CC_VERSION_STR
 /* GitHub repo the update checker polls (releases?per_page=2, so
  * the panel can show the latest AND previous release notes).
@@ -1560,7 +1560,7 @@ static int adb_connect_once(int idx, int attempt) {
              g_adb_fingerprint);
     adb_status("Connecting to %s (ADB)...", d->name);
     if (!g_adb_sig_only) draw_screen();
-    int s = tcp_connect_once(d->ip, ADB_PORT, g_adb_sig_only ? 2200 : 3000); /* wrapper retries whole handshake */
+    int s = tcp_connect_once(d->ip, ADB_PORT, g_adb_sig_only ? 3500 : 3000); /* wrapper retries whole handshake */
     if (s < 0) {
         boot_log("adb tcp failed stage=%d err=0x%08x",
                  g_net_last_stage, g_net_last_err);
@@ -1584,7 +1584,7 @@ static int adb_connect_once(int idx, int attempt) {
         return -1;
     }
     boot_log("adb CNXN sent");
-    long long deadline = now_ms() + (g_adb_sig_only ? 3500 : 60000);
+    long long deadline = now_ms() + (g_adb_sig_only ? 6000 : 60000);
     int auth_rounds = 0, sent_pubkey = 0, sent_sig = 0;
     const char *path = "no-auth";
     while (now_ms() < deadline) {
@@ -1744,7 +1744,7 @@ static int adb_rediscover(int idx, int force) {
     if (!g_local_ip[0] || !g_net_ready) return -1;
     long long now = now_ms();
     if (!force && g_adb_rediscover_ms[idx] &&
-        now - g_adb_rediscover_ms[idx] < 60000) return -1;
+        now - g_adb_rediscover_ms[idx] < 20000) return -1;
     g_adb_rediscover_ms[idx] = now;
     char prefix[48]; copy_str(prefix, sizeof(prefix), g_local_ip);
     char *dot = strrchr(prefix, '.'); if (!dot) return -1; *dot = 0;
@@ -1775,7 +1775,7 @@ static int adb_rediscover(int idx, int force) {
             socks[ns++] = sk;
         }
         int done[64] = {0};
-        long long deadline = now_ms() + 600;
+        long long deadline = now_ms() + 900;
         while (now_ms() < deadline && eid >= 0) {
             SceNetEpollEvent evs[64];
             int n = sceNetEpollWait(eid, evs, 64, 100);
@@ -1786,10 +1786,17 @@ static int adb_rediscover(int idx, int force) {
                     int err = 1; unsigned int el = sizeof(err);
                     sceNetGetsockopt(socks[j], SCE_NET_SOL_SOCKET,
                                      SCE_NET_SO_ERROR, &err, &el);
+                    /* v01.46: pending connects report SO_ERROR=0
+                       on Vita (v01.44 discovery bug) -- require
+                       getpeername success so only truly open
+                       :5555 sockets count as candidates. */
+                    SceNetSockaddrIn pa; unsigned int pl = sizeof(pa);
+                    int peer_ok = sceNetGetpeername(
+                        socks[j], (SceNetSockaddr *)&pa, &pl) >= 0;
                     if ((evs[i].events & SCE_NET_EPOLLOUT) &&
                         !(evs[i].events & (SCE_NET_EPOLLERR |
                                            SCE_NET_EPOLLHUP)) &&
-                        err == 0 && ncand < 8) {
+                        err == 0 && peer_ok && ncand < 8) {
                         copy_str(cand[ncand], 48, ips[j]); ncand++;
                         boot_log("adb rediscover candidate %s:5555 open",
                                  ips[j]);
@@ -1810,7 +1817,9 @@ static int adb_rediscover(int idx, int force) {
     g_adb_sig_only = 1;
     for (int i = 0; i < ncand; i++) {
         copy_str(d->ip, sizeof(d->ip), cand[i]);
-        if (adb_connect_once(idx, 1) == 0) {
+        if (adb_connect_once(idx, 1) == 0 ||
+            (sceKernelDelayThread(700 * 1000),
+             adb_connect_once(idx, 2) == 0)) {
             g_adb_sig_only = was_sig;
             if (strcmp(old_ip, cand[i])) {
                 boot_log("adb rediscover: %s IP %s -> %s (key verified)",
@@ -1851,10 +1860,17 @@ static int adb_connect(int idx) {
     if (g_adb_dev == idx && g_adb_sock >= 0 && adb_socket_alive())
         return 0;
     if (g_adb_sig_only) {
+        /* v01.46: Fire TV No reply persisted on home open. adbd
+           after sleep drops first SYN and answers slowly, so
+           one 2.2s attempt settled amber prematurely. Try saved
+           IP twice (3.5s TCP / 6s handshake each), then
+           rediscovery self-heal, then one more saved-IP try. */
         if (adb_connect_once(idx, 1) == 0) return 0;
-        /* Saved-IP timeout may be DHCP move / dropped first SYN:
-           self-heal before reporting No reply. */
-        return adb_rediscover(idx, 0) == 1 ? 0 : -1;
+        sceKernelDelayThread(800 * 1000);
+        if (adb_connect_once(idx, 2) == 0) return 0;
+        if (adb_rediscover(idx, 0) == 1) return 0;
+        sceKernelDelayThread(800 * 1000);
+        return adb_connect_once(idx, 3) == 0 ? 0 : -1;
     }
     for (int attempt = 1; attempt <= 3; attempt++) {
         if (adb_connect_once(idx, attempt) == 0) return 0;
@@ -4366,15 +4382,29 @@ static int update_install_worker(SceSize args, void *argp) {
     if (fd >= 0) { sceIoWrite(fd, "1\n", 2); sceIoClose(fd); }
     upd_stage("launch helper");
     save_config_now();
-    /* Fully automatic handoff (v01.40, hardware v01.38->v01.39
-       worked but Justin had to click Close at each reopen):
-       launching by URI with flags 0x20000 while this app is still
-       running makes SceShell ask to close it first. Launch by
-       name with the usual 0x60000 flags (LiveArea-off + exit-to)
-       and exit immediately, so no close prompt / LiveArea gate
-       appears. URI launch stays as fallback only. */
-    int lr = sceAppMgrLaunchAppByName(0x60000, HELPER_TITLEID, NULL);
-    boot_log("helper launch by-name rc=0x%08x - exiting", lr);
+    /* Fully automatic handoff (v01.46): hardware Dec 24, the
+       helper->main reopen is now hands-off, but main->helper
+       still showed SceShell's "following application will
+       close / Cancel / OK" dialog. Both used identical by-name
+       0x60000, so the difference is timing/registration: the
+       helper was promoted a split-second earlier and may not
+       be launchable by name yet, so the single attempt failed
+       and the URI fallback (0x20000) produced the close dialog.
+       The helper, by contrast, relaunches a long-registered
+       title. Fix: settle 1s after promote, retry by-name for
+       up to ~10s, flags 0x70000 = LIVEAREA_OFF (0x10000) +
+       DEBUG_CALLBACK (0x20000) + EXIT_TO (0x40000) per current
+       vita-headers SceAppMgrLaunchFlag (0x60000 never included
+       LIVEAREA_OFF). URI stays last-resort only, after all
+       by-name retries, so the dialog path is not taken while
+       registration is merely lagging. */
+    sceKernelDelayThread(1000 * 1000);
+    int lr = -1;
+    for (int i = 0; i < 20 && lr < 0; i++) {
+        lr = sceAppMgrLaunchAppByName(0x70000, HELPER_TITLEID, NULL);
+        boot_log("helper launch by-name try %d rc=0x%08x", i, lr);
+        if (lr < 0) sceKernelDelayThread(500 * 1000);
+    }
     if (lr < 0) {
         lr = sceAppMgrLaunchAppByUri(
             0x20000, "psgm:play?titleid=" HELPER_TITLEID);
@@ -5487,10 +5517,16 @@ static void pwr_finish(int idx, int known, int on, const char *diag) {
                  diag ? diag : "");
         return;
     }
-    /* retry twice with backoff, then amber No reply */
-    if (d->power_retries < 2) {
+    /* retry with backoff, then amber No reply. Fire/Android
+       (ADB) gets up to 5 tries over ~15s: adbd wake latency
+       made it settle No reply on home open while TV was on. */
+    int max_retries = platform_is_adb(d->platform) ? 5 : 2;
+    if (d->power_retries < max_retries) {
         d->power_retries++;
-        d->power_next_try_ms = now_ms() + (d->power_retries == 1 ? 600 : 1200);
+        d->power_next_try_ms = now_ms() +
+            (platform_is_adb(d->platform)
+                 ? 1000 * d->power_retries
+                 : (d->power_retries == 1 ? 600 : 1200));
         pwr_set_state(idx, PWR_CHECKING, diag);
         boot_log("power %s no answer, retry %d [%s]", d->name,
                  d->power_retries, diag ? diag : "");
@@ -5710,21 +5746,27 @@ static void pwr_parse(int idx) {
             if (v) { const char *gt = strchr(v, '>');
                 if (gt) snprintf(ss, sizeof(ss), "%.48s", gt + 1);
                 char *e = strchr(ss, '<'); if (e) *e = 0; }
+            /* v01.46 Justin rule: any network reply = On.
+               Screensaver / Ready / blank active-app still
+               means TV is awake on network, display On (diag
+               notes screensaver). Toggle path still uses
+               roku_probe_sync dark-panel verdict to wake. */
             int blank = !app[0] || ss[0] ||
                 strcasestr(app, "screensaver") ||
                 strcasestr(app, "power saver") ||
                 strcasestr(app, "blank");
-            known = 1; on = !blank;
+            known = 1; on = 1;
             snprintf(diag, sizeof(diag),
                      "Roku %s power-mode=%s active-app=%s%s%s%s",
                      d->ip, s->roku_pm[0] ? s->roku_pm : "PowerOn",
                      app[0] ? app : "(none)",
                      ss[0] ? " screensaver=" : "", ss,
-                     blank ? " (dark panel: wakeable)" : "");
+                     blank ? " (reply = On, screensaver)" : "");
             break;
         }
-        if (strstr(b, "<power-mode>PowerOn")) { known = 1; on = 1; }
-        else if (strstr(b, "<power-mode>")) { known = 1; on = 0; }
+        /* Any device-info reply = On (PowerOn/Ready/Standby
+           all mean network awake; Justin Dec 24). */
+        if (strstr(b, "<power-mode>")) { known = 1; on = 1; }
         if (known) {
             char pm[48] = "";
             const char *p = strstr(b, "<power-mode>");
