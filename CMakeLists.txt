@@ -13,7 +13,7 @@ include("${VITASDK}/share/vita.cmake" REQUIRED)
 
 set(VITA_APP_NAME "Couch Commander")
 set(VITA_TITLEID "CCMD00001")
-set(VITA_VERSION "01.72")
+set(VITA_VERSION "01.73")
 
 set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -Wall -Os -ffunction-sections -fdata-sections -fmerge-all-constants -flto -fno-unwind-tables -fno-asynchronous-unwind-tables -fno-inline-small-functions --param max-inline-insns-single=8")
 # v01.69: -fno-inline-small-functions keeps segment 0 under the

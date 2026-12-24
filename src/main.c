@@ -16,6 +16,10 @@
  * turned the Vita off). LAN-supplied strings are sanitized to
  * printable ASCII before PGF text rendering, socket drains are
  * bounded per frame, and big scan buffers moved off the stack.
+ * v01.73: Google Home scroll fix (hardware: could not scroll to
+ * the bottom of the tab). Focus navigation is list-aware instead
+ * of geometric over visible buttons only, plus touch swipe,
+ * right-stick paging and a scrollbar.
  * identity, signature-first AUTH -- see README Insignia lessons),
  * Govee LAN + cloud (API key in Settings: dynamic/DIY scenes,
  * segmented color), WiZ, Philips Hue, Yeelight, Nanoleaf, LIFX.
@@ -81,9 +85,9 @@
  * (param.sfo APP_VER, "01.19" form). Numeric components are what
  * the update checker compares against the GitHub release tag, so
  * v01.20 / v1.20 / v02.00 all read as newer than 01.19. */
-#define CC_VERSION_STR "01.72"
+#define CC_VERSION_STR "01.73"
 #define CC_VERSION_MAJOR 1
-#define CC_VERSION_MINOR 71
+#define CC_VERSION_MINOR 73
 #define CC_USER_AGENT "CouchCommander-Vita/" CC_VERSION_STR
 /* GitHub repo the update checker polls (releases?per_page=2, so
  * the panel can show the latest AND previous release notes).
@@ -7943,6 +7947,7 @@ typedef struct {
 } GhDev;
 static GhDev g_gh[GH_MAX];
 static int g_ngh = 0, g_gh_scroll = 0;
+static int g_gh_shown = 3; /* cards drawn last frame (v01.73) */
 static char g_gh_note[160] = "";
 static int g_gh_scan_pending = 0; /* v01.67: scan after draw */
 
@@ -10565,6 +10570,55 @@ static int gh_group(const GhDev *d) {
     return d->cat == GH_CAT_HUMID ? 1
            : d->cat == GH_CAT_MATTER ? 2 : 0;
 }
+/* v01.73 scroll fix: Justin could not scroll to the bottom of
+   this tab. Root cause: focus_move() is geometric over the
+   PREVIOUS frame's registered buttons, and only visible cards
+   register buttons -- so D-pad Down from the last visible card
+   had nowhere to go, focus never reached off-screen devices,
+   and the scroll-follow below never fired. Navigation here is
+   list-aware: Down/Up walk device indices (same button column,
+   clamped to what that card has), Up from the first device
+   returns to Scan, Left/Right walk the card's own buttons. */
+static int gh_max_col(int idx) {
+    if (idx < 0 || idx >= g_ngh) return 0;
+    return g_gh[idx].kind == GH_CAST ? 6
+           : g_gh[idx].kind == GH_HUMID ? 1 : 0;
+}
+static void gh_scroll_follow(void) {
+    if (g_focus < 600 || g_ngh == 0) return;
+    int idx = (g_focus - 600) / 10;
+    int shown = g_gh_shown > 0 ? g_gh_shown : 1;
+    if (idx < g_gh_scroll) g_gh_scroll = idx;
+    if (idx >= g_gh_scroll + shown)
+        g_gh_scroll = idx - shown + 1;
+    if (g_gh_scroll > g_ngh - 1) g_gh_scroll = g_ngh - 1;
+    if (g_gh_scroll < 0) g_gh_scroll = 0;
+}
+static void gh_focus_move(int dx, int dy) {
+    if (g_ngh == 0) {
+        g_gh_shown = 0; g_focus = 500; return; }
+    if (g_focus == 500) {
+        if (dy > 0 || dx > 0)
+            g_focus = 600 + g_gh_scroll * 10;
+        return;
+    }
+    if (g_focus < 600) { g_focus = 500; return; }
+    int idx = (g_focus - 600) / 10, col = (g_focus - 600) % 10;
+    if (idx < 0) idx = 0;
+    if (idx >= g_ngh) idx = g_ngh - 1;
+    if (dy) {
+        int nidx = idx + dy;
+        if (nidx < 0) { g_focus = 500; return; }
+        if (nidx >= g_ngh) nidx = g_ngh - 1;
+        int ncol = col > gh_max_col(nidx) ? gh_max_col(nidx) : col;
+        g_focus = 600 + nidx * 10 + ncol;
+    } else if (dx) {
+        int ncol = col + dx;
+        if (ncol >= 0 && ncol <= gh_max_col(idx))
+            g_focus = 600 + idx * 10 + ncol;
+    }
+    gh_scroll_follow();
+}
 static void draw_ghome(void) {
     Palette p = pal();
     draw_header("Google Home",
@@ -10654,11 +10708,22 @@ static void draw_ghome(void) {
         y += card_h + gap;
         shown++;
     }
+    g_gh_shown = shown;
     if (g_ngh > shown) {
-        char s2[64];
-        snprintf(s2, sizeof(s2), "%d-%d of %d  (D-pad scrolls)",
+        char s2[80];
+        snprintf(s2, sizeof(s2),
+                 "%d-%d of %d  (D-pad / swipe scrolls)",
                  g_gh_scroll + 1, g_gh_scroll + shown, g_ngh);
         text_center(SCR_W / 2, SCR_H - 52, p.sub, 0.9f, s2);
+        /* scrollbar: whole list is reachable, thumb shows where */
+        int track_y = 170, track_h = SCR_H - 56 - track_y;
+        int thumb_h = track_h * shown / g_ngh;
+        if (thumb_h < 28) thumb_h = 28;
+        int denom = g_ngh - shown;
+        int thumb_y = track_y + (denom > 0
+            ? (track_h - thumb_h) * g_gh_scroll / denom : 0);
+        rrect(SCR_W - 20, track_y, 6, track_h, 3, p.card2);
+        rrect(SCR_W - 20, thumb_y, 6, thumb_h, 3, accent());
     }
     draw_footer("Cross Select   L/R Volume   Square Rescan   Circle Back");
 }
@@ -12214,7 +12279,51 @@ static void handle_input(Input *in) {
     } else {
         g_slider_dragging = 0;
     }
-    int tap = tapped_id(in);
+    /* v01.73: Google Home touch swipe. A touch starting on the
+       card list is a potential swipe, so its tap is deferred to
+       release: drag up/down scrolls a card per ~98px (focus
+       follows to the first visible card so scroll-follow cannot
+       snap back), a still touch activates the tapped button on
+       release exactly as before. Scan button (above the list)
+       keeps instant tap. */
+    static int gh_dragging = 0, gh_drag_last_y = 0;
+    static int gh_drag_accum = 0, gh_drag_total = 0;
+    static int gh_tap_candidate = -1;
+    int gh_deferred_tap = -1;
+    if (g_screen == SCR_GHOME && g_ngh > 0) {
+        if (in->touch_tapped && in->touch_y >= 160) {
+            gh_dragging = 1;
+            gh_drag_last_y = in->touch_y;
+            gh_drag_accum = 0; gh_drag_total = 0;
+            gh_tap_candidate = tapped_id(in);
+        } else if (gh_dragging && in->touch_down) {
+            int delta = gh_drag_last_y - in->touch_y;
+            gh_drag_last_y = in->touch_y;
+            gh_drag_accum += delta;
+            gh_drag_total += delta < 0 ? -delta : delta;
+            while (gh_drag_accum >= 98) {
+                if (g_gh_scroll < g_ngh - 1) g_gh_scroll++;
+                gh_drag_accum -= 98;
+            }
+            while (gh_drag_accum <= -98) {
+                if (g_gh_scroll > 0) g_gh_scroll--;
+                gh_drag_accum += 98;
+            }
+            if (gh_drag_total > 24)
+                g_focus = 600 + g_gh_scroll * 10;
+        } else if (gh_dragging && in->touch_released) {
+            gh_dragging = 0;
+            if (gh_drag_total <= 24 && gh_tap_candidate >= 0)
+                gh_deferred_tap = gh_tap_candidate;
+            gh_tap_candidate = -1;
+        }
+    } else {
+        gh_dragging = 0; gh_tap_candidate = -1;
+    }
+    int tap = (g_screen == SCR_GHOME && in->touch_tapped &&
+               in->touch_y >= 160 && g_ngh > 0)
+                  ? -1 : tapped_id(in);
+    if (gh_deferred_tap >= 0) tap = gh_deferred_tap;
     if (tap >= 0) g_focus = tap;
     int activate = -1;
     if (in->pressed & SCE_CTRL_CROSS) activate = g_focus;
@@ -12235,6 +12344,8 @@ static void handle_input(Input *in) {
     if (in->lstick_y) dy = in->lstick_y;
     if ((dx || dy) && g_screen == SCR_HOME) home_focus_move(dx, dy);
     else if ((dx || dy) && g_screen == SCR_PAD) pad_focus_move(dx, dy);
+    else if ((dx || dy) && g_screen == SCR_GHOME)
+        gh_focus_move(dx, dy); /* v01.73 list-aware, see above */
     else if (dx && g_screen == SCR_LIGHT && g_focus == SLIDER_ID &&
              sel_valid()) {
         /* Focused slider: D-pad / left stick Left/Right adjusts.
@@ -12255,11 +12366,22 @@ static void handle_input(Input *in) {
                 if (i >= g_scroll + 3) g_scroll = i - 2;
             }
     }
-    if (g_screen == SCR_GHOME && g_focus >= 600) {
-        int idx = (g_focus - 600) / 10;
-        if (idx < g_gh_scroll) g_gh_scroll = idx;
-        if (idx >= g_gh_scroll + 3) g_gh_scroll = idx - 2;
+    /* v01.73: right stick pages the Google Home list a screenful
+       at a time (focus moves with it, clamped to the ends). */
+    if (g_screen == SCR_GHOME && in->rstick_y && g_ngh > 0) {
+        int page = g_gh_shown > 0 ? g_gh_shown : 3;
+        int idx = g_focus >= 600 ? (g_focus - 600) / 10
+                                 : g_gh_scroll;
+        int col = g_focus >= 600 ? (g_focus - 600) % 10 : 0;
+        idx += in->rstick_y * page;
+        if (idx < 0) idx = 0;
+        if (idx >= g_ngh) idx = g_ngh - 1;
+        if (col > gh_max_col(idx)) col = gh_max_col(idx);
+        g_focus = 600 + idx * 10 + col;
+        gh_scroll_follow();
     }
+    if (g_screen == SCR_GHOME && (dx || dy))
+        gh_scroll_follow();
     int back = (in->pressed & SCE_CTRL_CIRCLE) != 0;
 
     switch (g_screen) {
