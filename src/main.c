@@ -72,9 +72,9 @@
  * (param.sfo APP_VER, "01.19" form). Numeric components are what
  * the update checker compares against the GitHub release tag, so
  * v01.20 / v1.20 / v02.00 all read as newer than 01.19. */
-#define CC_VERSION_STR "01.66"
+#define CC_VERSION_STR "01.67"
 #define CC_VERSION_MAJOR 1
-#define CC_VERSION_MINOR 66
+#define CC_VERSION_MINOR 67
 #define CC_USER_AGENT "CouchCommander-Vita/" CC_VERSION_STR
 /* GitHub repo the update checker polls (releases?per_page=2, so
  * the panel can show the latest AND previous release notes).
@@ -114,7 +114,13 @@ static void spin_unlock(volatile int *l) { __sync_lock_release(l); }
  * update worker logs too); never log secrets here. */
 static int g_boot_log_started = 0;
 static void boot_log(const char *fmt, ...) {
-    spin_lock(&g_spin);
+    /* Bounded: a worker dying while holding the log lock must
+       never freeze the UI (v01.67 home-freeze hardening). */
+    int spins = 0;
+    while (__sync_lock_test_and_set(&g_spin, 1)) {
+        if (++spins > 5000) return; /* ~1s: drop this line */
+        sceKernelDelayThread(200);
+    }
     sceIoMkdir("ux0:data", 0777);
     sceIoMkdir(DATA_DIR, 0777);
     int flags = SCE_O_WRONLY | SCE_O_CREAT |
@@ -427,8 +433,13 @@ static void net_init(void) {
     g_net_ready = 1;
 }
 static void net_refresh_ip(void) {
-    g_local_ip[0] = 0;
-    if (!g_net_ready) return;
+    /* v01.67: draw_home called this EVERY frame; sceNetCtl can
+       stall. Cache 5s, keep last known IP on failure. */
+    static long long last_ms = 0;
+    long long t = now_ms();
+    if (last_ms && t - last_ms < 5000) return;
+    last_ms = t;
+    if (!g_net_ready) { g_local_ip[0] = 0; return; }
     SceNetCtlInfo info;
     memset(&info, 0, sizeof(info));
     if (sceNetCtlInetGetInfo(SCE_NETCTL_INFO_GET_IP_ADDRESS, &info) >= 0)
@@ -1025,6 +1036,9 @@ static void set_status(const char *fmt, ...) {
    (No reply) only; the ADB error toast shows only when he actually
    opens the Fire/Android TV pad (full connect, not sig-only). */
 static int g_adb_sig_only = 0; /* probe: never send pubkey/prompt */
+/* v01.67 async power probe (defined with power code below) */
+static volatile int g_adb_probe_busy = 0;
+static SceUID g_adb_probe_thid = 0;
 static void adb_status(const char *fmt, ...) {
     if (g_adb_sig_only) return;
     va_list ap; va_start(ap, fmt);
@@ -1905,6 +1919,15 @@ static int adb_rediscover(int idx, int force) {
 static int adb_connect(int idx) {
     if (g_adb_dev == idx && g_adb_sock >= 0 && adb_socket_alive())
         return 0;
+    /* v01.67: power probe runs on a worker; never race it for
+       the shared ADB state. User-initiated connect during a
+       probe fails fast with a status instead of corrupting. */
+    if (g_adb_probe_busy &&
+        sceKernelGetThreadId() != g_adb_probe_thid) {
+        set_status("Checking %s power - try again in a moment",
+                   g_devs[idx].name);
+        return -1;
+    }
     if (g_adb_sig_only) {
         /* v01.46: Fire TV No reply persisted on home open. adbd
            after sleep drops first SYN and answers slowly, so
@@ -6017,34 +6040,79 @@ static int pwr_port(Device *d) {
 /* Fire/Android signature-only probe: connects with signature only
  * (aborts before public key, so Allow can NEVER appear), then
  * dumpsys. Socket kept for reuse. Never over a live shell/queue. */
+/* v01.67 HOME FREEZE FIX. Hardware Dec 24: home screen froze
+   (photo: Livingroom On, Gameroom/Lucas Off, Google Home pill).
+   Cause: this probe ran SYNCHRONOUSLY in power_pump() on the
+   main thread -- sig-only adb_connect is 4 attempts (3.5s TCP /
+   6s handshake each) + subnet rediscovery + delays, retried up
+   to 8x, and the whole sweep repeats every 30s. With Lucas's
+   Fire TV off/unreachable the UI froze for tens of seconds at
+   a time, over and over. Now: ONE worker thread, main thread
+   only polls the result in power_pump(). State still comes
+   only from the network answer, exactly as before. */
+static volatile int g_adb_probe_done = 0;
+static volatile int g_adb_probe_idx = -1;
+static volatile int g_adb_probe_known = 0, g_adb_probe_on = 0;
+static char g_adb_probe_diag[112] = "";
+static int adb_probe_worker(SceSize args, void *argp) {
+    (void)args; (void)argp;
+    int idx = g_adb_probe_idx;
+    int known = 0, on = 0;
+    char diag[112] = "ADB probe";
+    g_adb_sig_only = 1;
+    int ok = adb_connect(idx);
+    g_adb_sig_only = 0;
+    if (ok < 0) {
+        snprintf(diag, sizeof(diag),
+                 "ADB sig-only connect failed (stage %d err 0x%08x)",
+                 g_net_last_stage, g_net_last_err);
+    } else {
+        char out[2048];
+        if (adb_shell_once(idx, "dumpsys power | grep mWakefulness",
+                           out, sizeof(out)) == 0) {
+            if (strstr(out, "Awake")) {
+                known = 1; on = 1;
+                snprintf(diag, sizeof(diag),
+                         "ADB dumpsys mWakefulness=Awake");
+            } else if (strstr(out, "Asleep") ||
+                       strstr(out, "Dozing")) {
+                known = 1; on = 0;
+                snprintf(diag, sizeof(diag),
+                         "ADB dumpsys mWakefulness=Asleep");
+            } else snprintf(diag, sizeof(diag),
+                            "ADB dumpsys: no mWakefulness");
+        } else snprintf(diag, sizeof(diag), "ADB dumpsys failed");
+    }
+    g_adb_probe_known = known; g_adb_probe_on = on;
+    copy_str(g_adb_probe_diag, sizeof(g_adb_probe_diag), diag);
+    __sync_synchronize();
+    g_adb_probe_done = 1;
+    return sceKernelExitDeleteThread(0);
+}
 static void pwr_probe_adb(int idx) {
-    Device *d = &g_devs[idx];
     if (g_adb_dev == idx && g_adb_sock >= 0 &&
         (g_adb_shell_remote || g_adb_keyq_n > 0)) {
         pwr_finish(idx, 0, 0, "ADB busy (keys queued)");
         return;
     }
-    g_adb_sig_only = 1;
-    int ok = adb_connect(idx);
-    g_adb_sig_only = 0;
-    if (ok < 0) {
-        char diag[112];
-        snprintf(diag, sizeof(diag),
-                 "ADB sig-only connect failed (stage %d err 0x%08x)",
-                 g_net_last_stage, g_net_last_err);
-        pwr_finish(idx, 0, 0, diag);
+    if (g_adb_probe_busy) {
+        /* one probe at a time; stay Checking, retry shortly */
+        g_devs[idx].power_next_try_ms = now_ms() + 1000;
         return;
     }
-    char out[2048];
-    if (adb_shell_once(idx, "dumpsys power | grep mWakefulness",
-                       out, sizeof(out)) == 0) {
-        if (strstr(out, "Awake"))
-            pwr_finish(idx, 1, 1, "ADB dumpsys mWakefulness=Awake");
-        else if (strstr(out, "Asleep") || strstr(out, "Dozing"))
-            pwr_finish(idx, 1, 0, "ADB dumpsys mWakefulness=Asleep");
-        else pwr_finish(idx, 0, 0, "ADB dumpsys: no mWakefulness");
-    } else pwr_finish(idx, 0, 0, "ADB dumpsys failed");
-    (void)d;
+    g_adb_probe_busy = 1; g_adb_probe_done = 0;
+    g_adb_probe_idx = idx;
+    SceUID thid = sceKernelCreateThread(
+        "cc-adb-probe", adb_probe_worker, 0x10000100,
+        256 * 1024, 0, SCE_KERNEL_CPU_MASK_USER_ALL, NULL);
+    if (thid < 0 || sceKernelStartThread(thid, 0, NULL) < 0) {
+        if (thid >= 0) sceKernelDeleteThread(thid);
+        g_adb_probe_busy = 0;
+        pwr_finish(idx, 0, 0, "ADB probe thread failed");
+        return;
+    }
+    g_adb_probe_thid = thid;
+    g_devs[idx].power_next_try_ms = now_ms() + 1000;
 }
 static int pwr_start(int idx) {
     Device *d = &g_devs[idx];
@@ -6576,6 +6644,15 @@ static void roku_off_pump(void) {
 }
 /* Main-loop pump: start every due probe in parallel, advance all. */
 static void power_pump(void) {
+    if (g_adb_probe_done) {
+        __sync_synchronize();
+        int idx = g_adb_probe_idx;
+        g_adb_probe_done = 0; g_adb_probe_busy = 0;
+        g_adb_probe_thid = 0;
+        if (idx >= 0 && idx < g_ndevs)
+            pwr_finish(idx, g_adb_probe_known, g_adb_probe_on,
+                       g_adb_probe_diag);
+    }
     wake_pump();
     roku_off_pump();
     if (!g_net_ready) return;
@@ -7790,6 +7867,7 @@ typedef struct {
 static GhDev g_gh[GH_MAX];
 static int g_ngh = 0, g_gh_scroll = 0;
 static char g_gh_note[160] = "";
+static int g_gh_scan_pending = 0; /* v01.67: scan after draw */
 
 static int gh_contains_ci(const char *hay, const char *needle) {
     return hay && needle && strcasestr(hay, needle) != NULL;
@@ -10042,7 +10120,11 @@ static void home_activate(int id) {
         g_screen = SCR_ADD_PLATFORM; g_focus = 0;
     } else if (id == 401) {
         g_screen = SCR_GHOME; g_focus = 500;
-        if (g_ngh == 0) gh_scan(); /* first open: scan right away */
+        /* v01.67: do NOT scan here -- gh_scan blocks, and the
+           last drawn frame is still HOME, so tapping the pill
+           looked like a frozen home screen. Main loop runs it
+           after the Google Home screen has drawn once. */
+        if (g_ngh == 0) g_gh_scan_pending = 1;
     }
 }
 static void cycle_room(int dir) {
@@ -10163,8 +10245,7 @@ static void draw_ghome(void) {
 }
 static void ghome_activate(int id) {
     if (id == 500) {
-        gh_scan();
-        g_focus = g_ngh ? 601 : 500;
+        g_gh_scan_pending = 1; /* after next draw, see v01.67 */
         return;
     }
     if (id >= 600) {
@@ -11562,8 +11643,7 @@ static void handle_input(Input *in) {
     case SCR_GHOME:
         if (back) { go_home(); g_focus = 401; }
         else if (in->pressed & SCE_CTRL_SQUARE) {
-            gh_scan();
-            g_focus = g_ngh ? 601 : 500;
+            g_gh_scan_pending = 1;
         }
         else if ((in->pressed & SCE_CTRL_LTRIGGER) ||
                  (in->pressed & SCE_CTRL_RTRIGGER)) {
@@ -11896,6 +11976,11 @@ int main(int argc, char *argv[]) {
         config_pump(); /* debounced config write, off input path */
         if (g_status_ttl > 0) g_status_ttl--;
         draw_screen();
+        if (g_gh_scan_pending && g_screen == SCR_GHOME) {
+            g_gh_scan_pending = 0;
+            gh_scan();
+            g_focus = g_ngh ? 601 : 500;
+        }
         sceKernelDelayThread(1000); /* ~vsync via swap; tiny yield */
     }
     return 0;
