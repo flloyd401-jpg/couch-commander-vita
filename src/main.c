@@ -1,6 +1,6 @@
 #define _GNU_SOURCE
 /*
- * Couch Commander for PS Vita — v01.51
+ * Couch Commander for PS Vita — v01.52
  * Network universal remote: Smart TVs + smart lights over Wi-Fi.
  * (Vita has no IR blaster; this is the no-blaster half of the Android app,
  *  reusing its design, icon, colors, device model and protocol logic.)
@@ -70,9 +70,9 @@
  * (param.sfo APP_VER, "01.19" form). Numeric components are what
  * the update checker compares against the GitHub release tag, so
  * v01.20 / v1.20 / v02.00 all read as newer than 01.19. */
-#define CC_VERSION_STR "01.51"
+#define CC_VERSION_STR "01.52"
 #define CC_VERSION_MAJOR 1
-#define CC_VERSION_MINOR 51
+#define CC_VERSION_MINOR 52
 #define CC_USER_AGENT "CouchCommander-Vita/" CC_VERSION_STR
 /* GitHub repo the update checker polls (releases?per_page=2, so
  * the panel can show the latest AND previous release notes).
@@ -2716,7 +2716,7 @@ static int g_focus;      /* tentative; defined with UI state below */
 enum UpdResult {
     UPD_RES_NONE = 0, UPD_RES_UPTODATE, UPD_RES_NEWER, UPD_RES_ERROR,
     UPD_RES_DOWNLOADED, UPD_RES_DL_ERROR,
-    UPD_RES_INSTALLED, UPD_RES_INSTALL_ERROR
+    UPD_RES_INSTALLED, UPD_RES_INSTALL_ERROR, UPD_RES_HELPER_READY
 };
 enum UpdDialogMode {
     UPD_DLG_OPTIONS = 0, /* update available: notes + Download/View/Later */
@@ -4387,6 +4387,14 @@ static int update_install_worker(SceSize args, void *argp) {
             "ux0:app/CCMD00001/sce_sys/package/head.bin",
             HEAD_TEMPLATE_PATH);
     boot_log("update install head template stash 0x%08x", tr);
+    /* Delete any stale helper bubble first (v01.52): promote-over-
+       existing may keep the old app.db registration (pre-v01.48
+       helper was CATEGORY=gd), so the shell still treated the
+       launch as a game switch. Fresh promote registers the
+       bundled gdc helper cleanly. Failure = not installed, fine. */
+    upd_stage("clear old helper");
+    int dr = promoter_run(2, HELPER_TITLEID);
+    boot_log("helper delete stale bubble rc=0x%08x", dr);
     const char *pkg = "ux0:ptmp/helper";
     int r = -1;
     for (int attempt = 0; attempt < 2 && r < 0; attempt++) {
@@ -4403,7 +4411,7 @@ static int update_install_worker(SceSize args, void *argp) {
         r = make_head_bin(pkg);
         if (r < 0) break;
         upd_stage("install helper");
-        r = promoter_run(attempt == 0 ? 1 : 0, pkg);
+        r = promoter_run(attempt == 0 ? 0 : 1, pkg);
         boot_log("helper promote attempt %d rc=0x%08x", attempt, r);
     }
     if (r < 0) {
@@ -4420,40 +4428,20 @@ static int update_install_worker(SceSize args, void *argp) {
     if (fd >= 0) { sceIoWrite(fd, "1\n", 2); sceIoClose(fd); }
     upd_stage("launch helper");
     save_config_now();
-    /* Fully automatic handoff (v01.48): hardware v01.46->47
-       STILL showed SceShell "following application will
-       close" on main->helper despite settle + by-name retry
-       0x70000, while helper->main is hands-off. Deeper:
-       (1) both titles were CATEGORY=gd (game); Vita runs
-       one game at a time, so launching helper is a game
-       switch and shell asks. Helper is now CATEGORY=gdc
-       (non-game application, CMake mksfoex) so it can open
-       alongside main, which then exits itself.
-       (2) Launch via URI first, updater-style (PSVitaAlive
-       PSVAUPDT1 / launchers): LaunchAppByUri is an async
-       shell request; we ExitProcess immediately after it
-       returns instead of staying alive through a by-name
-       switch. By-name retry stays fallback if URI errors.
-       Note v01.47->48 transition still runs v01.47 code +
-       gd helper, so prompt may appear once more; 48->next
-       is the real test. */
-    sceKernelDelayThread(1000 * 1000);
-    int lr = sceAppMgrLaunchAppByUri(
-        0x20000, "psgm:play?titleid=" HELPER_TITLEID);
-    boot_log("helper launch by-uri rc=0x%08x", lr);
-    if (lr < 0) {
-        for (int i = 0; i < 20 && lr < 0; i++) {
-            lr = sceAppMgrLaunchAppByName(0x70000, HELPER_TITLEID, NULL);
-            boot_log("helper launch by-name try %d rc=0x%08x", i, lr);
-            if (lr < 0) sceKernelDelayThread(500 * 1000);
-        }
-    }
-    if (lr < 0) {
-        g_upd_err = lr;
-        update_finish(UPD_RES_INSTALL_ERROR);
-        return sceKernelExitDeleteThread(0);
-    }
-    sceKernelExitProcess(0); /* exit now: helper installs + relaunches us */
+    /* Hands-off handoff v01.52: hardware v01.50->51 STILL showed
+       SceShell "following application will close" on main->helper
+       despite the gdc helper. Research vs PSVitaAlive (PSVAUPDT1,
+       hardware-proven, helper is plain gd there): the differences
+       were (1) launch flags 0xFFFFF, not 0x20000; (2) launch from
+       the MAIN thread -- LaunchAppByUri from a worker thread is
+       explicitly documented there as freezing/prompting on real
+       hardware, and our launch ran on this worker; (3) no settle
+       delay before launch; (4) plain PromotePkg for the helper,
+       not PromotePkgWithRif. Mirror that shape exactly: worker
+       only installs + marks pending, main loop (update_pump)
+       launches by URI 0xFFFFF and ExitProcess immediately. */
+    boot_log("helper ready - main thread must launch " HELPER_TITLEID);
+    update_finish(UPD_RES_HELPER_READY);
     return sceKernelExitDeleteThread(0);
 }
 /* Post-update boot cleanup (v01.41 reopen fix). Hardware
@@ -4679,6 +4667,23 @@ static void update_pump(void) {
             if (g_upd_dialog_open) update_dialog_open(UPD_DLG_DONE);
             else set_status("Update downloaded - Settings > Check for "
                             "updates to install");
+            break;
+        case UPD_RES_HELPER_READY:
+            /* Main-thread handoff (v01.52, PSVitaAlive shape):
+               LaunchAppByUri 0xFFFFF + ExitProcess, no delay. */
+            boot_log("launch helper on MAIN thread uri psgm:play?titleid="
+                     HELPER_TITLEID);
+            {
+                int lr = sceAppMgrLaunchAppByUri(
+                    0xFFFFF, "psgm:play?titleid=" HELPER_TITLEID);
+                boot_log("helper launch by-uri 0xFFFFF rc=0x%08x", lr);
+                if (lr < 0) {
+                    lr = sceAppMgrLaunchAppByName(0x60000,
+                                                  HELPER_TITLEID, NULL);
+                    boot_log("helper launch by-name rc=0x%08x", lr);
+                }
+            }
+            sceKernelExitProcess(0);
             break;
         case UPD_RES_INSTALLED:
             if (g_upd_dialog_open) update_dialog_open(UPD_DLG_INSTALLED);
@@ -8035,10 +8040,10 @@ static void draw_header(const char *title, const char *subtitle) {
             /* Edition badge beside the home title, clear of the
                subtitle pill below and the screen's right edge. */
             int bx = 96 + title_w + 14;
-            int bw = text_w(0.92f, "Vita edition - update test") + 24;
+            int bw = text_w(0.92f, "Vita edition") + 24;
             rrect(bx, 17, bw, 27, 13, p.card);
             rrect_outline(bx, 17, bw, 27, 13, 1, accent(), p.card);
-            text_at(bx + 12, 37, accent(), 0.92f, "Vita edition - update test");
+            text_at(bx + 12, 37, accent(), 0.92f, "Vita edition");
         }
     } else {
         text_at(96, 46, p.ink, 1.7f, title);
@@ -9812,7 +9817,7 @@ static void draw_settings(void) {
     Palette p = pal();
     char subtitle[96];
     snprintf(subtitle, sizeof(subtitle),
-             "Couch Commander for PS Vita v%s - update test", CC_VERSION_STR);
+             "Couch Commander for PS Vita v%s", CC_VERSION_STR);
     draw_header("Settings", subtitle);
     const char *themes[3] = { "OLED true black (Vita 1000)", "LCD dark (Vita 2000)", "Light" };
     char label[192];
