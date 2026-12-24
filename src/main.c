@@ -1,6 +1,6 @@
 #define _GNU_SOURCE
 /*
- * Couch Commander for PS Vita — v01.18
+ * Couch Commander for PS Vita — v01.19
  * Network universal remote: Smart TVs + smart lights over Wi-Fi.
  * (Vita has no IR blaster; this is the no-blaster half of the Android app,
  *  reusing its design, icon, colors, device model and protocol logic.)
@@ -56,14 +56,16 @@
 #define CONFIG_PATH DATA_DIR "/config.txt"
 #define BOOT_LOG_PATH DATA_DIR "/boot.log"
 /* App version: keep in sync with VITA_VERSION in CMakeLists.txt
- * (param.sfo APP_VER, "01.18" form). Numeric components are what
+ * (param.sfo APP_VER, "01.19" form). Numeric components are what
  * the update checker compares against the GitHub release tag, so
- * v01.19 / v1.19 / v02.00 all read as newer than 01.18. */
-#define CC_VERSION_STR "01.18"
+ * v01.20 / v1.20 / v02.00 all read as newer than 01.19. */
+#define CC_VERSION_STR "01.19"
 #define CC_VERSION_MAJOR 1
-#define CC_VERSION_MINOR 18
+#define CC_VERSION_MINOR 19
 #define CC_USER_AGENT "CouchCommander-Vita/" CC_VERSION_STR
-/* GitHub repo the update checker polls (releases/latest). Change
+/* GitHub repo the update checker polls (releases?per_page=2, so
+ * the panel can show the latest AND previous release notes).
+ * Change
  * this one define if the repo moves/renames. Until the repo and a
  * published release exist, the API answers 404: auto-check stays
  * silent, a manual check toasts the HTTP code. */
@@ -2406,7 +2408,7 @@ static void govee_test_key(void) {
     set_status("Govee key works - %d device%s on account",
                count, count == 1 ? "" : "s");
 }
-/* ---------------- GitHub release update check (v01.18) ----------------
+/* ------------- GitHub release update check (v01.18/v01.19) -------------
  * Settings > Check for updates, plus one auto-check ~40s after
  * launch when the Settings toggle is on (default). All network
  * work runs on a worker thread (sceKernelCreateThread) over the
@@ -2416,11 +2418,20 @@ static void govee_test_key(void) {
  * the main loop polls that flag (update_pump) and does all UI,
  * toasts and config saves itself.
  *
- * Endpoint: GET https://api.github.com/repos/<CC_GITHUB_REPO>/
- * releases/latest with a User-Agent header (GitHub rejects
- * requests without one). Tag compare is numeric per dotted
- * component, leading "v" stripped: v01.19 and v1.19 are both
- * newer than 01.18, v1.9 is not.
+ * Endpoint (v01.19): GET https://api.github.com/repos/
+ * <CC_GITHUB_REPO>/releases?per_page=2 with a User-Agent header
+ * (GitHub rejects requests without one), so ONE request returns
+ * the latest two releases. The panel shows the latest version +
+ * its full release notes ("what's new") with the previous
+ * release's version + notes underneath, in one scrollable view
+ * (D-pad Up/Down, sticks, L/R page, touch drag; Left/Right picks
+ * Download VPK / View URL / Later). A manual check that finds no
+ * newer release opens the same notes view ("You're up to date",
+ * View URL / Close); an auto-check with no update stays quiet.
+ * Tag compare is numeric per dotted component, leading "v"
+ * stripped: v01.20 and v1.20 are both newer than 01.19, v1.9 is
+ * not. Only the LATEST release's .vpk asset / page URL are used
+ * for Download / View URL; the previous release is notes-only.
  *
  * Install step is manual on purpose: a .vpk is a zip of an app
  * folder, not a signed .pkg. scePromoterUtilityPromoteImport
@@ -2433,9 +2444,10 @@ static void govee_test_key(void) {
  * VitaShell and install it from there. Config/devices live in
  * ux0:data/couchcommander and survive the reinstall.
  *
- * Failure policy: auto-check is silent on offline/error/404
- * (404 until the repo + first release exist); manual check
- * toasts the HTTP status or sceHttp error code. Every check and
+ * Failure policy: auto-check is silent on offline/error/404/
+ * up-to-date (404 until the repo + first release exist); manual
+ * check shows the notes panel when up to date and toasts the
+ * HTTP status or sceHttp error code on failure. Every check and
  * download is logged to boot.log (asset name/size only, never
  * the signed download URL, never any key/token). */
 static int g_ime_active; /* tentative; defined with IME below */
@@ -2445,7 +2457,9 @@ enum UpdResult {
     UPD_RES_DOWNLOADED, UPD_RES_DL_ERROR
 };
 enum UpdDialogMode {
-    UPD_DLG_OPTIONS = 0, UPD_DLG_URL, UPD_DLG_PROGRESS, UPD_DLG_DONE
+    UPD_DLG_OPTIONS = 0, /* update available: notes + Download/View/Later */
+    UPD_DLG_UPTODATE,    /* manual check, no newer: notes + View/Close */
+    UPD_DLG_URL, UPD_DLG_PROGRESS, UPD_DLG_DONE
 };
 static volatile int g_upd_busy = 0; /* 0 idle, 1 checking, 2 downloading */
 static volatile int g_upd_result_ready = 0;
@@ -2455,17 +2469,47 @@ static int g_upd_manual = 0;        /* current/last check was manual */
 static int g_upd_result = UPD_RES_NONE;
 static int g_upd_http_status = 0;
 static int g_upd_err = 0;           /* sceHttp error when no HTTP status */
-static char g_upd_new_version[32] = "";
-static char g_upd_notes[1024] = "";
+static int g_upd_no_release = 0;    /* HTTP 200 but releases list empty */
+#define UPD_NOTES_CAP 4096
+static char g_upd_new_version[32] = "";  /* latest release tag, no "v" */
+static char g_upd_notes[UPD_NOTES_CAP] = ""; /* latest release body */
+static char g_upd_prev_version[32] = ""; /* previous release tag, no "v" */
+static char g_upd_prev_notes[UPD_NOTES_CAP] = ""; /* previous body */
+static int g_upd_has_prev = 0;      /* a second release was returned */
 static char g_upd_release_url[256] = "";
 static char g_upd_asset_url[640] = "";
 static char g_upd_asset_name[128] = "";
 static int g_upd_asset_size = 0;
 static int g_upd_dialog_open = 0;
 static int g_upd_dialog_mode = UPD_DLG_OPTIONS;
+static int g_upd_url_return = UPD_DLG_OPTIONS; /* mode View URL came from */
 static int g_upd_saved_focus = 0;
 static long long g_launch_ms = 0;   /* set in main before the loop */
 static int g_upd_auto_done = 0;     /* auto-check fired (or manual did) */
+/* Scrollable notes view (v01.19): latest notes, then previous
+   release notes underneath, pre-wrapped to display lines on the
+   main thread when the panel opens (update_notes_build, defined
+   with draw_update_dialog). Kind: 0 body, 1 heading, 2 dim note.
+   Geometry shared by draw + touch-drag input. */
+#define UPD_PANEL_X 120
+#define UPD_PANEL_Y 44
+#define UPD_PANEL_W 720
+#define UPD_PANEL_H 452
+#define UPD_NOTES_X (UPD_PANEL_X + 40)
+#define UPD_NOTES_TOP (UPD_PANEL_Y + 104)  /* viewport top (px) */
+#define UPD_NOTES_W (UPD_PANEL_W - 96)     /* text width, scrollbar right */
+#define UPD_NOTES_LINE_H 21
+#define UPD_NOTES_VISIBLE 10
+#define UPD_NOTES_MAX_LINES 384
+static char g_upd_lines[UPD_NOTES_MAX_LINES][128];
+static unsigned char g_upd_line_kind[UPD_NOTES_MAX_LINES];
+static int g_upd_nlines = 0;
+static int g_upd_scroll = 0;        /* first visible line */
+static void update_notes_build(void); /* fwd: with draw_update_dialog */
+static int update_scroll_max(void) {
+    int m = g_upd_nlines - UPD_NOTES_VISIBLE;
+    return m > 0 ? m : 0;
+}
 
 /* Parse a JSON string value; q points at its opening quote.
    Unescapes \" \\ \/ \n \r \t \b \f and \uXXXX (non-ASCII becomes
@@ -2518,23 +2562,77 @@ static int json_parse_string_at(const char *q, char *out, int cap) {
     out[o] = 0;
     return 1;
 }
-/* Find "key" : "value" in json; returns pointer to opening quote. */
-static const char *json_value_quote(const char *json, const char *key) {
-    if (!json) return NULL;
+/* Find "key" : "value" within [json, end); returns pointer to the
+   value's opening quote, or NULL. Matches preceded by a backslash
+   are skipped: inside a release body, a quoted word is escaped
+   (\"tag_name\"), so it must never read as a real key. The end
+   bound keeps one release object from bleeding into the next. */
+static const char *json_value_quote_in(const char *json, const char *end,
+                                       const char *key) {
+    if (!json || !end || end <= json) return NULL;
     char pat[64]; snprintf(pat, sizeof(pat), "\"%s\"", key);
-    const char *p = strstr(json, pat);
-    if (!p) return NULL;
-    p = strchr(p + strlen(pat), ':');
-    if (!p) return NULL;
-    p++;
-    while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') p++;
-    return *p == '"' ? p : NULL;
+    int patlen = strlen(pat);
+    const char *p = json;
+    while ((p = strstr(p, pat)) != NULL && p + patlen <= end) {
+        if (p > json && p[-1] == '\\') { p += patlen; continue; }
+        const char *c = p + patlen;
+        while (c < end && (*c == ' ' || *c == '\t' ||
+                           *c == '\n' || *c == '\r')) c++;
+        if (c < end && *c == ':') {
+            c++;
+            while (c < end && (*c == ' ' || *c == '\t' ||
+                               *c == '\n' || *c == '\r')) c++;
+            if (c < end && *c == '"') return c;
+            return NULL; /* key present but value is not a string */
+        }
+        p += patlen; /* "key" mentioned without a colon: keep looking */
+    }
+    return NULL;
 }
-static int json_str_unescape(const char *json, const char *key,
-                             char *out, int cap) {
-    const char *q = json_value_quote(json, key);
+static int json_str_unescape_in(const char *json, const char *end,
+                                const char *key, char *out, int cap) {
+    const char *q = json_value_quote_in(json, end, key);
     if (!q) { if (cap > 0) out[0] = 0; return 0; }
     return json_parse_string_at(q, out, cap);
+}
+/* Split a releases?per_page=2 response into its first two
+   top-level objects. Brace-depth scan that respects JSON strings
+   and escapes, so braces/quotes inside release bodies or asset
+   names cannot fake an object boundary. A bare object (the old
+   releases/latest shape) counts as one. Returns 0, 1 or 2;
+   starts[i]/ends[i] bracket object i (end is one past its '}'). */
+static int json_release_objects(const char *json,
+                                const char *starts[2],
+                                const char *ends[2]) {
+    starts[0] = starts[1] = ends[0] = ends[1] = NULL;
+    if (!json) return 0;
+    const char *p = json;
+    while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') p++;
+    if (*p != '[' && *p != '{') return 0;
+    int count = 0, depth = 0, in_str = 0, esc = 0;
+    const char *obj_start = NULL;
+    for (; *p && count < 2; p++) {
+        char c = *p;
+        if (in_str) {
+            if (esc) esc = 0;
+            else if (c == '\\') esc = 1;
+            else if (c == '"') in_str = 0;
+            continue;
+        }
+        if (c == '"') { in_str = 1; continue; }
+        if (c == '{') {
+            if (depth == 0) obj_start = p;
+            depth++;
+        } else if (c == '}') {
+            if (depth > 0 && --depth == 0 && obj_start) {
+                starts[count] = obj_start;
+                ends[count] = p + 1;
+                count++;
+                obj_start = NULL;
+            }
+        }
+    }
+    return count;
 }
 /* Numeric dotted-version compare: tag "v01.19"/"1.19"/"v2" vs the
    running CC_VERSION_MAJOR.MINOR. Returns 1 if tag is newer. */
@@ -2556,16 +2654,23 @@ static int version_tag_is_newer(const char *tag) {
     }
     return 0;
 }
-/* Find the first .vpk asset in a release JSON: fills url/name/size.
-   Asset objects carry name/size before browser_download_url, so
-   those are searched backwards from the URL key (bounded). */
-static int find_vpk_asset(const char *json, char *url, int url_cap,
+/* Find the first .vpk asset within one release object [json, end):
+   fills url/name/size. Asset objects carry name/size before
+   browser_download_url, so those are searched backwards from the
+   URL key (bounded, never before the object start). Scoping to
+   the latest object means a previous release's asset can never
+   be offered as the update. */
+static int find_vpk_asset(const char *json, const char *end,
+                          char *url, int url_cap,
                           char *name, int name_cap, int *size_out) {
     const char *p = json;
     *size_out = 0;
-    while ((p = strstr(p, "\"browser_download_url\"")) != NULL) {
+    while ((p = strstr(p, "\"browser_download_url\"")) != NULL &&
+           p < end) {
+        if (p > json && p[-1] == '\\') { p += 22; continue; }
         const char *colon = strchr(p, ':');
         const char *q = colon ? strchr(colon, '"') : NULL;
+        if (q && q >= end) break;
         char cand[640];
         if (q && json_parse_string_at(q, cand, sizeof(cand))) {
             int len = strlen(cand);
@@ -2703,12 +2808,15 @@ static void update_finish(int result) {
 static int update_check_worker(SceSize args, void *argp) {
     (void)args; (void)argp;
     char url[256];
+    /* Latest TWO releases in one request (v01.19): [0] decides
+       update-or-not and supplies the .vpk asset + page URL, [1]
+       is shown underneath as "previous release" notes. */
     snprintf(url, sizeof(url),
-             "https://api.github.com/repos/%s/releases/latest",
+             "https://api.github.com/repos/%s/releases?per_page=2",
              CC_GITHUB_REPO);
     boot_log("update check start manual=%d current=v%s url=%s",
              g_upd_manual, CC_VERSION_STR, url);
-    static char resp[262144];
+    static char resp[524288]; /* two release objects + bodies */
     int tmpl, conn, req, status = 0, err = 0;
     if (https_get_open_follow(url, "application/vnd.github+json", 15,
                               &tmpl, &conn, &req, &status, &err) < 0) {
@@ -2738,32 +2846,69 @@ static int update_check_worker(SceSize args, void *argp) {
         update_finish(UPD_RES_ERROR);
         return sceKernelExitDeleteThread(0);
     }
-    char tag[64] = "";
-    if (!json_str_unescape(resp, "tag_name", tag, sizeof(tag)) || !tag[0]) {
+    const char *starts[2], *ends[2];
+    int nrel = json_release_objects(resp, starts, ends);
+    if (nrel == 0) { /* HTTP 200 with [] : repo exists, no releases */
         g_upd_err = read_err;
-        boot_log("update check: no tag_name in response");
+        g_upd_no_release = 1;
+        boot_log("update check: releases list empty (none published)");
+        update_finish(UPD_RES_ERROR);
+        return sceKernelExitDeleteThread(0);
+    }
+    char tag[64] = "";
+    if (!json_str_unescape_in(starts[0], ends[0], "tag_name",
+                              tag, sizeof(tag)) || !tag[0]) {
+        g_upd_err = read_err;
+        boot_log("update check: no tag_name in latest release");
         update_finish(UPD_RES_ERROR);
         return sceKernelExitDeleteThread(0);
     }
     const char *ver = tag;
     while (*ver == ' ' || *ver == 'v' || *ver == 'V') ver++;
     copy_str(g_upd_new_version, sizeof(g_upd_new_version), ver);
-    if (!json_str_unescape(resp, "html_url", g_upd_release_url,
-                           sizeof(g_upd_release_url)) ||
+    if (!json_str_unescape_in(starts[0], ends[0], "html_url",
+                              g_upd_release_url,
+                              sizeof(g_upd_release_url)) ||
         !g_upd_release_url[0])
         snprintf(g_upd_release_url, sizeof(g_upd_release_url),
                  "https://github.com/%s/releases", CC_GITHUB_REPO);
+    /* Notes are parsed either way: the update panel shows them,
+       and so does a manual up-to-date check (v01.19). */
+    if (!json_str_unescape_in(starts[0], ends[0], "body",
+                              g_upd_notes, sizeof(g_upd_notes)) ||
+        !g_upd_notes[0])
+        copy_str(g_upd_notes, sizeof(g_upd_notes), "(no release notes)");
+    g_upd_has_prev = 0;
+    g_upd_prev_version[0] = 0; g_upd_prev_notes[0] = 0;
+    if (nrel >= 2) {
+        char ptag[64] = "";
+        if (json_str_unescape_in(starts[1], ends[1], "tag_name",
+                                 ptag, sizeof(ptag)) && ptag[0]) {
+            const char *pv = ptag;
+            while (*pv == ' ' || *pv == 'v' || *pv == 'V') pv++;
+            copy_str(g_upd_prev_version, sizeof(g_upd_prev_version), pv);
+            if (!json_str_unescape_in(starts[1], ends[1], "body",
+                                      g_upd_prev_notes,
+                                      sizeof(g_upd_prev_notes)) ||
+                !g_upd_prev_notes[0])
+                copy_str(g_upd_prev_notes, sizeof(g_upd_prev_notes),
+                         "(no release notes)");
+            g_upd_has_prev = 1;
+        }
+    }
+    boot_log("update check releases=%d latest=%s notes=%d chars "
+             "previous=%s prev_notes=%d chars",
+             nrel, tag, (int)strlen(g_upd_notes),
+             g_upd_has_prev ? g_upd_prev_version : "(none)",
+             (int)strlen(g_upd_prev_notes));
+    g_upd_asset_url[0] = 0; g_upd_asset_name[0] = 0; g_upd_asset_size = 0;
     if (!version_tag_is_newer(tag)) {
         boot_log("update check up to date: latest=%s current=v%s",
                  tag, CC_VERSION_STR);
         update_finish(UPD_RES_UPTODATE);
         return sceKernelExitDeleteThread(0);
     }
-    if (!json_str_unescape(resp, "body", g_upd_notes,
-                           sizeof(g_upd_notes)) || !g_upd_notes[0])
-        copy_str(g_upd_notes, sizeof(g_upd_notes), "(no release notes)");
-    g_upd_asset_url[0] = 0; g_upd_asset_name[0] = 0; g_upd_asset_size = 0;
-    int have_asset = find_vpk_asset(resp, g_upd_asset_url,
+    int have_asset = find_vpk_asset(starts[0], ends[0], g_upd_asset_url,
                                     sizeof(g_upd_asset_url),
                                     g_upd_asset_name,
                                     sizeof(g_upd_asset_name),
@@ -2864,7 +3009,7 @@ static int update_start_thread(int downloading) {
     if (g_upd_busy || g_upd_result_ready) return -1;
     g_upd_busy = downloading ? 2 : 1;
     g_upd_result = UPD_RES_NONE;
-    g_upd_http_status = 0; g_upd_err = 0;
+    g_upd_http_status = 0; g_upd_err = 0; g_upd_no_release = 0;
     g_upd_dl_percent = -1; g_upd_dl_kb_done = 0; g_upd_dl_kb_total = 0;
     SceUID thid = sceKernelCreateThread(
         "cc-update",
@@ -2902,9 +3047,14 @@ static void update_check_start(int manual) {
     if (manual) set_status("Checking for updates...");
 }
 static void update_dialog_open(int mode) {
-    if (!g_upd_dialog_open) g_upd_saved_focus = g_focus;
+    int fresh = !g_upd_dialog_open;
+    if (fresh) g_upd_saved_focus = g_focus;
     g_upd_dialog_open = 1;
     g_upd_dialog_mode = mode;
+    if ((mode == UPD_DLG_OPTIONS || mode == UPD_DLG_UPTODATE) && fresh) {
+        update_notes_build(); /* latest + previous, pre-wrapped */
+        g_upd_scroll = 0;
+    }
     g_focus = mode == UPD_DLG_OPTIONS ? 900 : 902;
 }
 static void update_dialog_close(void) {
@@ -2942,12 +3092,17 @@ static void update_pump(void) {
             update_dialog_open(UPD_DLG_OPTIONS);
             break;
         case UPD_RES_UPTODATE:
+            /* Manual: show latest + previous notes (v01.19).
+               Auto-check with no update stays completely quiet. */
             if (g_upd_manual)
-                set_status("You're up to date (v%s)", CC_VERSION_STR);
+                update_dialog_open(UPD_DLG_UPTODATE);
             break;
         case UPD_RES_ERROR:
             if (g_upd_manual) {
-                if (g_upd_http_status == 404)
+                if (g_upd_no_release)
+                    set_status("No releases published yet for %s",
+                               CC_GITHUB_REPO);
+                else if (g_upd_http_status == 404)
                     set_status("Update check failed: no release found "
                                "(HTTP 404)");
                 else if (g_upd_http_status)
@@ -5539,13 +5694,53 @@ static void focus_move(int dx, int dy) {
 }
 
 /* Update dialog input: while the panel is open it owns input
-   (underlying screen buttons are inert). D-pad/stick Left/Right/
-   Up/Down cycles Download/View URL/Later (ids 900/901/902),
-   Cross or touch activates, Circle = Later (from View URL it
-   steps back to the options; during download it just hides the
-   panel, the download keeps running). */
+   (underlying screen buttons are inert).
+   Notes modes (update available / up to date, v01.19):
+   D-pad or left/right stick Up/Down scrolls the release notes
+   one line, L/R triggers page through them, and a touch drag
+   starting on the notes area scrolls with the finger.
+   Left/Right cycles the buttons (Download VPK 900 / View URL
+   901 / Later-or-Close 902; up-to-date has just 901/902).
+   Cross or a button tap activates, Circle = Later/Close (from
+   View URL it steps back to the notes it came from; during
+   download it just hides the panel, the download keeps
+   running). */
+static int g_upd_touch_dragging = 0; /* finger down on the notes */
+static int g_upd_touch_last_y = 0;
+static int g_upd_touch_accum = 0;    /* sub-line drag remainder, px */
 static void update_dialog_input(Input *in) {
-    int tap = tapped_id(in);
+    int notes_mode = g_upd_dialog_mode == UPD_DLG_OPTIONS ||
+                     g_upd_dialog_mode == UPD_DLG_UPTODATE;
+    /* Touch drag on the notes viewport scrolls (drag up = read
+       further down). A tap there does nothing; button taps below
+       the viewport still activate via tapped_id. */
+    if (notes_mode && in->touch_tapped &&
+        in->touch_x >= UPD_PANEL_X + 20 &&
+        in->touch_x < UPD_PANEL_X + UPD_PANEL_W - 20 &&
+        in->touch_y >= UPD_NOTES_TOP &&
+        in->touch_y < UPD_NOTES_TOP + UPD_NOTES_VISIBLE * UPD_NOTES_LINE_H + 8) {
+        g_upd_touch_dragging = 1;
+        g_upd_touch_last_y = in->touch_y;
+        g_upd_touch_accum = 0;
+    }
+    if (g_upd_touch_dragging) {
+        if (in->touch_down) {
+            g_upd_touch_accum += g_upd_touch_last_y - in->touch_y;
+            g_upd_touch_last_y = in->touch_y;
+            while (g_upd_touch_accum >= UPD_NOTES_LINE_H) {
+                g_upd_scroll++;
+                g_upd_touch_accum -= UPD_NOTES_LINE_H;
+            }
+            while (g_upd_touch_accum <= -UPD_NOTES_LINE_H) {
+                g_upd_scroll--;
+                g_upd_touch_accum += UPD_NOTES_LINE_H;
+            }
+            g_upd_scroll = clampi(g_upd_scroll, 0, update_scroll_max());
+        } else {
+            g_upd_touch_dragging = 0;
+        }
+    }
+    int tap = g_upd_touch_dragging ? -1 : tapped_id(in);
     int activate = -1;
     if (tap >= 900 && tap <= 902) { g_focus = tap; activate = tap; }
     if (in->pressed & SCE_CTRL_CROSS) activate = g_focus;
@@ -5559,19 +5754,48 @@ static void update_dialog_input(Input *in) {
     if (in->pressed & SCE_CTRL_RIGHT) dx = 1;
     if (in->pressed & SCE_CTRL_UP) dy = -1;
     if (in->pressed & SCE_CTRL_DOWN) dy = 1;
+    /* Holding D-pad Up/Down keeps scrolling (350ms delay, then
+       a line every 90ms) so long notes don't need mashing. */
+    static long long hold_next_ms = 0;
+    if (notes_mode && dy) {
+        hold_next_ms = now_ms() + 350;
+    } else if (notes_mode && !dy &&
+               (in->held & (SCE_CTRL_UP | SCE_CTRL_DOWN)) &&
+               now_ms() >= hold_next_ms) {
+        dy = (in->held & SCE_CTRL_DOWN) ? 1 : -1;
+        hold_next_ms = now_ms() + 90;
+    }
     if (in->lstick_x) dx = in->lstick_x;
     if (in->lstick_y) dy = in->lstick_y;
-    if (g_upd_dialog_mode == UPD_DLG_OPTIONS && (dx || dy)) {
-        int idx = clampi(g_focus - 900, 0, 2);
-        idx = (idx + (dx ? dx : dy) + 3) % 3;
-        g_focus = 900 + idx;
+    if (notes_mode) {
+        if (dy) /* Up/Down scrolls the notes, not the buttons */
+            g_upd_scroll = clampi(g_upd_scroll + dy, 0,
+                                  update_scroll_max());
+        if (in->rstick_y)
+            g_upd_scroll = clampi(g_upd_scroll + in->rstick_y, 0,
+                                  update_scroll_max());
+        if (in->pressed & SCE_CTRL_LTRIGGER)
+            g_upd_scroll = clampi(g_upd_scroll - UPD_NOTES_VISIBLE,
+                                  0, update_scroll_max());
+        if (in->pressed & SCE_CTRL_RTRIGGER)
+            g_upd_scroll = clampi(g_upd_scroll + UPD_NOTES_VISIBLE,
+                                  0, update_scroll_max());
+        if (dx) {
+            if (g_upd_dialog_mode == UPD_DLG_OPTIONS) {
+                int idx = clampi(g_focus - 900, 0, 2);
+                idx = (idx + dx + 3) % 3;
+                g_focus = 900 + idx;
+            } else { /* up to date: View URL / Close only */
+                g_focus = g_focus == 901 ? 902 : 901;
+            }
+        }
     }
     if (in->pressed & SCE_CTRL_CIRCLE) {
         if (g_upd_dialog_mode == UPD_DLG_URL) {
-            g_upd_dialog_mode = UPD_DLG_OPTIONS;
+            g_upd_dialog_mode = g_upd_url_return;
             g_focus = 901;
         } else {
-            update_dialog_close(); /* Later */
+            update_dialog_close(); /* Later / Close */
         }
         return;
     }
@@ -5580,12 +5804,20 @@ static void update_dialog_input(Input *in) {
     case UPD_DLG_OPTIONS:
         if (activate == 900) update_download_start();
         else if (activate == 901) {
+            g_upd_url_return = UPD_DLG_OPTIONS;
+            g_upd_dialog_mode = UPD_DLG_URL;
+            g_focus = 902;
+        } else update_dialog_close();
+        break;
+    case UPD_DLG_UPTODATE:
+        if (activate == 901) {
+            g_upd_url_return = UPD_DLG_UPTODATE;
             g_upd_dialog_mode = UPD_DLG_URL;
             g_focus = 902;
         } else update_dialog_close();
         break;
     case UPD_DLG_URL:
-        g_upd_dialog_mode = UPD_DLG_OPTIONS;
+        g_upd_dialog_mode = g_upd_url_return;
         g_focus = 901;
         break;
     default: /* progress (Later) / done (Close) */
@@ -6664,6 +6896,201 @@ static int draw_wrapped(int x, int y, int max_w, float scale,
     }
     return lines;
 }
+/* ---- Scrollable release-notes view (v01.19) ----
+   Latest notes first ("what's new"), previous release notes
+   underneath, pre-wrapped once when the panel opens. Markdown
+   is flattened for the PGF font: heading #'s, **bold**, `code`,
+   [link](url) -> link, HTML tags and code fences are stripped;
+   bullets and blank lines survive. */
+static void upd_add_line(int kind, const char *text) {
+    if (g_upd_nlines >= UPD_NOTES_MAX_LINES) return;
+    if (!text[0] && (g_upd_nlines == 0 ||
+                     !g_upd_lines[g_upd_nlines - 1][0]))
+        return; /* no leading / doubled blank lines */
+    copy_str(g_upd_lines[g_upd_nlines],
+             sizeof(g_upd_lines[g_upd_nlines]), text);
+    g_upd_line_kind[g_upd_nlines] = (unsigned char)kind;
+    g_upd_nlines++;
+}
+static void upd_clean_notes(const char *src, char *dst, int cap) {
+    int o = 0, line_start = 1;
+    const char *p = src ? src : "";
+    while (*p && o < cap - 1) {
+        if (line_start) {
+            while (*p == ' ' || *p == '\t') p++;
+            if (p[0] == '`' && p[1] == '`' && p[2] == '`') {
+                while (*p && *p != '\n') p++; /* code fence line */
+                continue;
+            }
+            if (*p == '#') {
+                while (*p == '#') p++;
+                if (*p == ' ') p++;
+            } else if (*p == '>' && p[1] == ' ') {
+                p += 2;
+            } else if ((*p == '-' || *p == '*' || *p == '+') &&
+                       p[1] == ' ') {
+                if (o < cap - 2) { dst[o++] = '-'; dst[o++] = ' '; }
+                p += 2;
+            }
+            line_start = 0;
+            if (!*p) break;
+        }
+        if (*p == '\r') { p++; continue; }
+        if (*p == '\n') { dst[o++] = '\n'; p++; line_start = 1; continue; }
+        if ((p[0] == '*' && p[1] == '*') ||
+            (p[0] == '_' && p[1] == '_')) { p += 2; continue; }
+        if (*p == '`') { p++; continue; }
+        if (*p == '!' && p[1] == '[') p++; /* image: keep alt text */
+        if (*p == '[') {
+            const char *close = strstr(p, "](");
+            const char *endp = NULL;
+            if (close) { /* matching ')', URLs may contain () */
+                int depth = 0;
+                for (const char *q = close + 1; *q && q - p < 300; q++) {
+                    if (*q == '(') depth++;
+                    else if (*q == ')' && --depth == 0) { endp = q; break; }
+                }
+            }
+            if (close && endp) {
+                for (const char *q = p + 1; q < close && o < cap - 1; q++)
+                    dst[o++] = *q;
+                p = endp + 1;
+                continue;
+            }
+        }
+        if (*p == '<') {
+            const char *gt = strchr(p, '>');
+            if (gt && gt - p < 80 && !memchr(p, '\n', gt - p)) {
+                if (p[1] == 'b' && p[2] == 'r' && o < cap - 1)
+                    dst[o++] = '\n';
+                p = gt + 1;
+                continue;
+            }
+        }
+        dst[o++] = *p++;
+    }
+    dst[o] = 0;
+}
+/* Wrap one release body into display lines at UPD_NOTES_W. */
+static void upd_wrap_notes(const char *raw, int truncated) {
+    static char clean[UPD_NOTES_CAP + 64];
+    upd_clean_notes(raw, clean, sizeof(clean));
+    const char *p = clean;
+    while (*p) {
+        const char *eol = strchr(p, '\n');
+        if (!eol) eol = p + strlen(p);
+        /* one source line [p, eol), trimmed */
+        const char *a = p, *b = eol;
+        while (a < b && (*a == ' ' || *a == '\t')) a++;
+        while (b > a && (b[-1] == ' ' || b[-1] == '\t')) b--;
+        if (a == b) {
+            upd_add_line(0, "");
+        } else {
+            int bullet = b - a > 2 && a[0] == '-' && a[1] == ' ';
+            char cur[128] = "";
+            const char *w = a;
+            while (w < b) {
+                while (w < b && *w == ' ') w++;
+                if (w >= b) break;
+                const char *we = w;
+                while (we < b && *we != ' ') we++;
+                int wlen = (int)(we - w);
+                char cand[160];
+                snprintf(cand, sizeof(cand), "%s%s%.*s", cur,
+                         cur[0] ? " " : "", wlen, w);
+                if (text_w(0.92f, cand) <= UPD_NOTES_W) {
+                    copy_str(cur, sizeof(cur), cand);
+                    w = we;
+                    continue;
+                }
+                if (cur[0]) { /* flush, retry word on a fresh line */
+                    upd_add_line(0, cur);
+                    copy_str(cur, sizeof(cur), bullet ? "  " : "");
+                    continue;
+                }
+                /* single word wider than the viewport (URL):
+                   hard-break it by characters */
+                int take = 0;
+                char chunk[128];
+                while (take < wlen && take < (int)sizeof(chunk) - 1) {
+                    snprintf(chunk, sizeof(chunk), "%.*s", take + 1, w);
+                    if (text_w(0.92f, chunk) > UPD_NOTES_W) break;
+                    take++;
+                }
+                if (take == 0) take = 1;
+                snprintf(chunk, sizeof(chunk), "%.*s", take, w);
+                if (w + take < we) {
+                    upd_add_line(0, chunk);
+                    w += take;
+                } else {
+                    copy_str(cur, sizeof(cur), chunk);
+                    w = we;
+                }
+            }
+            /* a lone bullet indent is not a line */
+            if (cur[0] && strcmp(cur, "  ")) upd_add_line(0, cur);
+        }
+        p = *eol ? eol + 1 : eol;
+    }
+    if (truncated)
+        upd_add_line(2, "... (notes truncated - View URL for the rest)");
+}
+static void update_notes_build(void) {
+    g_upd_nlines = 0;
+    char head[96];
+    if (g_upd_dialog_mode == UPD_DLG_UPTODATE)
+        snprintf(head, sizeof(head), "Latest release: v%s",
+                 g_upd_new_version);
+    else
+        snprintf(head, sizeof(head), "What's new in v%s (latest)",
+                 g_upd_new_version);
+    upd_add_line(1, head);
+    upd_wrap_notes(g_upd_notes,
+                   (int)strlen(g_upd_notes) >= UPD_NOTES_CAP - 1);
+    upd_add_line(0, "");
+    if (g_upd_has_prev) {
+        snprintf(head, sizeof(head), "Previous release: v%s",
+                 g_upd_prev_version);
+        upd_add_line(1, head);
+        upd_wrap_notes(g_upd_prev_notes,
+                       (int)strlen(g_upd_prev_notes) >= UPD_NOTES_CAP - 1);
+    } else {
+        upd_add_line(1, "Previous release: none yet");
+        upd_add_line(0, "(only one release published so far)");
+    }
+    while (g_upd_nlines > 0 && !g_upd_lines[g_upd_nlines - 1][0])
+        g_upd_nlines--; /* no trailing blanks to scroll into */
+    g_upd_scroll = clampi(g_upd_scroll, 0, update_scroll_max());
+    boot_log("update notes view: %d lines (latest v%s, previous %s)",
+             g_upd_nlines, g_upd_new_version,
+             g_upd_has_prev ? g_upd_prev_version : "none");
+}
+/* Notes viewport + scrollbar, shared by both notes modes. */
+static void draw_upd_notes(Palette p) {
+    g_upd_scroll = clampi(g_upd_scroll, 0, update_scroll_max());
+    for (int i = 0; i < UPD_NOTES_VISIBLE; i++) {
+        int idx = g_upd_scroll + i;
+        if (idx >= g_upd_nlines) break;
+        int kind = g_upd_line_kind[idx];
+        unsigned int color = kind == 1 ? accent()
+                             : kind == 2 ? p.sub : p.ink;
+        float scale = kind == 1 ? 1.0f : 0.92f;
+        text_at(UPD_NOTES_X,
+                UPD_NOTES_TOP + 18 + i * UPD_NOTES_LINE_H,
+                color, scale, g_upd_lines[idx]);
+    }
+    if (g_upd_nlines > UPD_NOTES_VISIBLE) {
+        int tx = UPD_PANEL_X + UPD_PANEL_W - 30;
+        int ty = UPD_NOTES_TOP + 2;
+        int th = UPD_NOTES_VISIBLE * UPD_NOTES_LINE_H;
+        rrect(tx, ty, 6, th, 3, p.card2);
+        int thumb = th * UPD_NOTES_VISIBLE / g_upd_nlines;
+        if (thumb < 28) thumb = 28;
+        int maxs = update_scroll_max();
+        int off = maxs > 0 ? (th - thumb) * g_upd_scroll / maxs : 0;
+        rrect(tx, ty + off, 6, thumb, 3, accent());
+    }
+}
 /* Update panel overlay, drawn over whatever screen is up. */
 static void draw_update_dialog(void) {
     Palette p = pal();
@@ -6671,7 +7098,8 @@ static void draw_update_dialog(void) {
     int save_lx = g_local_dx, save_ly = g_local_dy, save_a = g_local_alpha;
     g_draw_dx = g_draw_dy = g_local_dx = g_local_dy = 0; g_local_alpha = 255;
     drect(0, 0, SCR_W, SCR_H, RGBA8(0, 0, 0, 175)); /* dim backdrop */
-    int px = 120, py = 44, pw = 720, ph = 452;
+    int px = UPD_PANEL_X, py = UPD_PANEL_Y;
+    int pw = UPD_PANEL_W, ph = UPD_PANEL_H;
     rrect_outline(px, py, pw, ph, 18, 2, accent(), p.card);
     char title[96], sub[160];
     if (g_upd_dialog_mode == UPD_DLG_URL) {
@@ -6685,6 +7113,12 @@ static void draw_update_dialog(void) {
     } else if (g_upd_dialog_mode == UPD_DLG_DONE) {
         snprintf(title, sizeof(title), "Download complete");
         snprintf(sub, sizeof(sub), "One manual step left (VitaShell):");
+    } else if (g_upd_dialog_mode == UPD_DLG_UPTODATE) {
+        snprintf(title, sizeof(title), "You're up to date: v%s",
+                 CC_VERSION_STR);
+        snprintf(sub, sizeof(sub),
+                 "Latest release is v%s - its notes, and the previous "
+                 "release's, below", g_upd_new_version);
     } else {
         snprintf(title, sizeof(title), "Update available: v%s",
                  g_upd_new_version);
@@ -6695,29 +7129,46 @@ static void draw_update_dialog(void) {
     text_center(SCR_W / 2, py + 44, p.ink, 1.45f, title);
     text_center(SCR_W / 2, py + 74, p.sub, 0.95f, sub);
     drect(px + 36, py + 90, pw - 72, 1, p.line);
-    if (g_upd_dialog_mode == UPD_DLG_OPTIONS) {
-        text_at(px + 40, py + 118, accent(), 1.0f, "What's new:");
-        draw_wrapped(px + 40, py + 144, pw - 80, 0.92f, p.ink,
-                     g_upd_notes, 8, 21);
+    if (g_upd_dialog_mode == UPD_DLG_OPTIONS ||
+        g_upd_dialog_mode == UPD_DLG_UPTODATE) {
+        draw_upd_notes(p);
         char info[192];
-        if (g_upd_asset_url[0] && g_upd_asset_size > 0)
-            snprintf(info, sizeof(info), "Download: %s (%.1f MB)",
-                     g_upd_asset_name,
-                     g_upd_asset_size / 1048576.0);
-        else if (g_upd_asset_url[0])
-            snprintf(info, sizeof(info), "Download: %s",
-                     g_upd_asset_name);
-        else
+        if (g_upd_dialog_mode == UPD_DLG_OPTIONS) {
+            if (g_upd_asset_url[0] && g_upd_asset_size > 0)
+                snprintf(info, sizeof(info), "Download: %s (%.1f MB)",
+                         g_upd_asset_name,
+                         g_upd_asset_size / 1048576.0);
+            else if (g_upd_asset_url[0])
+                snprintf(info, sizeof(info), "Download: %s",
+                         g_upd_asset_name);
+            else
+                snprintf(info, sizeof(info),
+                         "No .vpk asset in this release - use View URL.");
+        } else if (g_upd_has_prev) {
             snprintf(info, sizeof(info),
-                     "No .vpk asset in this release - use View URL.");
+                     "Latest v%s  |  Previous v%s",
+                     g_upd_new_version, g_upd_prev_version);
+        } else {
+            snprintf(info, sizeof(info), "Latest v%s  |  No previous "
+                     "release yet", g_upd_new_version);
+        }
         text_center(SCR_W / 2, py + 338, p.sub, 0.9f, info);
-        ui_button(px + 36, py + 356, 208, 48, 900,
-                  g_upd_asset_url[0] ? "Download VPK" :
-                                       "Download VPK (none)", 1);
-        ui_button(px + 256, py + 356, 208, 48, 901, "View URL", 0);
-        ui_button(px + 476, py + 356, 208, 48, 902, "Later", 0);
-        text_center(SCR_W / 2, py + 430, p.sub, 0.9f,
-                    "Cross Select   D-pad / touch Choose   Circle Later");
+        if (g_upd_dialog_mode == UPD_DLG_OPTIONS) {
+            ui_button(px + 36, py + 356, 208, 48, 900,
+                      g_upd_asset_url[0] ? "Download VPK" :
+                                           "Download VPK (none)", 1);
+            ui_button(px + 256, py + 356, 208, 48, 901, "View URL", 0);
+            ui_button(px + 476, py + 356, 208, 48, 902, "Later", 0);
+            text_center(SCR_W / 2, py + 430, p.sub, 0.9f,
+                        "Up/Down Scroll notes   Left/Right Choose   "
+                        "Cross Select   Circle Later");
+        } else {
+            ui_button(px + 146, py + 356, 208, 48, 901, "View URL", 0);
+            ui_button(px + 366, py + 356, 208, 48, 902, "Close", 1);
+            text_center(SCR_W / 2, py + 430, p.sub, 0.9f,
+                        "Up/Down Scroll notes   Left/Right Choose   "
+                        "Cross Select   Circle Close");
+        }
     } else if (g_upd_dialog_mode == UPD_DLG_URL) {
         draw_wrapped(px + 60, py + 150, pw - 120, 1.05f, accent(),
                      g_upd_release_url, 4, 28);
@@ -6904,8 +7355,10 @@ static void draw_about(void) {
         "or rooms, right stick volume/channel or brightness/hue.",
         "Touch works everywhere too.",
         "Updates: Settings > Check for updates (auto-checks once",
-        "40s after launch if enabled). Downloads land in",
-        "ux0:data/couchcommander/update.vpk - install in VitaShell.",
+        "40s after launch if enabled). The panel shows the latest",
+        "and previous release notes - Up/Down or drag to scroll.",
+        "Downloads land in ux0:data/couchcommander/update.vpk -",
+        "install in VitaShell.",
     };
     int y = 118;
     for (unsigned i = 0; i < sizeof(lines) / sizeof(lines[0]); i++) {

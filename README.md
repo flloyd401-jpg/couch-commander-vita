@@ -5,7 +5,7 @@ The Vita has no IR blaster, so this controls **Smart TVs and smart lights
 over Wi-Fi** — same design, couch-buddy icon, colors, device model and
 protocol logic as the Android app. Native 960×544 layout.
 
-Title ID: `CCMD00001` · Version 01.18 · Config: `ux0:data/couchcommander/config.txt`
+Title ID: `CCMD00001` · Version 01.19 · Config: `ux0:data/couchcommander/config.txt`
 
 ## Screenshots
 
@@ -86,8 +86,10 @@ live % + throttled sends, color swatches, hue rotate, themes)
 **App**: Wi-Fi discovery per platform + manual IP add, rooms with
 L/R tab switching, rename/room/MAC/token editing, OLED/LCD/Light
 themes, 7 accent colors (green default), config persists on ux0.
-GitHub update check (v01.18, see below): Settings → **Check for
-updates** / **Auto-check for updates**.
+GitHub update check (v01.18, two-release notes panel v01.19, see
+below): Settings → **Check for updates** / **Auto-check for
+updates** — the panel shows the latest release's notes with the
+previous release's underneath, scrollable.
 System keyboard (v01.06): rename/room/MAC/token/extra, manual IP/name,
 TV search and type-on-TV all open the Vita system IME dialog
 (sceImeDialog, SCE_SYSMODULE_IME; extended-number layout for IPs,
@@ -412,7 +414,7 @@ Touch power toggle unchanged. Triangle Edit / theme-stop and L/R
 actions also work while a power button is focused. TV pad Power
 was already focusable (initial focus, accent outline).
 
-## v01.18 GitHub-release update checking
+## v01.18 GitHub-release update checking (+ v01.19 two-release notes)
 
 Settings gains **Check for updates** (shows current version +
 last-checked time) and **Auto-check for updates** (toggle,
@@ -425,16 +427,25 @@ the extra fields; default **on**).
   stack as Govee cloud — UI, theme pump, power probe and ADB
   never block on it. The main loop polls a result flag and shows
   the toast/dialog when the worker finishes.
-- It GETs
-  `https://api.github.com/repos/flloyd401-jpg/couch-commander-vita/releases/latest`
-  with a `CouchCommander-Vita/01.18` User-Agent (repo slug is the
-  single `CC_GITHUB_REPO` define in `src/main.c`). The release
-  `tag_name` is compared numerically per dotted component,
-  leading `v` stripped: `v01.19` and `v1.19` are both newer than
-  01.18; `v1.9` is not.
-- Newer release → panel with the new version and release-notes
-  summary, **Download VPK** / **View URL** / **Later** (D-pad,
-  stick or touch; Circle = Later). Download follows redirects
+- It GETs (v01.19: latest **two** releases in one request)
+  `https://api.github.com/repos/flloyd401-jpg/couch-commander-vita/releases?per_page=2`
+  with a `CouchCommander-Vita/01.19` User-Agent (repo slug is the
+  single `CC_GITHUB_REPO` define in `src/main.c`). The latest
+  release's `tag_name` is compared numerically per dotted
+  component, leading `v` stripped: `v01.20` and `v1.20` are both
+  newer than 01.19; `v1.9` is not. Each release object is parsed
+  in isolation (brace-depth scan respecting JSON strings), so
+  braces/quotes inside a release body can't fake a boundary, and
+  only the latest release's `.vpk` asset / page URL are used for
+  Download / View URL — the previous release is notes-only.
+- Newer release → panel: "Update available: vX", **What's new in
+  vX (latest)** with the full release body, then **Previous
+  release: vY** with its notes underneath, in one scrollable
+  view (markdown flattened for the Vita font; D-pad/stick
+  Up/Down scrolls a line, L/R pages, touch-drag on the notes
+  scrolls, scrollbar shows position). **Download VPK** /
+  **View URL** / **Later** below (Left/Right chooses, Cross or
+  tap activates, Circle = Later). Download follows redirects
   (GitHub 302s to signed storage) to
   `ux0:data/couchcommander/update.vpk` with a progress bar/%
   (Later hides the panel; the download keeps running). The file
@@ -448,8 +459,13 @@ the extra fields; default **on**).
   already-extracted app directory — replacing the running app
   in place has no safe, documented API and risks a corrupt
   install, so the app downloads and VitaShell installs.
-- No update: auto-check is quiet, manual check toasts
-  "You're up to date". Offline/error/404: auto-check is silent,
+- No update: auto-check is **quiet** (no panel, no toast);
+  a manual check opens the same notes panel as "You're up to
+  date: v01.19" — latest release notes + previous release notes
+  underneath, scrollable the same way, with **View URL** /
+  **Close**. If only one release exists the panel says
+  "Previous release: none yet". Offline/error/404: auto-check
+  is silent,
   manual check toasts the HTTP status or sceHttp error code.
   **Until the GitHub repo and its first published release exist,
   the API returns 404** — that is expected, not a bug. Every

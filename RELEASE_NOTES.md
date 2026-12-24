@@ -1,7 +1,7 @@
-# Couch Commander Vita v01.18
+# Couch Commander Vita v01.19
 
 The network half of Couch Commander as PS Vita homebrew: Smart TVs (Roku, LG webOS, Samsung, Fire TV, Android/Google TV via ADB) and 7 smart-light brands over Wi-Fi, Govee cloud scenes + API key, 14 animated segment themes (Cross play, Circle back keeps playing, Triangle stop/freeze), rooms, OLED/LCD/light themes, animations, system keyboard, peeking-buddy LiveArea, power-state fetch, D-pad power focus. Vita 1000/2000/PSTV, native 960x544. No IR (Vita has no blaster).
 
-New in 01.18: GitHub-release update checking - Settings > Check for updates (auto-check ~40s after launch, toggleable); downloads update.vpk to ux0:data/couchcommander/ for VitaShell install.
+New in 01.19: the update prompt now shows what's new. The GitHub check fetches the latest two releases in one request (releases?per_page=2), and the panel shows the latest version with its full release notes, then the previous release's version and notes underneath - one scrollable view (D-pad/stick Up/Down, L/R to page, touch-drag on the notes, scrollbar). Asks Download VPK / View URL / Later as before. A manual Check for updates that finds no newer release opens the same latest + previous notes panel ("You're up to date", View URL / Close); the auto-check stays quiet when there's no update. Only the latest release's .vpk is ever offered for download.
 
-Install: HENkaku/h-encore/Enso with unsafe homebrew enabled; copy the VPK to the Vita and install in VitaShell. Title ID CCMD00001.
+Install: HENkaku/h-encore/Enso with unsafe homebrew enabled; copy the VPK to the Vita and install in VitaShell. Title ID CCMD00001. Updating from 01.18: Settings > Check for updates > Download VPK, then install ux0:data/couchcommander/update.vpk in VitaShell - devices and settings are kept.
