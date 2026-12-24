@@ -1,6 +1,6 @@
 #define _GNU_SOURCE
 /*
- * Couch Commander for PS Vita — v01.23
+ * Couch Commander for PS Vita — v01.26
  * Network universal remote: Smart TVs + smart lights over Wi-Fi.
  * (Vita has no IR blaster; this is the no-blaster half of the Android app,
  *  reusing its design, icon, colors, device model and protocol logic.)
@@ -47,6 +47,15 @@
 #include <mbedtls/pk.h>
 #include <mbedtls/bignum.h>
 #include <mbedtls/md.h>
+#include <mbedtls/ssl.h>
+#include <mbedtls/net_sockets.h>
+#include <psp2/io/dirent.h>
+#include <mbedtls/entropy.h>
+#include <mbedtls/ctr_drbg.h>
+#include <mbedtls/x509_crt.h>
+#include <psp2/promoterutil.h>
+#include <zlib.h>
+#include "ca_roots.h"
 
 #define SCR_W 960
 #define SCR_H 544
@@ -59,9 +68,9 @@
  * (param.sfo APP_VER, "01.19" form). Numeric components are what
  * the update checker compares against the GitHub release tag, so
  * v01.20 / v1.20 / v02.00 all read as newer than 01.19. */
-#define CC_VERSION_STR "01.23"
+#define CC_VERSION_STR "01.26"
 #define CC_VERSION_MAJOR 1
-#define CC_VERSION_MINOR 23
+#define CC_VERSION_MINOR 26
 #define CC_USER_AGENT "CouchCommander-Vita/" CC_VERSION_STR
 /* GitHub repo the update checker polls (releases?per_page=2, so
  * the panel can show the latest AND previous release notes).
@@ -2492,12 +2501,14 @@ static int g_ime_active; /* tentative; defined with IME below */
 static int g_focus;      /* tentative; defined with UI state below */
 enum UpdResult {
     UPD_RES_NONE = 0, UPD_RES_UPTODATE, UPD_RES_NEWER, UPD_RES_ERROR,
-    UPD_RES_DOWNLOADED, UPD_RES_DL_ERROR
+    UPD_RES_DOWNLOADED, UPD_RES_DL_ERROR,
+    UPD_RES_INSTALLED, UPD_RES_INSTALL_ERROR
 };
 enum UpdDialogMode {
     UPD_DLG_OPTIONS = 0, /* update available: notes + Download/View/Later */
     UPD_DLG_UPTODATE,    /* manual check, no newer: notes + View/Close */
-    UPD_DLG_URL, UPD_DLG_PROGRESS, UPD_DLG_DONE
+    UPD_DLG_URL, UPD_DLG_PROGRESS, UPD_DLG_DONE,
+    UPD_DLG_INSTALLING, UPD_DLG_INSTALLED
 };
 static volatile int g_upd_busy = 0; /* 0 idle, 1 checking, 2 downloading */
 static volatile int g_upd_result_ready = 0;
@@ -2747,6 +2758,287 @@ static void https_close_ids(int tmpl, int conn, int req) {
     if (conn >= 0) sceHttpDeleteConnection(conn);
     if (tmpl >= 0) sceHttpDeleteTemplate(tmpl);
 }
+
+/* ---- mbedTLS HTTPS (update check/download primary path) ----
+ * Sony sceSsl is a 2014 TLS stack: modern GitHub endpoints reject /
+ * fail its handshake, and sceHttp errors there are opaque. mbedTLS
+ * is already linked for ADB RSA, so updates use it directly:
+ * TLS 1.2, SNI + hostname verify against embedded public roots
+ * (ca_roots.h: DigiCert G2/G3, ISRG X1, Sectigo R46, USERTrust --
+ * covers api.github.com, github.com and the signed asset CDN),
+ * DNS via sceNetResolver, socket via the proven tcp_connect.
+ * Redirects (asset 302 to signed storage) and chunked encoding
+ * are handled; body streams to a sink callback. sceHttp remains
+ * as fallback if this path fails before any body byte. */
+typedef int (*HttpsSink)(void *ctx, const unsigned char *data, int len);
+static int cc_entropy(void *ctx, unsigned char *out, size_t len) {
+    (void)ctx;
+    return sceKernelGetRandomNumber(out, len) == 0 ? 0 : -1;
+}
+static int cc_bio_send(void *ctx, const unsigned char *buf, size_t len) {
+    int s = *(int *)ctx;
+    int r = sceNetSend(s, buf, (int)len, 0);
+    if (r < 0) {
+        int e = net_errno();
+        if (e == SCE_NET_EAGAIN || e == SCE_NET_EWOULDBLOCK)
+            return MBEDTLS_ERR_SSL_WANT_WRITE;
+        return MBEDTLS_ERR_NET_SEND_FAILED;
+    }
+    return r;
+}
+static int cc_bio_recv(void *ctx, unsigned char *buf, size_t len) {
+    int s = *(int *)ctx;
+    int r = sceNetRecv(s, buf, (int)len, 0);
+    if (r < 0) {
+        int e = net_errno();
+        if (e == SCE_NET_EAGAIN || e == SCE_NET_EWOULDBLOCK)
+            return MBEDTLS_ERR_SSL_WANT_READ;
+        return MBEDTLS_ERR_NET_RECV_FAILED;
+    }
+    return r; /* 0 = orderly close */
+}
+typedef struct {
+    mbedtls_ssl_context *ssl;
+    unsigned char buf[8192];
+    int pos, len, eof;
+} HttpsReader;
+static int hr_fill(HttpsReader *hr) {
+    if (hr->pos < hr->len) return hr->len - hr->pos;
+    if (hr->eof) return 0;
+    for (;;) {
+        int r = mbedtls_ssl_read(hr->ssl, hr->buf, sizeof(hr->buf));
+        if (r == MBEDTLS_ERR_SSL_WANT_READ ||
+            r == MBEDTLS_ERR_SSL_WANT_WRITE) continue;
+        if (r == MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY || r == 0) {
+            hr->eof = 1; return 0;
+        }
+        if (r < 0) return r;
+        hr->pos = 0; hr->len = r;
+        return r;
+    }
+}
+/* Read one CRLF/LF line (headers, chunk sizes). Returns len or <0. */
+static int hr_line(HttpsReader *hr, char *out, int cap) {
+    int o = 0;
+    for (;;) {
+        int avail = hr_fill(hr);
+        if (avail < 0) return avail;
+        if (avail == 0) break;
+        unsigned char c = hr->buf[hr->pos++];
+        if (c == '\n') break;
+        if (c != '\r' && o < cap - 1) out[o++] = (char)c;
+    }
+    out[o] = 0;
+    return o;
+}
+static int hr_exact(HttpsReader *hr, long long n, HttpsSink sink, void *ctx,
+                    long long *total) {
+    while (n > 0) {
+        int avail = hr_fill(hr);
+        if (avail < 0) return avail;
+        if (avail == 0) return -1; /* truncated */
+        int take = avail < n ? avail : (int)n;
+        if (sink(ctx, hr->buf + hr->pos, take) < 0) return -2;
+        hr->pos += take; n -= take; *total += take;
+    }
+    return 0;
+}
+static int resolve_host(const char *host, char *ip, int cap) {
+    /* literal IPv4? */
+    unsigned char m[4]; (void)m;
+    int dots = 0, digits = 1;
+    for (const char *p = host; *p; p++) {
+        if (*p == '.') dots++;
+        else if (!isdigit((unsigned char)*p)) digits = 0;
+    }
+    if (digits && dots == 3) { copy_str(ip, cap, host); return 0; }
+    int rid = sceNetResolverCreate("cc-dns", NULL, 0);
+    if (rid < 0) return rid;
+    SceNetInAddr addr; memset(&addr, 0, sizeof(addr));
+    int r = sceNetResolverStartNtoa(rid, host, &addr, 5, 2, 0);
+    sceNetResolverDestroy(rid);
+    if (r < 0) return r;
+    const unsigned char *b = (const unsigned char *)&addr;
+    snprintf(ip, cap, "%u.%u.%u.%u", b[0], b[1], b[2], b[3]);
+    return 0;
+}
+/* One HTTPS GET (following <=5 redirects). On success returns 0,
+ * status/total/clen filled, body delivered to sink (only for the
+ * final response). err_out gets mbedTLS/DNS/socket error. */
+static int https_fetch_mbed(const char *url, const char *accept,
+                            HttpsSink sink, void *ctx,
+                            int *status_out, long long *total_out,
+                            long long *clen_out, int *err_out) {
+    *status_out = 0; *total_out = 0; *clen_out = 0; *err_out = 0;
+    static char cur[2048];
+    copy_str(cur, sizeof(cur), url);
+    for (int hop = 0; hop <= 5; hop++) {
+        char host[256] = "", path[1792] = "/";
+        int port = 443;
+        const char *p = cur;
+        if (!strncmp(p, "https://", 8)) p += 8;
+        else if (!strncmp(p, "http://", 7)) { p += 7; port = 80; }
+        else { *err_out = -10; return -1; }
+        const char *slash = strchr(p, '/');
+        const char *hend = slash ? slash : p + strlen(p);
+        const char *colon = NULL;
+        for (const char *q = p; q < hend; q++) if (*q == ':') colon = q;
+        int hlen = (int)((colon ? colon : hend) - p);
+        if (hlen <= 0 || hlen >= (int)sizeof(host)) { *err_out = -11; return -1; }
+        snprintf(host, sizeof(host), "%.*s", hlen, p);
+        if (colon) port = atoi(colon + 1);
+        if (slash) copy_str(path, sizeof(path), slash);
+        char ip[48] = "";
+        int r = resolve_host(host, ip, sizeof(ip));
+        if (r < 0) {
+            boot_log("update mbed dns %s failed 0x%08x", host, r);
+            *err_out = r; return -1;
+        }
+        int sock = tcp_connect(ip, port, 10000);
+        if (sock < 0) { *err_out = g_net_last_err; return -1; }
+        set_timeouts(sock, 20000);
+        mbedtls_entropy_context entropy;
+        mbedtls_ctr_drbg_context drbg;
+        mbedtls_ssl_context ssl;
+        mbedtls_ssl_config conf;
+        mbedtls_x509_crt ca;
+        mbedtls_entropy_init(&entropy);
+        mbedtls_ctr_drbg_init(&drbg);
+        mbedtls_ssl_init(&ssl);
+        mbedtls_ssl_config_init(&conf);
+        mbedtls_x509_crt_init(&ca);
+        int rc = mbedtls_ctr_drbg_seed(&drbg, cc_entropy, NULL,
+                                       (const unsigned char *)"cc-upd", 6);
+        if (rc == 0)
+            rc = mbedtls_x509_crt_parse(&ca,
+                     (const unsigned char *)CC_CA_ROOTS,
+                     strlen(CC_CA_ROOTS) + 1);
+        if (rc == 0)
+            rc = mbedtls_ssl_config_defaults(&conf, MBEDTLS_SSL_IS_CLIENT,
+                     MBEDTLS_SSL_TRANSPORT_STREAM, MBEDTLS_SSL_PRESET_DEFAULT);
+        if (rc == 0) {
+            mbedtls_ssl_conf_authmode(&conf, MBEDTLS_SSL_VERIFY_REQUIRED);
+            mbedtls_ssl_conf_ca_chain(&conf, &ca, NULL);
+            mbedtls_ssl_conf_rng(&conf, mbedtls_ctr_drbg_random, &drbg);
+            mbedtls_ssl_conf_read_timeout(&conf, 20000);
+            rc = mbedtls_ssl_setup(&ssl, &conf);
+        }
+        if (rc == 0) rc = mbedtls_ssl_set_hostname(&ssl, host);
+        if (rc == 0) {
+            mbedtls_ssl_set_bio(&ssl, &sock, cc_bio_send, cc_bio_recv, NULL);
+            while ((rc = mbedtls_ssl_handshake(&ssl)) != 0) {
+                if (rc != MBEDTLS_ERR_SSL_WANT_READ &&
+                    rc != MBEDTLS_ERR_SSL_WANT_WRITE) break;
+            }
+        }
+        if (rc != 0) {
+            unsigned int flags = mbedtls_ssl_get_verify_result(&ssl);
+            boot_log("update mbed tls %s failed rc=-0x%04x verify=0x%x",
+                     host, -rc, flags);
+            *err_out = rc;
+            mbedtls_x509_crt_free(&ca); mbedtls_ssl_free(&ssl);
+            mbedtls_ssl_config_free(&conf); mbedtls_ctr_drbg_free(&drbg);
+            mbedtls_entropy_free(&entropy);
+            sceNetSocketClose(sock);
+            return -1;
+        }
+        char req[2304];
+        int reqlen = snprintf(req, sizeof(req),
+            "GET %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: %s\r\n"
+            "Accept: %s\r\n%sConnection: close\r\n\r\n",
+            path, host, CC_USER_AGENT,
+            accept ? accept : "*/*",
+            (accept && strstr(accept, "github"))
+                ? "X-GitHub-Api-Version: 2022-11-28\r\n" : "");
+        rc = mbedtls_ssl_write(&ssl, (const unsigned char *)req, reqlen);
+        HttpsReader hr; memset(&hr, 0, sizeof(hr)); hr.ssl = &ssl;
+        char line[1024];
+        int status = 0;
+        long long clen = -1;
+        int chunked = 0;
+        char location[2048] = "";
+        if (rc >= 0 && hr_line(&hr, line, sizeof(line)) >= 0)
+            sscanf(line, "HTTP/%*s %d", &status);
+        while (status && hr_line(&hr, line, sizeof(line)) > 0) {
+            if (!strncasecmp(line, "Content-Length:", 15))
+                clen = atoll(line + 15);
+            else if (!strncasecmp(line, "Transfer-Encoding:", 18) &&
+                     strcasestr(line, "chunked"))
+                chunked = 1;
+            else if (!strncasecmp(line, "Location:", 9)) {
+                const char *v = line + 9;
+                while (*v == ' ') v++;
+                copy_str(location, sizeof(location), v);
+            }
+        }
+        int fail = 0;
+        if (!status) fail = -20;
+        else if ((status == 301 || status == 302 || status == 303 ||
+                  status == 307 || status == 308) && location[0]) {
+            boot_log("update mbed redirect HTTP %d hop %d", status, hop + 1);
+            /* location may be relative to this host */
+            if (location[0] == '/') {
+                char abs[2048];
+                snprintf(abs, sizeof(abs), "https://%s%s", host, location);
+                copy_str(cur, sizeof(cur), abs);
+            } else copy_str(cur, sizeof(cur), location);
+            mbedtls_ssl_close_notify(&ssl);
+            mbedtls_x509_crt_free(&ca); mbedtls_ssl_free(&ssl);
+            mbedtls_ssl_config_free(&conf); mbedtls_ctr_drbg_free(&drbg);
+            mbedtls_entropy_free(&entropy);
+            sceNetSocketClose(sock);
+            continue;
+        } else {
+            *status_out = status;
+            *clen_out = clen > 0 ? clen : 0;
+            long long total = 0;
+            if (chunked) {
+                for (;;) {
+                    if (hr_line(&hr, line, sizeof(line)) < 0) { fail = -21; break; }
+                    long long n = strtoll(line, NULL, 16);
+                    if (n <= 0) {
+                        /* trailer lines until blank */
+                        while (hr_line(&hr, line, sizeof(line)) > 0) {}
+                        break;
+                    }
+                    if (hr_exact(&hr, n, sink, ctx, &total) < 0) { fail = -22; break; }
+                    hr_line(&hr, line, sizeof(line)); /* CRLF */
+                }
+            } else if (clen >= 0) {
+                if (hr_exact(&hr, clen, sink, ctx, &total) < 0) fail = -23;
+            } else {
+                for (;;) {
+                    int avail = hr_fill(&hr);
+                    if (avail < 0) { fail = avail; break; }
+                    if (avail == 0) break;
+                    if (sink(ctx, hr.buf + hr.pos, avail) < 0) { fail = -24; break; }
+                    total += avail; hr.pos += avail;
+                }
+            }
+            *total_out = total;
+        }
+        mbedtls_ssl_close_notify(&ssl);
+        mbedtls_x509_crt_free(&ca); mbedtls_ssl_free(&ssl);
+        mbedtls_ssl_config_free(&conf); mbedtls_ctr_drbg_free(&drbg);
+        mbedtls_entropy_free(&entropy);
+        sceNetSocketClose(sock);
+        if (fail) { *err_out = fail; return -1; }
+        boot_log("update mbed GET %s -> HTTP %d, %lld bytes", host,
+                 *status_out, *total_out);
+        return 0;
+    }
+    *err_out = -25;
+    return -1;
+}
+typedef struct { char *buf; int cap; int len; } MemSink;
+static int mem_sink(void *ctx, const unsigned char *data, int len) {
+    MemSink *m = ctx;
+    int take = len;
+    if (m->len + take > m->cap - 1) take = m->cap - 1 - m->len;
+    if (take > 0) memcpy(m->buf + m->len, data, take);
+    m->len += take;
+    return 0; /* truncate silently, caller checks total */
+}
 /* One HTTPS GET, sent and status read, body not yet read.
    Returns 0 with tmpl/conn/req/status filled, or -1 with err set
    to the sceHttp error. Caller reads via sceHttpReadData(req..)
@@ -2855,24 +3147,35 @@ static int update_check_worker(SceSize args, void *argp) {
     boot_log("update check start manual=%d current=v%s url=%s",
              g_upd_manual, CC_VERSION_STR, url);
     static char resp[524288]; /* two release objects + bodies */
-    int tmpl, conn, req, status = 0, err = 0;
-    if (https_get_open_follow(url, "application/vnd.github+json", 15,
-                              &tmpl, &conn, &req, &status, &err) < 0) {
-        g_upd_http_status = 0; g_upd_err = err;
-        boot_log("update check failed err=0x%08x (offline or TLS?)", err);
-        update_finish(UPD_RES_ERROR);
-        return sceKernelExitDeleteThread(0);
+    int status = 0, err = 0, total = 0, read_err = 0;
+    MemSink ms = { resp, (int)sizeof(resp), 0 };
+    long long mtotal = 0, mclen = 0;
+    if (https_fetch_mbed(url, "application/vnd.github+json",
+                         mem_sink, &ms, &status, &mtotal, &mclen,
+                         &err) == 0) {
+        total = ms.len;
+        resp[total] = 0;
+    } else {
+        boot_log("update check mbed failed err=%d, sceHttp fallback", err);
+        int tmpl, conn, req;
+        status = 0; err = 0;
+        if (https_get_open_follow(url, "application/vnd.github+json", 15,
+                                  &tmpl, &conn, &req, &status, &err) < 0) {
+            g_upd_http_status = 0; g_upd_err = err;
+            boot_log("update check failed err=0x%08x (offline or TLS?)", err);
+            update_finish(UPD_RES_ERROR);
+            return sceKernelExitDeleteThread(0);
+        }
+        while (total < (int)sizeof(resp) - 1) {
+            int n = sceHttpReadData(req, resp + total,
+                                    sizeof(resp) - 1 - total);
+            if (n < 0) { read_err = n; break; }
+            if (n == 0) break;
+            total += n;
+        }
+        resp[total] = 0;
+        https_close_ids(tmpl, conn, req);
     }
-    int total = 0, read_err = 0;
-    while (total < (int)sizeof(resp) - 1) {
-        int n = sceHttpReadData(req, resp + total,
-                                sizeof(resp) - 1 - total);
-        if (n < 0) { read_err = n; break; }
-        if (n == 0) break;
-        total += n;
-    }
-    resp[total] = 0;
-    https_close_ids(tmpl, conn, req);
     g_upd_http_status = status;
     boot_log("update check HTTP %d, %d bytes%s", status, total,
              read_err ? " (read error)" : "");
@@ -2957,29 +3260,25 @@ static int update_check_worker(SceSize args, void *argp) {
     update_finish(UPD_RES_NEWER);
     return sceKernelExitDeleteThread(0);
 }
+typedef struct {
+    SceUID fd;
+    long long done, expect;
+    int fail;
+} FileSink;
+static int file_sink(void *ctx, const unsigned char *data, int len) {
+    FileSink *f = ctx;
+    int w = sceIoWrite(f->fd, data, len);
+    if (w != len) { f->fail = w < 0 ? w : -1; return -1; }
+    f->done += len;
+    g_upd_dl_kb_done = (int)(f->done / 1024);
+    if (f->expect > 0)
+        g_upd_dl_percent = clampi((int)(f->done * 100 / f->expect), 0, 100);
+    return 0;
+}
 static int update_download_worker(SceSize args, void *argp) {
     (void)args; (void)argp;
     boot_log("update download start asset=%s size=%d -> %s",
              g_upd_asset_name, g_upd_asset_size, UPDATE_VPK_PATH);
-    int tmpl, conn, req, status = 0, err = 0;
-    if (https_get_open_follow(g_upd_asset_url, "application/octet-stream",
-                              30, &tmpl, &conn, &req, &status, &err) < 0) {
-        g_upd_http_status = 0; g_upd_err = err;
-        boot_log("update download failed err=0x%08x", err);
-        update_finish(UPD_RES_DL_ERROR);
-        return sceKernelExitDeleteThread(0);
-    }
-    g_upd_http_status = status;
-    if (status != 200) {
-        boot_log("update download HTTP %d", status);
-        https_close_ids(tmpl, conn, req);
-        update_finish(UPD_RES_DL_ERROR);
-        return sceKernelExitDeleteThread(0);
-    }
-    unsigned long long clen = 0;
-    if (sceHttpGetResponseContentLength(req, &clen) < 0) clen = 0;
-    long long expect = clen ? (long long)clen : g_upd_asset_size;
-    g_upd_dl_kb_total = (int)(expect / 1024);
     sceIoMkdir("ux0:data", 0777);
     sceIoMkdir(DATA_DIR, 0777);
     sceIoRemove(UPDATE_PART_PATH);
@@ -2989,27 +3288,47 @@ static int update_download_worker(SceSize args, void *argp) {
         g_upd_err = fd;
         boot_log("update download cannot open %s err=0x%08x",
                  UPDATE_PART_PATH, fd);
-        https_close_ids(tmpl, conn, req);
         update_finish(UPD_RES_DL_ERROR);
         return sceKernelExitDeleteThread(0);
     }
-    static unsigned char chunk[32768];
-    long long done = 0;
-    int fail_err = 0;
-    for (;;) {
-        int n = sceHttpReadData(req, chunk, sizeof(chunk));
-        if (n < 0) { fail_err = n; break; }
-        if (n == 0) break;
-        int w = sceIoWrite(fd, chunk, n);
-        if (w != n) { fail_err = w < 0 ? w : -1; break; }
-        done += n;
-        g_upd_dl_kb_done = (int)(done / 1024);
-        g_upd_dl_percent = expect > 0
-            ? clampi((int)(done * 100 / expect), 0, 100) : -1;
+    FileSink fs = { fd, 0, g_upd_asset_size, 0 };
+    g_upd_dl_kb_total = g_upd_asset_size / 1024;
+    int status = 0, err = 0;
+    long long total = 0, clen = 0;
+    int ok = https_fetch_mbed(g_upd_asset_url, "application/octet-stream",
+                              file_sink, &fs, &status, &total, &clen,
+                              &err) == 0 && status == 200 && !fs.fail;
+    if (!ok && fs.done == 0) {
+        /* sceHttp fallback (Sony TLS / vitals / iTLS systems) */
+        boot_log("update download mbed failed status=%d err=%d, "
+                 "sceHttp fallback", status, err);
+        int tmpl, conn, req;
+        status = 0; err = 0;
+        if (https_get_open_follow(g_upd_asset_url,
+                                  "application/octet-stream", 30,
+                                  &tmpl, &conn, &req, &status, &err) == 0 &&
+            status == 200) {
+            unsigned long long c2 = 0;
+            if (sceHttpGetResponseContentLength(req, &c2) == 0 && c2)
+                fs.expect = (long long)c2;
+            static unsigned char chunk[32768];
+            for (;;) {
+                int n = sceHttpReadData(req, chunk, sizeof(chunk));
+                if (n < 0) { fs.fail = n; break; }
+                if (n == 0) break;
+                if (file_sink(&fs, chunk, n) < 0) break;
+            }
+            total = fs.done;
+            ok = !fs.fail;
+            https_close_ids(tmpl, conn, req);
+        }
     }
     sceIoClose(fd);
-    https_close_ids(tmpl, conn, req);
-    if (!fail_err && expect > 0 && done != expect) fail_err = -2;
+    g_upd_http_status = status;
+    long long expect = clen ? clen : g_upd_asset_size;
+    int fail_err = fs.fail;
+    if (!ok && !fail_err) fail_err = err ? err : -1;
+    if (!fail_err && expect > 0 && fs.done != expect) fail_err = -2;
     if (!fail_err) { /* VPK is a zip: verify magic before offering it */
         unsigned char magic[4] = { 0, 0, 0, 0 };
         SceUID vf = sceIoOpen(UPDATE_PART_PATH, SCE_O_RDONLY, 0);
@@ -3024,7 +3343,7 @@ static int update_download_worker(SceSize args, void *argp) {
         sceIoRemove(UPDATE_PART_PATH);
         boot_log("update download failed err=%d after %lld bytes "
                  "(expected %lld), partial deleted",
-                 fail_err, done, expect);
+                 fail_err, fs.done, expect);
         update_finish(UPD_RES_DL_ERROR);
         return sceKernelExitDeleteThread(0);
     }
@@ -3038,22 +3357,204 @@ static int update_download_worker(SceSize args, void *argp) {
         return sceKernelExitDeleteThread(0);
     }
     g_upd_dl_percent = 100;
-    boot_log("update download complete: %lld bytes at %s "
-             "(install via VitaShell)", done, UPDATE_VPK_PATH);
+    boot_log("update download complete: %lld bytes at %s",
+             fs.done, UPDATE_VPK_PATH);
     update_finish(UPD_RES_DOWNLOADED);
+    return sceKernelExitDeleteThread(0);
+}
+/* ---- in-app install: extract VPK + PromoteImport ----
+ * A .vpk is a zip of the app folder. Extract to ux0:/temp/game
+ * (the Content Manager import staging dir VitaShell also uses),
+ * then scePromoterUtilityPromoteImport installs it over the
+ * running title -- the same promoter path VitaShell uses after
+ * unzipping. Entries are path-checked (no absolute, no ..),
+ * eboot.bin + sce_sys/param.sfo must be present, and any failure
+ * leaves the staged update.vpk for manual VitaShell install. */
+static int mkdirs_for(const char *path) {
+    char tmp[512];
+    copy_str(tmp, sizeof(tmp), path);
+    for (char *p = tmp + 1; *p; p++) {
+        if (*p == '/') { *p = 0; sceIoMkdir(tmp, 0777); *p = '/'; }
+    }
+    return 0;
+}
+static int remove_tree(const char *path) {
+    SceUID d = sceIoDopen(path);
+    if (d < 0) return sceIoRemove(path);
+    SceIoDirent ent;
+    while (sceIoDread(d, &ent) > 0) {
+        if (!strcmp(ent.d_name, ".") || !strcmp(ent.d_name, ".."))
+            continue;
+        char child[512];
+        snprintf(child, sizeof(child), "%s/%s", path, ent.d_name);
+        if (SCE_S_ISDIR(ent.d_stat.st_mode)) remove_tree(child);
+        else sceIoRemove(child);
+    }
+    sceIoDclose(d);
+    return sceIoRmdir(path);
+}
+static unsigned int rd32le(const unsigned char *p) {
+    return p[0] | (p[1] << 8) | ((unsigned int)p[2] << 16) |
+           ((unsigned int)p[3] << 24);
+}
+static unsigned int rd16le(const unsigned char *p) {
+    return p[0] | (p[1] << 8);
+}
+static int vpk_extract(const char *vpk, const char *dest) {
+    SceUID fd = sceIoOpen(vpk, SCE_O_RDONLY, 0);
+    if (fd < 0) return fd;
+    long long fsize = sceIoLseek(fd, 0, SCE_SEEK_END);
+    /* find End Of Central Directory (last <=64KB+22) */
+    int tail_cap = fsize < 66000 ? (int)fsize : 66000;
+    unsigned char *tail = malloc(tail_cap);
+    if (!tail) { sceIoClose(fd); return -100; }
+    sceIoLseek(fd, fsize - tail_cap, SCE_SEEK_SET);
+    if (sceIoRead(fd, tail, tail_cap) != tail_cap) {
+        free(tail); sceIoClose(fd); return -101;
+    }
+    int eocd = -1;
+    for (int i = tail_cap - 22; i >= 0; i--) {
+        if (rd32le(tail + i) == 0x06054b50) { eocd = i; break; }
+    }
+    if (eocd < 0) { free(tail); sceIoClose(fd); return -102; }
+    int nent = rd16le(tail + eocd + 10);
+    unsigned int cd_off = rd32le(tail + eocd + 16);
+    free(tail);
+    remove_tree(dest);
+    sceIoMkdir("ux0:/temp", 0777);
+    sceIoMkdir(dest, 0777);
+    int have_eboot = 0, have_sfo = 0, rc = 0;
+    long long cd = cd_off;
+    for (int i = 0; i < nent && rc == 0; i++) {
+        unsigned char ch[46];
+        sceIoLseek(fd, cd, SCE_SEEK_SET);
+        if (sceIoRead(fd, ch, 46) != 46 || rd32le(ch) != 0x02014b50) {
+            rc = -103; break;
+        }
+        int method = rd16le(ch + 10);
+        unsigned int csize = rd32le(ch + 20);
+        unsigned int usize = rd32le(ch + 24);
+        int nlen = rd16le(ch + 28), elen = rd16le(ch + 30),
+            clen2 = rd16le(ch + 32);
+        unsigned int lho = rd32le(ch + 42);
+        char name[256];
+        if (nlen >= (int)sizeof(name)) { rc = -104; break; }
+        if (sceIoRead(fd, name, nlen) != nlen) { rc = -105; break; }
+        name[nlen] = 0;
+        cd += 46 + nlen + elen + clen2;
+        if (name[0] == '/' || strstr(name, "..")) { rc = -106; break; }
+        int is_dir = nlen > 0 && name[nlen - 1] == '/';
+        char out[512];
+        snprintf(out, sizeof(out), "%s/%s", dest, name);
+        if (is_dir) { mkdirs_for(out); sceIoMkdir(out, 0777); continue; }
+        if (!strcmp(name, "eboot.bin")) have_eboot = 1;
+        if (!strcmp(name, "sce_sys/param.sfo")) have_sfo = 1;
+        /* local header: skip name+extra to reach data */
+        unsigned char lh[30];
+        sceIoLseek(fd, lho, SCE_SEEK_SET);
+        if (sceIoRead(fd, lh, 30) != 30 || rd32le(lh) != 0x04034b50) {
+            rc = -107; break;
+        }
+        long long data_off = (long long)lho + 30 + rd16le(lh + 26) +
+                             rd16le(lh + 28);
+        mkdirs_for(out);
+        SceUID of = sceIoOpen(out, SCE_O_WRONLY | SCE_O_CREAT |
+                              SCE_O_TRUNC, 0666);
+        if (of < 0) { rc = of; break; }
+        sceIoLseek(fd, data_off, SCE_SEEK_SET);
+        if (method == 0) {
+            unsigned int left = csize;
+            unsigned char buf[16384];
+            while (left && rc == 0) {
+                int take = left < sizeof(buf) ? (int)left : (int)sizeof(buf);
+                int n = sceIoRead(fd, buf, take);
+                if (n <= 0 || sceIoWrite(of, buf, n) != n) rc = -108;
+                else left -= n;
+            }
+        } else if (method == 8) {
+            z_stream zs; memset(&zs, 0, sizeof(zs));
+            if (inflateInit2(&zs, -15) != Z_OK) rc = -109;
+            else {
+                unsigned char inb[16384], outb[16384];
+                unsigned int left = csize;
+                long long produced = 0;
+                int zr = Z_OK;
+                while (zr == Z_OK && rc == 0) {
+                    if (zs.avail_in == 0 && left) {
+                        int take = left < sizeof(inb) ? (int)left
+                                                      : (int)sizeof(inb);
+                        int n = sceIoRead(fd, inb, take);
+                        if (n <= 0) { rc = -110; break; }
+                        left -= n;
+                        zs.next_in = inb; zs.avail_in = n;
+                    }
+                    zs.next_out = outb; zs.avail_out = sizeof(outb);
+                    zr = inflate(&zs, Z_NO_FLUSH);
+                    int have = (int)sizeof(outb) - (int)zs.avail_out;
+                    if (have && sceIoWrite(of, outb, have) != have)
+                        rc = -111;
+                    produced += have;
+                    if (zr == Z_STREAM_END) break;
+                    if (zr != Z_OK && zr != Z_BUF_ERROR) rc = -112;
+                    if (zr == Z_BUF_ERROR && !left) rc = -113;
+                }
+                inflateEnd(&zs);
+                if (!rc && produced != (long long)usize) rc = -114;
+            }
+        } else rc = -115;
+        sceIoClose(of);
+        boot_log("update install extract %s (%u bytes) rc=%d",
+                 name, usize, rc);
+    }
+    sceIoClose(fd);
+    if (!rc && (!have_eboot || !have_sfo)) rc = -116;
+    return rc;
+}
+static int update_install_worker(SceSize args, void *argp) {
+    (void)args; (void)argp;
+    boot_log("update install start from %s", UPDATE_VPK_PATH);
+    int r = vpk_extract(UPDATE_VPK_PATH, "ux0:/temp/game");
+    if (r == 0) {
+        r = scePromoterUtilityInit();
+        boot_log("update install promoter init 0x%08x", r);
+        if (r >= 0) {
+            ScePromoterUtilityImportParams prm;
+            memset(&prm, 0, sizeof(prm));
+            copy_str(prm.path, sizeof(prm.path), "ux0:/temp/game");
+            copy_str(prm.titleid, sizeof(prm.titleid), "CCMD00001");
+            prm.type = SCE_PKG_TYPE_VITA;
+            prm.attribute = 0;
+            r = scePromoterUtilityPromoteImport(&prm);
+            boot_log("update install PromoteImport 0x%08x", r);
+            scePromoterUtilityExit();
+        }
+    }
+    if (r < 0) {
+        g_upd_err = r;
+        boot_log("update install failed err=%d (staged VPK kept)", r);
+        update_finish(UPD_RES_INSTALL_ERROR);
+    } else {
+        boot_log("update install complete - relaunch to run new version");
+        update_finish(UPD_RES_INSTALLED);
+    }
     return sceKernelExitDeleteThread(0);
 }
 static int update_start_thread(int downloading) {
     if (g_upd_busy || g_upd_result_ready) return -1;
-    g_upd_busy = downloading ? 2 : 1;
+    g_upd_busy = downloading ? downloading : 1;
     g_upd_result = UPD_RES_NONE;
     g_upd_http_status = 0; g_upd_err = 0; g_upd_no_release = 0;
     g_upd_dl_percent = -1; g_upd_dl_kb_done = 0; g_upd_dl_kb_total = 0;
     SceUID thid = sceKernelCreateThread(
         "cc-update",
+        downloading == 3 ? update_install_worker :
         downloading ? update_download_worker : update_check_worker,
-        0x10000140, /* below main thread priority: UI stays smooth */
-        256 * 1024, 0, SCE_KERNEL_CPU_MASK_USER_ALL, NULL);
+        /* 0x10000140 was INVALID (user priority range ends at
+           0x100001BF encoded 64..191; 0x140=320) -- CreateThread
+           failed 0x80028023 and no check ever ran (v01.23 photo).
+           0x10000100 is the documented default priority. */
+        0x10000100,
+        512 * 1024, 0, SCE_KERNEL_CPU_MASK_USER_ALL, NULL);
     if (thid < 0) {
         boot_log("update thread create failed 0x%08x", thid);
         g_upd_busy = 0; g_upd_err = thid;
@@ -3093,7 +3594,7 @@ static void update_dialog_open(int mode) {
         update_notes_build(); /* latest + previous, pre-wrapped */
         g_upd_scroll = 0;
     }
-    g_focus = mode == UPD_DLG_OPTIONS ? 900 : 902;
+    g_focus = (mode == UPD_DLG_OPTIONS || mode == UPD_DLG_DONE) ? 900 : 902;
 }
 static void update_dialog_close(void) {
     g_upd_dialog_open = 0;
@@ -3113,6 +3614,13 @@ static void update_download_start(void) {
 }
 /* Main-loop poll: consume worker results, fire the delayed
    auto-check. Never blocks; safe to call every frame. */
+static void update_install_start(void) {
+    if (update_start_thread(3) < 0) {
+        set_status("Install could not start err 0x%08x", g_upd_err);
+        return;
+    }
+    update_dialog_open(UPD_DLG_INSTALLING);
+}
 static void update_pump(void) {
     if (g_upd_result_ready && !g_ime_active) {
         __sync_synchronize();
@@ -3153,8 +3661,17 @@ static void update_pump(void) {
             break;
         case UPD_RES_DOWNLOADED:
             if (g_upd_dialog_open) update_dialog_open(UPD_DLG_DONE);
-            else set_status("Update downloaded - install %s in VitaShell",
-                            UPDATE_VPK_PATH);
+            else set_status("Update downloaded - Settings > Check for "
+                            "updates to install");
+            break;
+        case UPD_RES_INSTALLED:
+            if (g_upd_dialog_open) update_dialog_open(UPD_DLG_INSTALLED);
+            else set_status("Update installed - relaunch Couch Commander");
+            break;
+        case UPD_RES_INSTALL_ERROR:
+            if (g_upd_dialog_open) update_dialog_open(UPD_DLG_DONE);
+            set_status("Auto-install failed err %d - install %s in "
+                       "VitaShell", g_upd_err, UPDATE_VPK_PATH);
             break;
         case UPD_RES_DL_ERROR:
             if (g_upd_dialog_open)
@@ -6603,7 +7120,9 @@ static void update_dialog_input(Input *in) {
             g_upd_scroll = clampi(g_upd_scroll + UPD_NOTES_VISIBLE,
                                   0, update_scroll_max());
         if (dx) {
-            if (g_upd_dialog_mode == UPD_DLG_OPTIONS) {
+            if (g_upd_dialog_mode == UPD_DLG_DONE) {
+                g_focus = g_focus == 900 ? 902 : 900;
+            } else if (g_upd_dialog_mode == UPD_DLG_OPTIONS) {
                 int idx = clampi(g_focus - 900, 0, 2);
                 idx = (idx + dx + 3) % 3;
                 g_focus = 900 + idx;
@@ -6612,6 +7131,8 @@ static void update_dialog_input(Input *in) {
             }
         }
     }
+    if (!notes_mode && dx && g_upd_dialog_mode == UPD_DLG_DONE)
+        g_focus = g_focus == 900 ? 902 : 900;
     if (in->pressed & SCE_CTRL_CIRCLE) {
         if (g_upd_dialog_mode == UPD_DLG_URL) {
             g_upd_dialog_mode = g_upd_url_return;
@@ -6642,7 +7163,11 @@ static void update_dialog_input(Input *in) {
         g_upd_dialog_mode = g_upd_url_return;
         g_focus = 901;
         break;
-    default: /* progress (Later) / done (Close) */
+    case UPD_DLG_DONE:
+        if (activate == 900) update_install_start();
+        else update_dialog_close();
+        break;
+    default: /* progress/installing (Later) / installed (Close) */
         update_dialog_close();
         break;
     }
@@ -7943,9 +8468,19 @@ static void draw_update_dialog(void) {
         snprintf(title, sizeof(title), "Downloading v%s",
                  g_upd_new_version);
         snprintf(sub, sizeof(sub), "%s", g_upd_asset_name);
+    } else if (g_upd_dialog_mode == UPD_DLG_INSTALLING) {
+        snprintf(title, sizeof(title), "Installing v%s...",
+                 g_upd_new_version);
+        snprintf(sub, sizeof(sub), "Extracting and promoting - "
+                 "do not power off");
+    } else if (g_upd_dialog_mode == UPD_DLG_INSTALLED) {
+        snprintf(title, sizeof(title), "Update installed: v%s",
+                 g_upd_new_version);
+        snprintf(sub, sizeof(sub), "Close and relaunch Couch "
+                 "Commander to run it");
     } else if (g_upd_dialog_mode == UPD_DLG_DONE) {
         snprintf(title, sizeof(title), "Download complete");
-        snprintf(sub, sizeof(sub), "One manual step left (VitaShell):");
+        snprintf(sub, sizeof(sub), "Install it now, right here?");
     } else if (g_upd_dialog_mode == UPD_DLG_UPTODATE) {
         snprintf(title, sizeof(title), "You're up to date: v%s",
                  CC_VERSION_STR);
@@ -8037,23 +8572,40 @@ static void draw_update_dialog(void) {
         ui_button(SCR_W / 2 - 110, py + 356, 220, 48, 902, "Later", 0);
         text_center(SCR_W / 2, py + 430, p.sub, 0.9f,
                     "Cross / Circle Later");
+    } else if (g_upd_dialog_mode == UPD_DLG_INSTALLING) {
+        text_center(SCR_W / 2, py + 200, p.ink, 1.3f,
+                    "Installing update...");
+        text_center(SCR_W / 2, py + 240, p.sub, 0.95f,
+                    "Later hides this - install keeps running.");
+        ui_button(SCR_W / 2 - 110, py + 356, 220, 48, 902, "Later", 0);
+        text_center(SCR_W / 2, py + 430, p.sub, 0.9f,
+                    "Cross / Circle Later");
+    } else if (g_upd_dialog_mode == UPD_DLG_INSTALLED) {
+        text_center(SCR_W / 2, py + 190, p.ink, 1.2f,
+                    "Installed. Relaunch to finish.");
+        text_center(SCR_W / 2, py + 230, p.sub, 0.95f,
+                    "Devices and settings are kept.");
+        ui_button(SCR_W / 2 - 110, py + 356, 220, 48, 902, "Close", 1);
+        text_center(SCR_W / 2, py + 430, p.sub, 0.9f,
+                    "Cross / Circle Close");
     } else { /* UPD_DLG_DONE */
         const char *steps[] = {
-            "1. Open VitaShell",
-            "2. Browse to ux0:data/couchcommander/update.vpk",
-            "3. Press Cross to install, then relaunch",
+            "Install now updates Couch Commander in place.",
+            "Then close and relaunch the app.",
             "",
             "Your devices and settings are kept",
             "(they live in ux0:data/couchcommander).",
+            "Manual fallback: install update.vpk in VitaShell.",
         };
         int y = py + 150;
         for (unsigned i = 0; i < sizeof(steps) / sizeof(steps[0]); i++) {
             text_at(px + 90, y, p.ink, 1.05f, steps[i]);
             y += 30;
         }
-        ui_button(SCR_W / 2 - 110, py + 356, 220, 48, 902, "Close", 1);
+        ui_button(px + 146, py + 356, 208, 48, 900, "Install now", 1);
+        ui_button(px + 366, py + 356, 208, 48, 902, "Later", 0);
         text_center(SCR_W / 2, py + 430, p.sub, 0.9f,
-                    "Cross / Circle Close");
+                    "Left/Right Choose   Cross Select   Circle Later");
     }
     g_draw_dx = save_dx; g_draw_dy = save_dy;
     g_local_dx = save_lx; g_local_dy = save_ly; g_local_alpha = save_a;
