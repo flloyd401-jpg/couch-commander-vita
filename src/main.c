@@ -1,6 +1,6 @@
 #define _GNU_SOURCE
 /*
- * Couch Commander for PS Vita — v01.42
+ * Couch Commander for PS Vita — v01.43
  * Network universal remote: Smart TVs + smart lights over Wi-Fi.
  * (Vita has no IR blaster; this is the no-blaster half of the Android app,
  *  reusing its design, icon, colors, device model and protocol logic.)
@@ -70,9 +70,9 @@
  * (param.sfo APP_VER, "01.19" form). Numeric components are what
  * the update checker compares against the GitHub release tag, so
  * v01.20 / v1.20 / v02.00 all read as newer than 01.19. */
-#define CC_VERSION_STR "01.42"
+#define CC_VERSION_STR "01.43"
 #define CC_VERSION_MAJOR 1
-#define CC_VERSION_MINOR 42
+#define CC_VERSION_MINOR 43
 #define CC_USER_AGENT "CouchCommander-Vita/" CC_VERSION_STR
 /* GitHub repo the update checker polls (releases?per_page=2, so
  * the panel can show the latest AND previous release notes).
@@ -4375,16 +4375,50 @@ static int update_install_worker(SceSize args, void *argp) {
  * Now: NO promoter/ScePaf on post-update boot at all. Read the
  * result synchronously on the main thread, show it, skip this
  * launch's auto-check (result OR pending file -- either proves
- * we just updated), and leave the CC Updater bubble in place;
- * the next Install-now worker promotes the fresh helper over
- * it (promoter already runs there, proven on hardware). */
+ * we just updated). The CC Updater bubble is deleted on the
+ * NEXT normal launch (v01.43 helper_cleanup_worker), never on
+ * this reopen boot. */
+/* CC Updater bubble cleanup (v01.43, Justin: not needed on the
+ * home screen). NEVER on the post-update reopen boot: that boot
+ * loading ScePaf/promoter was the v01.41 reopen-close suspect,
+ * racing shell teardown of the helper. Instead, on a later
+ * NORMAL launch (no result/pending files), wait 20s, recheck
+ * nothing update-related is in flight, then DeletePkg the
+ * helper bubble. Also self-heals bubbles left by v01.41/v01.42.
+ * Failure just retries next launch; next Install-now promotes a
+ * fresh helper either way. */
+static int helper_cleanup_worker(SceSize args, void *argp) {
+    (void)args; (void)argp;
+    sceKernelDelayThread(20 * 1000 * 1000);
+    SceIoStat st;
+    if (g_upd_busy ||
+        sceIoGetstat(DATA_DIR "/update_result.txt", &st) >= 0 ||
+        sceIoGetstat(DATA_DIR "/update_pending.txt", &st) >= 0 ||
+        sceIoGetstat("ux0:app/" HELPER_TITLEID, &st) < 0) {
+        boot_log("helper bubble cleanup skipped (busy/pending/gone)");
+        return sceKernelExitDeleteThread(0);
+    }
+    int r = promoter_run(2, HELPER_TITLEID);
+    boot_log("helper bubble DeletePkg rc=0x%08x", r);
+    return sceKernelExitDeleteThread(0);
+}
 static void update_cleanup_start(void) {
     SceIoStat st;
     int has_result =
         sceIoGetstat(DATA_DIR "/update_result.txt", &st) >= 0;
     int has_pending =
         sceIoGetstat(DATA_DIR "/update_pending.txt", &st) >= 0;
-    if (!has_result && !has_pending) return;
+    if (!has_result && !has_pending) {
+        if (sceIoGetstat("ux0:app/" HELPER_TITLEID, &st) >= 0) {
+            SceUID thid = sceKernelCreateThread(
+                "cc-helper-cleanup", helper_cleanup_worker,
+                0x10000100, 256 * 1024, 0,
+                SCE_KERNEL_CPU_MASK_USER_ALL, NULL);
+            if (thid >= 0) sceKernelStartThread(thid, 0, NULL);
+            boot_log("helper bubble cleanup scheduled (normal boot)");
+        }
+        return;
+    }
     g_upd_auto_done = 1;
     boot_log("post-update boot: auto-check skipped this launch "
              "(result=%d pending=%d)", has_result, has_pending);
