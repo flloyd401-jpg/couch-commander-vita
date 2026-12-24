@@ -1,6 +1,6 @@
 #define _GNU_SOURCE
 /*
- * Couch Commander for PS Vita — v01.33
+ * Couch Commander for PS Vita — v01.34
  * Network universal remote: Smart TVs + smart lights over Wi-Fi.
  * (Vita has no IR blaster; this is the no-blaster half of the Android app,
  *  reusing its design, icon, colors, device model and protocol logic.)
@@ -48,6 +48,7 @@
 #include <mbedtls/bignum.h>
 #include <mbedtls/md.h>
 #include <mbedtls/ssl.h>
+#include <mbedtls/sha1.h>
 #include <mbedtls/net_sockets.h>
 #include <psp2/io/dirent.h>
 #include <mbedtls/entropy.h>
@@ -68,9 +69,9 @@
  * (param.sfo APP_VER, "01.19" form). Numeric components are what
  * the update checker compares against the GitHub release tag, so
  * v01.20 / v1.20 / v02.00 all read as newer than 01.19. */
-#define CC_VERSION_STR "01.33"
+#define CC_VERSION_STR "01.34"
 #define CC_VERSION_MAJOR 1
-#define CC_VERSION_MINOR 33
+#define CC_VERSION_MINOR 34
 #define CC_USER_AGENT "CouchCommander-Vita/" CC_VERSION_STR
 /* GitHub repo the update checker polls (releases?per_page=2, so
  * the panel can show the latest AND previous release notes).
@@ -3961,89 +3962,271 @@ static int copy_file_simple(const char *src, const char *dst) {
     sceIoClose(in); sceIoClose(out);
     return rc;
 }
+/* ---- head.bin generation (VitaShell makeHeadBin equivalent) ----
+ * Copying the installed head.bin verbatim failed promote with
+ * 0x80101114 on hardware (v01.32 -> v01.33): the promoter wants a
+ * fake-package header whose content ID matches param.sfo and whose
+ * three fpkg digests are computed over that header. We take our own
+ * installed head.bin as the template (same layout VitaShell wrote),
+ * patch the content ID from the extracted param.sfo, and recompute
+ * all three digests. Template is stashed in DATA_DIR first so the
+ * content-delete retry below can still regenerate it after the old
+ * app directory is gone. */
+static void fpkg_hmac(const unsigned char *data, unsigned int len,
+                      unsigned char hmac[16]) {
+    unsigned char sha1[20], buf[64];
+    mbedtls_sha1_context ctx;
+    mbedtls_sha1_init(&ctx);
+    mbedtls_sha1_starts(&ctx);
+    mbedtls_sha1_update(&ctx, data, len);
+    mbedtls_sha1_finish(&ctx, sha1);
+    mbedtls_sha1_free(&ctx);
+    memset(buf, 0, sizeof(buf));
+    memcpy(&buf[0], &sha1[4], 8);
+    memcpy(&buf[8], &sha1[4], 8);
+    memcpy(&buf[16], &sha1[12], 4);
+    buf[20] = sha1[16]; buf[21] = sha1[1];
+    buf[22] = sha1[2];  buf[23] = sha1[3];
+    memcpy(&buf[24], &buf[16], 8);
+    mbedtls_sha1_init(&ctx);
+    mbedtls_sha1_starts(&ctx);
+    mbedtls_sha1_update(&ctx, buf, sizeof(buf));
+    mbedtls_sha1_finish(&ctx, sha1);
+    mbedtls_sha1_free(&ctx);
+    memcpy(hmac, sha1, 16);
+}
+static unsigned int rd32be(const unsigned char *p) {
+    return ((unsigned int)p[0] << 24) | ((unsigned int)p[1] << 16) |
+           ((unsigned int)p[2] << 8) | p[3];
+}
+static unsigned char *read_file_alloc(const char *path, int *size_out) {
+    SceUID fd = sceIoOpen(path, SCE_O_RDONLY, 0);
+    if (fd < 0) return NULL;
+    long long sz = sceIoLseek(fd, 0, SCE_SEEK_END);
+    if (sz <= 0 || sz > 1024 * 1024) { sceIoClose(fd); return NULL; }
+    unsigned char *buf = malloc((size_t)sz);
+    if (!buf) { sceIoClose(fd); return NULL; }
+    sceIoLseek(fd, 0, SCE_SEEK_SET);
+    int got = 0;
+    while (got < sz) {
+        int n = sceIoRead(fd, buf + got, (int)(sz - got));
+        if (n <= 0) { free(buf); sceIoClose(fd); return NULL; }
+        got += n;
+    }
+    sceIoClose(fd);
+    *size_out = (int)sz;
+    return buf;
+}
+/* Minimal param.sfo string lookup (PSF format). */
+static int sfo_get_string(const unsigned char *sfo, int size,
+                          const char *key, char *out, int out_cap) {
+    if (size < 20 || memcmp(sfo, "\0PSF", 4)) return -1;
+    unsigned int key_off = rd32le(sfo + 8);
+    unsigned int data_off = rd32le(sfo + 12);
+    unsigned int count = rd32le(sfo + 16);
+    for (unsigned int i = 0; i < count; i++) {
+        const unsigned char *e = sfo + 20 + i * 16;
+        if (e + 16 > sfo + size) return -1;
+        const char *k = (const char *)sfo + key_off + rd16le(e);
+        if (k >= (const char *)sfo + size || strcmp(k, key)) continue;
+        unsigned int len = rd32le(e + 4);
+        unsigned int off = data_off + rd32le(e + 12);
+        if (off + len > (unsigned int)size) return -1;
+        if (len >= (unsigned int)out_cap) len = out_cap - 1;
+        memcpy(out, sfo + off, len);
+        out[len] = 0;
+        return 0;
+    }
+    return -1;
+}
+#define HEAD_TEMPLATE_PATH DATA_DIR "/head_template.bin"
+static int make_head_bin(const char *pkg) {
+    char sfo_path[256], head_path[256];
+    snprintf(sfo_path, sizeof(sfo_path), "%s/sce_sys/param.sfo", pkg);
+    snprintf(head_path, sizeof(head_path),
+             "%s/sce_sys/package/head.bin", pkg);
+    int sfo_size = 0;
+    unsigned char *sfo = read_file_alloc(sfo_path, &sfo_size);
+    if (!sfo) return -210;
+    char titleid[16] = "", contentid[64] = "";
+    sfo_get_string(sfo, sfo_size, "TITLE_ID", titleid, sizeof(titleid));
+    sfo_get_string(sfo, sfo_size, "CONTENT_ID", contentid,
+                   sizeof(contentid));
+    free(sfo);
+    if (strlen(titleid) != 9) return -211;
+    if (!contentid[0])
+        snprintf(contentid, sizeof(contentid),
+                 "EP9000-%s_00-XXXXXXXXXXXXXXXX", titleid);
+    int head_size = 0;
+    unsigned char *head = read_file_alloc(HEAD_TEMPLATE_PATH, &head_size);
+    if (!head) head = read_file_alloc("app0:sce_sys/package/head.bin",
+                                      &head_size);
+    if (!head) head = read_file_alloc(
+        "ux0:app/CCMD00001/sce_sys/package/head.bin", &head_size);
+    if (!head || head_size < 0xF0) { free(head); return -212; }
+    memset(head + 0x30, 0, 48);
+    strncpy((char *)head + 0x30, contentid, 48);
+    unsigned char hmac[16];
+    unsigned int len, off, out;
+    len = rd32be(head + 0xD0);               /* pkg header digest */
+    if (len + 16 > (unsigned int)head_size) { free(head); return -213; }
+    fpkg_hmac(head, len, hmac);
+    memcpy(head + len, hmac, 16);
+    off = rd32be(head + 0x8);                /* pkg info digest */
+    len = rd32be(head + 0x10);
+    out = rd32be(head + 0xD4);
+    if (off + len > (unsigned int)head_size || len < 64 ||
+        out + 16 > (unsigned int)head_size) { free(head); return -214; }
+    fpkg_hmac(head + off, len - 64, hmac);
+    memcpy(head + out, hmac, 16);
+    len = rd32be(head + 0xE8);               /* whole-header digest */
+    if (len + 16 > (unsigned int)head_size) { free(head); return -215; }
+    fpkg_hmac(head, len, hmac);
+    memcpy(head + len, hmac, 16);
+    mkdirs_for(head_path);
+    sceIoRemove(head_path);
+    SceUID fd = sceIoOpen(head_path, SCE_O_WRONLY | SCE_O_CREAT |
+                          SCE_O_TRUNC, 0666);
+    if (fd < 0) { free(head); return fd; }
+    int wr = sceIoWrite(fd, head, head_size);
+    sceIoClose(fd);
+    boot_log("update install head.bin generated size=%d content=%s wr=%d",
+             head_size, contentid, wr);
+    free(head);
+    return wr == head_size ? 0 : -216;
+}
+/* One promoter session: load ScePaf (VitaShell args) + promoter
+ * module, init, run op (0=PromotePkg, 1=PromotePkgWithRif,
+ * 2=DeletePkg), poll state, collect result. */
+static int promoter_run(int op, const char *arg) {
+    uint32_t ptr[0x100] = { 0 };
+    ptr[1] = (uint32_t)&ptr[0];
+    uint32_t paf_arg[] = { 0x400000, 0xEA60, 0x40000, 0, 0 };
+    int pr = sceSysmoduleLoadModuleInternalWithArg(
+        SCE_SYSMODULE_INTERNAL_PAF, sizeof(paf_arg), paf_arg,
+        (const SceSysmoduleOpt *)ptr);
+    boot_log("update install ScePaf load 0x%08x", pr);
+    int r = sceSysmoduleLoadModuleInternal(
+        SCE_SYSMODULE_INTERNAL_PROMOTER_UTIL);
+    boot_log("update install promoter module load 0x%08x", r);
+    if (r < 0) return r;
+    r = scePromoterUtilityInit();
+    boot_log("update install promoter init 0x%08x", r);
+    if (r >= 0) {
+        if (op == 0) r = scePromoterUtilityPromotePkg(arg, 0);
+        else if (op == 1) r = scePromoterUtilityPromotePkgWithRif(arg, 0);
+        else r = scePromoterUtilityDeletePkg(arg);
+        boot_log("update install promoter op=%d arg=%s rc=0x%08x",
+                 op, arg, r);
+        if (r >= 0) {
+            int state = 1, waited = 0;
+            while (state && waited < 120000) {
+                r = scePromoterUtilityGetState(&state);
+                if (r < 0) break;
+                sceKernelDelayThread(100 * 1000);
+                waited += 100;
+            }
+            boot_log("update install promoter state=%d waited=%dms "
+                     "r=0x%08x", state, waited, r);
+            if (r >= 0 && !state) {
+                int result = 0;
+                r = scePromoterUtilityGetResult(&result);
+                boot_log("update install promoter result=0x%08x r=0x%08x",
+                         result, r);
+                if (r >= 0)
+                    r = (result == (int)0x80870005) ? 0 : result;
+            } else if (r >= 0) r = -200;
+        }
+        scePromoterUtilityExit();
+    }
+    sceSysmoduleUnloadModuleInternal(
+        SCE_SYSMODULE_INTERNAL_PROMOTER_UTIL);
+    return r;
+}
 static int update_install_worker(SceSize args, void *argp) {
     (void)args; (void)argp;
-    /* v01.30: PromoteImport on ux0:/temp/game failed 0x80010002
-       (ENOENT) on hardware -- homebrew VPKs have no
-       sce_sys/package/head.bin, which the promoter requires.
-       VitaShell's real path: extract to ux0:ptmp/pkg, generate
-       head.bin, load ScePaf + promoter module, PromotePkg,
-       poll GetState/GetResult. We reuse our own installed
-       head.bin (same title/content id) instead of generating. */
+    /* v01.32 -> v01.34 hardware: extract OK, promote failed
+       0x80101114. That is the known "installing over the running
+       title" promoter refusal (same error installing VitaShell
+       from VitaShell itself), aggravated by a verbatim-copied
+       head.bin. Sequence now:
+         1. stash head.bin template, extract, generate head.bin
+            (content ID + digests), PromotePkg
+         2. on failure re-extract + regenerate, PromotePkgWithRif
+         3. on failure delete old content (DeletePkg; if that is
+            refused too, rename ux0:app/CCMD00001 to a backup in
+            DATA_DIR and remove patch/addcont), re-extract,
+            regenerate, PromotePkgWithRif then PromotePkg
+         4. if everything fails and the backup exists with no app
+            dir, rename the backup back so the bubble survives. */
     const char *pkg = "ux0:ptmp/pkg";
     boot_log("update install start from %s", UPDATE_VPK_PATH);
-    upd_stage("extract VPK");
-    int r = vpk_extract(UPDATE_VPK_PATH, pkg);
-    if (r < 0) {
-        /* Fallback: extract under our own data dir (always
-           writable) and promote from there. */
-        boot_log("update install extract to %s failed 0x%08x, "
-                 "retrying in data dir", pkg, r);
-        pkg = DATA_DIR "/update_pkg";
-        r = vpk_extract(UPDATE_VPK_PATH, pkg);
-        boot_log("update install extract fallback rc=0x%08x", r);
-    }
-    if (r == 0) {
-        upd_stage("package head.bin");
-        char head[256];
-        snprintf(head, sizeof(head), "%s/sce_sys/package/head.bin", pkg);
-        SceIoStat st;
-        if (sceIoGetstat(head, &st) < 0) {
-            r = copy_file_simple("app0:sce_sys/package/head.bin", head);
-            boot_log("update install head.bin from app0: 0x%08x", r);
-            if (r < 0) {
-                r = copy_file_simple(
-                    "ux0:app/CCMD00001/sce_sys/package/head.bin", head);
-                boot_log("update install head.bin from ux0:app: 0x%08x", r);
-            }
-        }
-    }
-    if (r == 0) {
-        upd_stage("load promoter");
-        /* ScePaf first (VitaShell loadScePaf), then promoter util */
-        static uint32_t paf_ptr[0x100];
-        memset(paf_ptr, 0, sizeof(paf_ptr));
-        paf_ptr[1] = (uint32_t)&paf_ptr[0];
-        uint32_t paf_arg[] = { 0x400000, 0xEA60, 0x40000, 0, 0 };
-        int pr = sceSysmoduleLoadModuleInternalWithArg(
-            0x80000008, sizeof(paf_arg), paf_arg,
-            (const SceSysmoduleOpt *)paf_ptr);
-        boot_log("update install ScePaf load 0x%08x", pr);
-        r = sceSysmoduleLoadModuleInternal(
-            SCE_SYSMODULE_INTERNAL_PROMOTER_UTIL);
-        boot_log("update install promoter module load 0x%08x", r);
-        if (r >= 0) {
-            r = scePromoterUtilityInit();
-            boot_log("update install promoter init 0x%08x", r);
-        }
-        if (r >= 0) {
-            upd_stage("promote package");
-            r = scePromoterUtilityPromotePkg(pkg, 0);
-            boot_log("update install PromotePkg 0x%08x", r);
-            if (r >= 0) {
-                int state = 1, waited = 0;
-                while (state && waited < 120000) {
-                    r = scePromoterUtilityGetState(&state);
-                    if (r < 0) break;
-                    sceKernelDelayThread(100 * 1000);
-                    waited += 100;
+    int tr = copy_file_simple("app0:sce_sys/package/head.bin",
+                              HEAD_TEMPLATE_PATH);
+    if (tr < 0)
+        tr = copy_file_simple(
+            "ux0:app/CCMD00001/sce_sys/package/head.bin",
+            HEAD_TEMPLATE_PATH);
+    boot_log("update install head template stash 0x%08x", tr);
+    int r = -1;
+    for (int attempt = 0; attempt < 4 && r < 0; attempt++) {
+        if (attempt == 2) {
+            upd_stage("delete old content");
+            int dr = promoter_run(2, "CCMD00001");
+            boot_log("update install DeletePkg rc=0x%08x", dr);
+            if (dr < 0) {
+                /* Promoter would not delete the running title;
+                   move its content aside ourselves (reversible). */
+                remove_tree(DATA_DIR "/app_backup");
+                int mr = sceIoRename("ux0:app/CCMD00001",
+                                     DATA_DIR "/app_backup");
+                boot_log("update install app dir backup rename "
+                         "0x%08x", mr);
+                if (mr < 0) {
+                    int rr = remove_tree("ux0:app/CCMD00001");
+                    boot_log("update install app dir remove 0x%08x", rr);
                 }
-                boot_log("update install promoter state=%d waited=%dms r=0x%08x",
-                         state, waited, r);
-                if (r >= 0 && !state) {
-                    int result = 0;
-                    r = scePromoterUtilityGetResult(&result);
-                    boot_log("update install promoter result=%d (0x%08x) r=0x%08x",
-                             result, result, r);
-                    if (r >= 0) r = (result == (int)0x80870005) ? 0 : result;
-                } else if (r >= 0) r = -200; /* timed out */
+                remove_tree("ux0:patch/CCMD00001");
+                remove_tree("ux0:addcont/CCMD00001");
             }
-            scePromoterUtilityExit();
-            sceSysmoduleUnloadModuleInternal(
-                SCE_SYSMODULE_INTERNAL_PROMOTER_UTIL);
+        }
+        upd_stage("extract VPK");
+        r = vpk_extract(UPDATE_VPK_PATH, pkg);
+        if (r < 0 && attempt == 0) {
+            boot_log("update install extract to %s failed 0x%08x, "
+                     "retrying in data dir", pkg, r);
+            pkg = DATA_DIR "/update_pkg";
+            r = vpk_extract(UPDATE_VPK_PATH, pkg);
+            boot_log("update install extract fallback rc=0x%08x", r);
+        }
+        if (r < 0) break;
+        upd_stage("package head.bin");
+        r = make_head_bin(pkg);
+        if (r < 0) break;
+        upd_stage("promote package");
+        r = promoter_run(attempt == 0 ? 0 : 1, pkg);
+        boot_log("update install attempt %d promote rc=0x%08x",
+                 attempt, r);
+        if (r < 0 && attempt == 3) {
+            /* Last try was WithRif after content delete; one plain
+               PromotePkg on a fresh extract before giving up. */
+            upd_stage("extract VPK");
+            if (vpk_extract(UPDATE_VPK_PATH, pkg) == 0 &&
+                make_head_bin(pkg) == 0) {
+                upd_stage("promote package");
+                r = promoter_run(0, pkg);
+                boot_log("update install final PromotePkg rc=0x%08x", r);
+            }
         }
     }
     if (r < 0) {
+        SceIoStat st;
+        if (sceIoGetstat("ux0:app/CCMD00001", &st) < 0 &&
+            sceIoGetstat(DATA_DIR "/app_backup", &st) >= 0) {
+            int mr = sceIoRename(DATA_DIR "/app_backup",
+                                 "ux0:app/CCMD00001");
+            boot_log("update install app dir restore rename 0x%08x", mr);
+        }
         g_upd_err = r;
         boot_log("update install failed err=%d (staged VPK kept)", r);
         update_finish(UPD_RES_INSTALL_ERROR);
