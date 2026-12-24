@@ -13,9 +13,11 @@ include("${VITASDK}/share/vita.cmake" REQUIRED)
 
 set(VITA_APP_NAME "Couch Commander")
 set(VITA_TITLEID "CCMD00001")
-set(VITA_VERSION "01.68")
+set(VITA_VERSION "01.69")
 
-set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -Wall -Os -ffunction-sections -fdata-sections -fmerge-all-constants -flto -fno-unwind-tables -fno-asynchronous-unwind-tables")
+set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -Wall -Os -ffunction-sections -fdata-sections -fmerge-all-constants -flto -fno-unwind-tables -fno-asynchronous-unwind-tables -fno-inline-small-functions --param max-inline-insns-single=8")
+# v01.69: -fno-inline-small-functions keeps segment 0 under the
+# SCE-data page boundary after the Roku wake additions.
 # Release would append -O3 AFTER -Os, bloating .text past a page boundary
 # so vita-elf-create cannot fit SCE data before the next segment
 # ("Cannot allocate ... segment 1 overlaps" + segfault). Keep -Os.

@@ -72,9 +72,9 @@
  * (param.sfo APP_VER, "01.19" form). Numeric components are what
  * the update checker compares against the GitHub release tag, so
  * v01.20 / v1.20 / v02.00 all read as newer than 01.19. */
-#define CC_VERSION_STR "01.68"
+#define CC_VERSION_STR "01.69"
 #define CC_VERSION_MAJOR 1
-#define CC_VERSION_MINOR 68
+#define CC_VERSION_MINOR 69
 #define CC_USER_AGENT "CouchCommander-Vita/" CC_VERSION_STR
 /* GitHub repo the update checker polls (releases?per_page=2, so
  * the panel can show the latest AND previous release notes).
@@ -708,23 +708,24 @@ static const char *http_body(const char *resp) {
     const char *p = strstr(resp, "\r\n\r\n");
     return p ? p + 4 : resp;
 }
-static void wol_send(const char *mac) {
+static void wol_send_ip(const char *mac, const char *ip) {
     unsigned char m[6];
     if (!parse_mac(mac, m)) return;
     unsigned char pkt[102];
     memset(pkt, 0xFF, 6);
     for (int i = 0; i < 16; i++) memcpy(pkt + 6 + i * 6, m, 6);
-    for (int port_i = 0; port_i < 2; port_i++) {
-        int port = port_i ? 7 : 9;
-        udp_send("255.255.255.255", port, pkt, sizeof(pkt), 1);
-        /* subnet broadcast too, some routers drop limited broadcast */
-        if (g_local_ip[0]) {
-            char b[48]; copy_str(b, sizeof(b), g_local_ip);
-            char *dot = strrchr(b, '.');
-            if (dot) { strcpy(dot + 1, "255"); udp_send(b, port, pkt, sizeof(pkt), 1); }
-        }
+    const char *tg[3] = { "255.255.255.255", NULL, ip };
+    char sub[48] = "";
+    if (g_local_ip[0]) {
+        copy_str(sub, sizeof(sub), g_local_ip);
+        char *dot = strrchr(sub, '.');
+        if (dot) { strcpy(dot + 1, "255"); tg[1] = sub; }
     }
+    for (int t = 0; t < 3; t++) if (tg[t] && tg[t][0])
+        for (int port = 9; port >= 7; port -= 2)
+            udp_send(tg[t], port, pkt, sizeof(pkt), t < 2);
 }
+static void wol_send(const char *mac) { wol_send_ip(mac, NULL); }
 
 /* ---------------- minimal WebSocket client (LG / Samsung) ---------------- */
 typedef struct {
@@ -5891,6 +5892,7 @@ static void light_power_toggle(int idx) {
 static int g_screen; /* fwd: defined with UI state; SCR_HOME=0 */
 static int udp_listen_socket(int port, int broadcast); /* discovery, below */
 static void wake_start(int idx);
+static void roku_learn_mac(Device *d, const char *body);
 typedef struct {
     int active, sock, epoll, stage, udp;
     long long deadline;
@@ -6244,8 +6246,7 @@ static void pwr_parse(int idx) {
             char *e = strchr(pm, '<'); if (e) *e = 0;
             snprintf(diag, sizeof(diag), "Roku %s power-mode=%s",
                      d->ip, pm);
-            if (!d->mac[0] && find_mac(b, d->mac, sizeof(d->mac)))
-                save_config();
+            roku_learn_mac(d, b);
             if (on) {
                 /* PowerOn alone can lie (dark panel): verify what
                    is actually on screen before calling it On. */
@@ -6350,6 +6351,23 @@ static void stage_diag(int idx, const char *fmt, ...) {
     copy_str(g_devs[idx].power_diag, sizeof(g_devs[idx].power_diag), buf);
     boot_log("power-stage %s: %s", g_devs[idx].name, buf);
 }
+/* v01.69: learn the MAC of the interface the TV is actually on.
+   find_mac took the FIRST MAC in device-info (often ethernet);
+   WoL to that MAC never wakes a Wi-Fi TV and vice versa.
+   device-info carries <network-type>wifi|ethernet</...> plus
+   <wifi-mac>/<ethernet-mac>; pick the matching one. */
+static void roku_learn_mac(Device *d, const char *body) {
+    const char *tag = strstr(body, "<network-type>ethernet")
+        ? "<ethernet-mac>" : "<wifi-mac>";
+    const char *p = strstr(body, tag);
+    char mac[24] = "";
+    if (p) find_mac(p, mac, sizeof(mac));
+    if (!mac[0]) find_mac(body, mac, sizeof(mac));
+    if (mac[0] && strcmp(mac, d->mac)) {
+        copy_str(d->mac, sizeof(d->mac), mac);
+        save_config();
+    }
+}
 /* SSDP rediscovery for Roku: refresh IP/MAC if DHCP moved it. */
 static void wake_rediscover_roku(int idx) {
     Device *d = &g_devs[idx];
@@ -6381,16 +6399,19 @@ static void wake_rediscover_roku(int idx) {
                          resp, sizeof(resp), &st) > 0) {
             char mac[24] = "";
             find_mac(http_body(resp), mac, sizeof(mac));
+            /* v01.69: NEVER adopt the first Roku that answers.
+               With two Rokus on the LAN (Livingroom .212 +
+               Bedroom .156) found==1 adopted whichever replied
+               first, overwrote this device's IP, and wake keys
+               went to the WRONG TV while this one stayed Ready.
+               Only same IP or same MAC is this TV. */
             if (!strcmp(ip, d->ip) ||
-                (d->mac[0] && mac[0] && !strcasecmp(mac, d->mac)) ||
-                found == 1) {
+                (d->mac[0] && mac[0] && !strcasecmp(mac, d->mac))) {
                 if (strcmp(ip, d->ip)) {
                     stage_diag(idx, "rediscover: IP %s -> %s", d->ip, ip);
                     copy_str(d->ip, sizeof(d->ip), ip);
                 }
-                if (mac[0] && strcmp(mac, d->mac)) {
-                    copy_str(d->mac, sizeof(d->mac), mac);
-                }
+                roku_learn_mac(d, http_body(resp));
                 save_config();
                 stage_diag(idx, "rediscover: Roku at %s MAC %s",
                           d->ip, d->mac[0] ? d->mac : "(unknown)");
@@ -6401,10 +6422,14 @@ static void wake_rediscover_roku(int idx) {
     if (!found) stage_diag(idx, "rediscover: no Roku answered SSDP");
     sceNetSocketClose(s);
 }
+static int roku_probe_sync(int idx, char *pm, int pm_cap,
+                           char *app, int app_cap,
+                           char *ss, int ss_cap);
+static int g_wake_last_http = 0;
 static void wake_send_round(int idx) {
     Device *d = &g_devs[idx];
     if (d->mac[0]) {
-        wol_send(d->mac); /* ports 9+7, limited+subnet broadcast */
+        wol_send_ip(d->mac, d->ip); /* bcast+subnet+unicast v01.69 */
         stage_diag(idx, "stage %d: WoL x2 ports to %s",
                   g_wake_stage, d->mac);
     } else stage_diag(idx, "stage %d: no MAC for WoL (Edit > MAC)",
@@ -6423,8 +6448,32 @@ static void wake_send_round(int idx) {
                   g_wake_stage, st);
         http_request(d->ip, 8060, "POST", "/keypress/PowerOn", "",
                      buf, sizeof(buf), &st);
+        g_wake_last_http = st;
         stage_diag(idx, "stage %d: Roku PowerOn -> HTTP %d",
                   g_wake_stage, st);
+        /* v01.69 (Justin diag photo Dec 24: Livingroom Roku
+           power-mode=Ready, wake over network did nothing):
+           some Roku TVs ignore discrete PowerOn in Ready and
+           only answer the Power toggle -- Android wake has
+           sent it from round 2 (confirmed not PowerOn) since
+           v7.8, Vita never did. From the second round, fresh-
+           probe and toggle ONLY if confirmed Off/dark (probe
+           0 = Ready/DisplayOff/blank); never toggle a PowerOn/
+           screensaver set (that would turn it off), never
+           toggle on no-reply (unknown). */
+        if (g_wake_stage >= 1) {
+            char pm[32], app[64], ss[64];
+            if (roku_probe_sync(idx, pm, sizeof(pm), app,
+                                sizeof(app), ss, sizeof(ss)) == 0) {
+                http_request(d->ip, 8060, "POST",
+                             "/keypress/Power", "",
+                             buf, sizeof(buf), &st);
+                g_wake_last_http = st;
+                stage_diag(idx, "stage %d: Roku Power toggle %s HTTP %d",
+                           g_wake_stage,
+                           pm[0] ? pm : "dark", st);
+            }
+        }
         /* Wake confirmation is the power probe: power-mode=PowerOn
            plus /query/active-app reporting a real app (wake_pump /
            PWR_ON). No launch, no input switch. */
@@ -6456,7 +6505,16 @@ static void wake_start(int idx) {
     pwr_set_state(idx, PWR_CHECKING, "waking...");
     set_status("Waking %s...", d->name);
     draw_screen();
-    if (d->platform == PL_ROKU) wake_rediscover_roku(idx);
+    if (d->platform == PL_ROKU) {
+        /* v01.69 Android parity: rediscover only when the saved
+           IP does not answer. A Ready reply proves IP+identity;
+           SSDP then only risks adopting the other Roku. */
+        char pm[32], app[64], ss[64];
+        if (roku_probe_sync(idx, pm, sizeof(pm), app, sizeof(app),
+                            ss, sizeof(ss)) < 0)
+            wake_rediscover_roku(idx);
+        else boot_log("wake: saved IP replies %s", pm);
+    }
     wake_send_round(idx);
     g_wake_stage = 1;
     g_wake_next = now_ms() + 2500;
@@ -6474,13 +6532,20 @@ static void wake_pump(void) {
         return;
     }
     if (now_ms() - g_wake_start > 15000) {
-        stage_diag(idx, "wake failed after 15s - Fast TV start / "
-                  "network standby on? MAC %s",
+        stage_diag(idx, "wake failed 15s HTTP %d MAC %s FastStart/Permissive?",
+                  g_wake_last_http,
                   d->mac[0] ? d->mac : "missing");
         set_status("%s didn't wake - see Settings > Power diagnostics",
                    d->name);
         g_wake_idx = -1;
-        power_refresh_one(idx);
+        /* v01.69: keep the failure diag readable in Power
+           diagnostics instead of instantly overwriting it with
+           Checking/Ready (Justin's photo showed only Ready, so
+           the HTTP stage evidence was lost). Recheck in 8s. */
+        pwr_set_state(idx, PWR_CHECKING, NULL);
+        d->power_retries = 0;
+        d->power_next_try_ms = now_ms() + 8000;
+        g_pwr_sweeping = 1;
         return;
     }
     if (now_ms() >= g_wake_next) {
@@ -6509,8 +6574,7 @@ static int roku_probe_sync(int idx, char *pm, int pm_cap,
     if (!p) return -1;
     snprintf(pm, pm_cap, "%.24s", p + 12);
     char *e = strchr(pm, '<'); if (e) *e = 0;
-    if (!d->mac[0] && find_mac(b, d->mac, sizeof(d->mac)))
-        save_config();
+    roku_learn_mac(d, b);
     if (strcmp(pm, "PowerOn") != 0) return 0; /* Standby etc: Off */
     if (http_request(d->ip, 8060, "GET", "/query/active-app", "",
                      buf, sizeof(buf), &st) <= 0)
