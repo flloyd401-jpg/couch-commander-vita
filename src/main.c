@@ -1,12 +1,14 @@
 #define _GNU_SOURCE
 /*
- * Couch Commander for PS Vita — v01.64
+ * Couch Commander for PS Vita — v01.65
  * Network universal remote: Smart TVs + smart lights over Wi-Fi.
  * (Vita has no IR blaster; this is the no-blaster half of the Android app,
  *  reusing its design, icon, colors, device model and protocol logic.)
  *
  * Platforms: Roku ECP, LG webOS SSAP/pointer, Samsung Tizen ws:8001,
  * Fire TV / Android TV / Google TV via ADB :5555 (persistent RSA
+ * Google Home tab (v01.65): Cast discovery/control + Matter view,
+ * local only, no sign-in (Vita has no Play services).
  * identity, signature-first AUTH -- see README Insignia lessons),
  * Govee LAN + cloud (API key in Settings: dynamic/DIY scenes,
  * segmented color), WiZ, Philips Hue, Yeelight, Nanoleaf, LIFX.
@@ -70,9 +72,9 @@
  * (param.sfo APP_VER, "01.19" form). Numeric components are what
  * the update checker compares against the GitHub release tag, so
  * v01.20 / v1.20 / v02.00 all read as newer than 01.19. */
-#define CC_VERSION_STR "01.64"
+#define CC_VERSION_STR "01.65"
 #define CC_VERSION_MAJOR 1
-#define CC_VERSION_MINOR 64
+#define CC_VERSION_MINOR 65
 #define CC_USER_AGENT "CouchCommander-Vita/" CC_VERSION_STR
 /* GitHub repo the update checker polls (releases?per_page=2, so
  * the panel can show the latest AND previous release notes).
@@ -6875,7 +6877,8 @@ static void ssdp_handle(int want_platform, const char *resp, const char *sender_
     }
 }
 /* mDNS PTR query + classification ported from Android StreamingProtocol. */
-static int mdns_query(const char *service, unsigned char *out, int cap) {
+static int mdns_query_type(const char *service, unsigned char *out,
+                           int cap, int qtype) {
     int o = 0;
     if (cap < 32) return 0;
     memset(out, 0, 12); o = 12;
@@ -6891,9 +6894,12 @@ static int mdns_query(const char *service, unsigned char *out, int cap) {
         p = dot + 1;
     }
     out[o++] = 0;
-    out[o++] = 0; out[o++] = 12; /* PTR */
+    out[o++] = 0; out[o++] = (unsigned char)qtype;
     out[o++] = 0; out[o++] = 1;  /* IN */
     return o;
+}
+static int mdns_query(const char *service, unsigned char *out, int cap) {
+    return mdns_query_type(service, out, cap, 12); /* PTR */
 }
 /* --- mDNS name parsing (v01.21): real instance names, not generics.
    PTR target = "<Device Name>._googlecast._tcp.local"; TXT fn= is the
@@ -7684,6 +7690,871 @@ static int discover(int platform) {
     return g_nfound;
 }
 
+
+/* ---------------- Google Home tab (v01.65) ----------------
+ * Local Cast + Matter, mirroring Android v7.29/v7.30. Honest
+ * scope: no "sign in to Google Home" API exists for this app --
+ * Google Home APIs need a Developer Console project, OAuth
+ * approval, their downloadable SDK, Play services and a Nest
+ * hub; the Vita has no Play services at all, so account sign-in
+ * is impossible here. What works locally, no account:
+ *  - Cast (_googlecast._tcp mDNS + :8008 eureka_info sweep) and
+ *    CastV2 control on TLS :8009: status/what's on, play/pause,
+ *    volume, mute, stop casting. Speakers, displays, Cast TVs
+ *    and speaker groups that live in Google Home answer here.
+ *  - Matter (_matter._tcp operational, _matterc._udp ready to
+ *    pair) can be SEEN; control needs commissioning into a
+ *    fabric this app owns or the Home APIs, so Matter rows are
+ *    view-only and labelled as such -- never pretend otherwise. */
+#define GH_MAX 32
+enum GhKind { GH_CAST = 0, GH_MATTER = 1, GH_MATTERC = 2 };
+enum GhCat { GH_CAT_TV = 0, GH_CAT_SPEAKER, GH_CAT_GROUP,
+             GH_CAT_DISPLAY, GH_CAT_CAST, GH_CAT_MATTER };
+typedef struct {
+    int kind, cat;
+    char name[64], model[64], detail[128], ip[48], status[160];
+    int level;      /* last receiver volume x1000, -1 unknown */
+    int muted;
+} GhDev;
+static GhDev g_gh[GH_MAX];
+static int g_ngh = 0, g_gh_scroll = 0;
+static char g_gh_note[160] = "";
+
+static int gh_contains_ci(const char *hay, const char *needle) {
+    return hay && needle && strcasestr(hay, needle) != NULL;
+}
+/* Friendly Cast kind, ported from Android GoogleHomeProtocol. */
+static const char *gh_cast_kind(const char *name, const char *model,
+                                const char *ca) {
+    static const char *disp[] = {"nest hub","home hub","smart display",
+                                 "nest display",NULL};
+    static const char *tv[] = {"chromecast","google tv","android tv",
+        "shield"," tv","2k","4k","uhd","qled","oled","led tv",NULL};
+    static const char *spk[] = {"nest mini","home mini","nest audio",
+        "google home","nest wifi","speaker",NULL};
+    if (gh_contains_ci(model, "group") ||
+        (name && strlen(name) > 6 &&
+         !strcasecmp(name + strlen(name) - 6, " group")))
+        return "Speaker group";
+    for (int i = 0; disp[i]; i++)
+        if (gh_contains_ci(model, disp[i])) return "Smart display";
+    for (int i = 0; tv[i]; i++)
+        if (gh_contains_ci(model, tv[i])) return "Cast TV / streamer";
+    if (model && strlen(model) >= 2 &&
+        !strcasecmp(model + strlen(model) - 2, "tv"))
+        return "Cast TV / streamer";
+    for (int i = 0; spk[i]; i++)
+        if (gh_contains_ci(model, spk[i])) return "Speaker";
+    if (ca && *ca) {
+        int caps = atoi(ca);
+        if (caps & 1) return "Cast TV / streamer";
+        if (caps & 4) return "Speaker";
+    }
+    return "Cast device";
+}
+static int gh_category(int kind, const char *detail) {
+    if (kind != GH_CAST) return GH_CAT_MATTER;
+    if (detail[0] == 'C') return detail[5] == 'T' ? GH_CAT_TV
+                                                  : GH_CAT_CAST;
+    if (detail[1] == 'm') return GH_CAT_DISPLAY;      /* Smart */
+    if (detail[8] == 'g') return GH_CAT_GROUP;        /* Speaker group */
+    return GH_CAT_SPEAKER;
+}
+static void gh_add(int kind, const char *name, const char *model,
+                   const char *detail, const char *ip) {
+    if (!ip || !*ip) return;
+    if (!name || !*name)
+        name = kind == GH_CAST ? "Cast device" : "Matter device";
+    for (int i = 0; i < g_ngh; i++) {
+        GhDev *d = &g_gh[i];
+        if (d->kind != kind || strcmp(d->ip, ip)) continue;
+        /* Same IP can host a speaker AND its group (both real
+           names): only merge same-name or generic-name rows. */
+        int same = !strcmp(d->name, name);
+        int d_generic = !strncmp(d->name, "Cast device", 11) ||
+                        !strncmp(d->name, "Matter device", 13);
+        int n_generic = !strncmp(name, "Cast device", 11) ||
+                        !strncmp(name, "Matter device", 13);
+        if (!same && !d_generic && !n_generic) continue;
+        if (!d_generic || n_generic) { /* keep the better name */ }
+        else copy_str(d->name, sizeof(d->name), name);
+        if (model && *model && !d->model[0])
+            copy_str(d->model, sizeof(d->model), model);
+        if (detail && *detail &&
+            (strcmp(detail, "Cast device") || !d->detail[0]))
+            copy_str(d->detail, sizeof(d->detail), detail);
+        d->cat = gh_category(d->kind, d->detail);
+        return;
+    }
+    if (g_ngh >= GH_MAX) return;
+    GhDev *d = &g_gh[g_ngh++];
+    memset(d, 0, sizeof(*d));
+    d->kind = kind;
+    d->level = -1;
+    copy_str(d->name, sizeof(d->name), name);
+    copy_str(d->model, sizeof(d->model), model ? model : "");
+    copy_str(d->detail, sizeof(d->detail), detail ? detail : "");
+    copy_str(d->ip, sizeof(d->ip), ip);
+    d->cat = gh_category(kind, d->detail);
+}
+/* Parse one mDNS packet for Cast/Matter. Returns 1 if it carried
+   one of our services; fqdn_out gets the instance FQDN so the
+   caller can ask TXT/SRV when name/model are still missing. */
+static void gh_svc_match(const char *name, char *instance,
+                         char *service) {
+    char low[256];
+    snprintf(low, sizeof(low), "%s", name);
+    for (char *q = low; *q; q++) *q = tolower((unsigned char)*q);
+    static const char *svcs[] = {
+        "_googlecast._tcp", "_matterc._udp", "_matter._tcp", NULL
+    };
+    for (int i = 0; svcs[i]; i++) {
+        const char *hit = strstr(low, svcs[i]);
+        if (!hit) continue;
+        if (!service[0]) copy_str(service, 64, svcs[i]);
+        if (!instance[0] && hit > low && hit[-1] == '.') {
+            int n = (int)(hit - low) - 1;
+            if (n > 127) n = 127;
+            memcpy(instance, name, n); instance[n] = 0;
+        }
+    }
+}
+static int gh_parse_mdns(const unsigned char *buf, int len,
+                         const char *sender_ip,
+                         char *fqdn_out, int fqdn_cap) {
+    if (fqdn_out && fqdn_cap > 0) fqdn_out[0] = 0;
+    if (len < 12) return 0;
+    int qd = (buf[4] << 8) | buf[5];
+    int total = ((buf[6] << 8) | buf[7]) + ((buf[8] << 8) | buf[9]) +
+                ((buf[10] << 8) | buf[11]);
+    int off = 12;
+    char tmp[256];
+    for (int i = 0; i < qd; i++) {
+        off = dns_name(buf, len, off, tmp, sizeof(tmp));
+        if (off < 0 || off + 4 > len) return 0;
+        off += 4;
+    }
+    char instance[128] = "", service[64] = "";
+    char txt_fn[96] = "", txt_md[64] = "", txt_ca[16] = "";
+    char txt_dn[96] = "", txt_vp[32] = "", txt_dt[32] = "";
+    for (int i = 0; i < total; i++) {
+        char owner[256] = "";
+        off = dns_name(buf, len, off, owner, sizeof(owner));
+        if (off < 0 || off + 10 > len) break;
+        int type = (buf[off] << 8) | buf[off + 1];
+        int rdlen = (buf[off + 8] << 8) | buf[off + 9];
+        int rdata = off + 10;
+        if (rdata + rdlen > len) break;
+        gh_svc_match(owner, instance, service);
+        if (type == 12) { /* PTR -> instance FQDN */
+            char target[256] = "";
+            dns_name(buf, len, rdata, target, sizeof(target));
+            gh_svc_match(target, instance, service);
+        } else if (type == 16) { /* TXT key=value */
+            int p = rdata, end = rdata + rdlen;
+            while (p < end) {
+                int tl = buf[p++];
+                if (p + tl > end) break;
+                char kv[160];
+                int n = tl < (int)sizeof(kv) - 1 ? tl
+                                                 : (int)sizeof(kv) - 1;
+                memcpy(kv, buf + p, n); kv[n] = 0;
+                if (!strncmp(kv, "fn=", 3))
+                    copy_str(txt_fn, sizeof(txt_fn), kv + 3);
+                else if (!strncmp(kv, "md=", 3))
+                    copy_str(txt_md, sizeof(txt_md), kv + 3);
+                else if (!strncmp(kv, "ca=", 3))
+                    copy_str(txt_ca, sizeof(txt_ca), kv + 3);
+                else if (!strncmp(kv, "dn=", 3))
+                    copy_str(txt_dn, sizeof(txt_dn), kv + 3);
+                else if (!strncmp(kv, "vp=", 3))
+                    copy_str(txt_vp, sizeof(txt_vp), kv + 3);
+                else if (!strncmp(kv, "dt=", 3))
+                    copy_str(txt_dt, sizeof(txt_dt), kv + 3);
+                p += tl;
+            }
+        }
+        off = rdata + rdlen;
+    }
+    if (!service[0]) return 0;
+    mdns_unescape(instance); mdns_unescape(txt_fn);
+    mdns_unescape(txt_md); mdns_unescape(txt_dn);
+    if (fqdn_out && fqdn_cap > 0 && instance[0])
+        snprintf(fqdn_out, fqdn_cap, "%s.%s.local", instance, service);
+    if (strstr(service, "googlecast")) {
+        const char *name = txt_fn[0] && !mdns_looks_like_uuid(txt_fn)
+            ? txt_fn
+            : (instance[0] && !mdns_looks_like_uuid(instance)
+                   ? instance : "Cast device");
+        gh_add(GH_CAST, name, txt_md,
+               gh_cast_kind(name, txt_md, txt_ca), sender_ip);
+        return 1;
+    }
+    int commissionable = strstr(service, "matterc") != NULL;
+    char detail[128];
+    snprintf(detail, sizeof(detail), "%s%s%s%s%s",
+             commissionable ? "Ready to pair"
+                            : "On a Matter fabric",
+             txt_vp[0] ? " - vendor+product " : "", txt_vp,
+             txt_dt[0] ? " - device type " : "", txt_dt);
+    const char *name = txt_dn[0] ? txt_dn
+        : commissionable ? "Matter device (ready to pair)"
+                         : "Matter device";
+    gh_add(commissionable ? GH_MATTERC : GH_MATTER, name, "",
+           detail, sender_ip);
+    return 1;
+}
+static int gh_sort_rank(const GhDev *d) {
+    return d->kind == GH_CAST ? d->cat : 10 + d->kind;
+}
+static void gh_sort(void) {
+    for (int i = 0; i < g_ngh; i++)
+        for (int j = i + 1; j < g_ngh; j++) {
+            int ri = gh_sort_rank(&g_gh[i]), rj = gh_sort_rank(&g_gh[j]);
+            if (rj < ri || (rj == ri &&
+                            strcasecmp(g_gh[j].name, g_gh[i].name) < 0)) {
+                GhDev t = g_gh[i]; g_gh[i] = g_gh[j]; g_gh[j] = t;
+            }
+        }
+}
+/* Blocking scan with the discovery scanning screen + cancel,
+   like discover(): mDNS Cast/Matter, then :8008 subnet sweep. */
+static void gh_scan(void) {
+    if (!g_net_ready) {
+        set_status("Wi-Fi not connected");
+        return;
+    }
+    net_refresh_ip();
+    g_ngh = 0;
+    g_gh_scroll = 0;
+    scan_cancel_reset();
+    int sock = udp_listen_socket(5353, 1);
+    if (sock < 0) sock = udp_listen_socket(0, 1);
+    int cancelled = 0;
+    if (sock >= 0) {
+        join_multicast(sock, "224.0.0.251");
+        static const char *svcs[] = {
+            "_googlecast._tcp.local", "_matter._tcp.local",
+            "_matterc._udp.local", NULL
+        };
+        char asked[24][192];
+        int nasked = 0;
+        long long start = now_ms(), deadline = start + 4500;
+        int sends = 0;
+        long long next_send = start;
+        while (now_ms() < deadline && !cancelled) {
+            long long now = now_ms();
+            if (sends < 2 && now >= next_send) {
+                for (int i = 0; svcs[i]; i++) {
+                    unsigned char q[192];
+                    int qn = mdns_query(svcs[i], q, sizeof(q));
+                    if (qn)
+                        disc_send(sock, "224.0.0.251", 5353, q, qn,
+                                  "ghome-mdns");
+                }
+                sends++;
+                next_send = now + 1750;
+            }
+            theme_anim_pump();
+            g_nfound = g_ngh < 4 ? g_ngh : 4;
+            for (int i = 0; i < g_nfound; i++) {
+                copy_str(g_found[i].name, sizeof(g_found[i].name),
+                         g_gh[i].name);
+                copy_str(g_found[i].ip, sizeof(g_found[i].ip),
+                         g_gh[i].ip);
+            }
+            draw_scanning("Searching Google Home...",
+                          (float)(now - start) /
+                              (float)(deadline - start) * 0.7f,
+                          g_ngh);
+            if (scan_cancel_poll()) { cancelled = 1; break; }
+            sceKernelDelayThread(40 * 1000);
+            for (;;) {
+                unsigned char buf[8192];
+                SceNetSockaddrIn from;
+                unsigned int fromlen = sizeof(from);
+                memset(&from, 0, sizeof(from));
+                int r = sceNetRecvfrom(sock, buf, sizeof(buf),
+                                       SCE_NET_MSG_DONTWAIT,
+                                       (SceNetSockaddr *)&from,
+                                       &fromlen);
+                if (r <= 0) break;
+                unsigned int ipn = from.sin_addr.s_addr;
+                char sender[48];
+                snprintf(sender, sizeof(sender), "%u.%u.%u.%u",
+                         ipn & 0xFF, (ipn >> 8) & 0xFF,
+                         (ipn >> 16) & 0xFF, (ipn >> 24) & 0xFF);
+                char fqdn[192];
+                if (!gh_parse_mdns(buf, r, sender, fqdn,
+                                   sizeof(fqdn)))
+                    continue;
+                if (fqdn[0] && nasked < 24) {
+                    int seen = 0;
+                    for (int i = 0; i < nasked; i++)
+                        if (!strcmp(asked[i], fqdn)) seen = 1;
+                    if (!seen) {
+                        copy_str(asked[nasked++], 192, fqdn);
+                        for (int qi = 0; qi < 2; qi++) {
+                            unsigned char q[256];
+                            int qn = mdns_query_type(fqdn, q,
+                                                     sizeof(q),
+                                                     qi ? 33 : 16);
+                            if (qn)
+                                disc_send(sock, "224.0.0.251", 5353,
+                                          q, qn, "ghome-txt");
+                        }
+                    }
+                }
+            }
+        }
+        sceNetSocketClose(sock);
+    }
+    /* Subnet :8008 eureka sweep: Cast devices hidden by AP
+       multicast filtering. Batches of nonblocking connects,
+       epoll completion + getpeername required (v01.44 lesson). */
+    if (!cancelled && g_local_ip[0]) {
+        char prefix[48];
+        copy_str(prefix, sizeof(prefix), g_local_ip);
+        char *dot = strrchr(prefix, '.');
+        if (dot) {
+            *dot = 0;
+            for (int base = 1; base <= 254 && !cancelled;
+                 base += 32) {
+                int socks[32], completed[32] = {0}, ns = 0;
+                char ips[32][48];
+                int eid = sceNetEpollCreate("cc-ghome", 0);
+                for (int i = 0; i < 32 && base + i <= 254; i++) {
+                    snprintf(ips[ns], sizeof(ips[ns]), "%s.%d",
+                             prefix, base + i);
+                    if (!strcmp(ips[ns], g_local_ip)) continue;
+                    int s = sceNetSocket("cc-ghome", SCE_NET_AF_INET,
+                                         SCE_NET_SOCK_STREAM,
+                                         SCE_NET_IPPROTO_TCP);
+                    if (s < 0) continue;
+                    int one = 1;
+                    sceNetSetsockopt(s, SCE_NET_SOL_SOCKET,
+                                     SCE_NET_SO_NBIO, &one,
+                                     sizeof(one));
+                    SceNetSockaddrIn a;
+                    fill_addr(&a, ips[ns], 8008);
+                    sceNetConnect(s, (SceNetSockaddr *)&a,
+                                  sizeof(a));
+                    if (eid >= 0) {
+                        SceNetEpollEvent ev;
+                        memset(&ev, 0, sizeof(ev));
+                        ev.events = SCE_NET_EPOLLOUT |
+                                    SCE_NET_EPOLLERR |
+                                    SCE_NET_EPOLLHUP;
+                        ev.data.fd = s;
+                        sceNetEpollControl(eid, SCE_NET_EPOLL_CTL_ADD,
+                                           s, &ev);
+                    }
+                    socks[ns++] = s;
+                }
+                long long dl = now_ms() + 250;
+                while (now_ms() < dl) {
+                    if (scan_cancel_poll()) { cancelled = 1; break; }
+                    theme_anim_pump();
+                    draw_scanning(
+                        "Checking Cast ports...",
+                        0.7f + 0.3f * (base - 1) / 254.0f, g_ngh);
+                    if (eid >= 0) {
+                        SceNetEpollEvent evs[32];
+                        int nev = sceNetEpollWait(eid, evs, 32, 50);
+                        for (int e = 0; e < nev; e++)
+                            for (int i = 0; i < ns; i++)
+                                if (evs[e].data.fd == socks[i] &&
+                                    (evs[e].events &
+                                     (SCE_NET_EPOLLOUT |
+                                      SCE_NET_EPOLLERR |
+                                      SCE_NET_EPOLLHUP)))
+                                    completed[i] = 1;
+                    } else sceKernelDelayThread(20 * 1000);
+                }
+                for (int i = 0; i < ns; i++) {
+                    int err = 1;
+                    unsigned int elen = sizeof(err);
+                    sceNetGetsockopt(socks[i], SCE_NET_SOL_SOCKET,
+                                     SCE_NET_SO_ERROR, &err, &elen);
+                    SceNetSockaddrIn peer;
+                    unsigned int plen = sizeof(peer);
+                    int has_peer = sceNetGetpeername(
+                        socks[i], (SceNetSockaddr *)&peer, &plen) >= 0;
+                    sceNetSocketClose(socks[i]);
+                    if (cancelled || err != 0 || !completed[i] ||
+                        !has_peer)
+                        continue;
+                    char body[8192];
+                    int n = http_probe_nb(
+                        ips[i], 8008,
+                        "/setup/eureka_info?options=detail",
+                        body, sizeof(body), 700);
+                    if (n <= 0) continue;
+                    char name[64] = "", model[64] = "";
+                    json_str(body, "name", name, sizeof(name));
+                    json_str(body, "model_name", model, sizeof(model));
+                    if (!model[0])
+                        json_str(body, "modelName", model,
+                                 sizeof(model));
+                    if (!name[0] && !model[0]) continue;
+                    if (!name[0])
+                        copy_str(name, sizeof(name), model);
+                    gh_add(GH_CAST, name, model,
+                           gh_cast_kind(name, model, ""), ips[i]);
+                }
+                if (eid >= 0) sceNetEpollDestroy(eid);
+            }
+        }
+    }
+    gh_sort();
+    boot_log("ghome scan done found=%d cancelled=%d", g_ngh,
+             cancelled);
+    if (cancelled)
+        snprintf(g_gh_note, sizeof(g_gh_note),
+                 "Scan cancelled - %d device(s) found.", g_ngh);
+    else if (g_ngh)
+        snprintf(g_gh_note, sizeof(g_gh_note),
+                 "Found %d device(s) on this Wi-Fi.", g_ngh);
+    else
+        snprintf(g_gh_note, sizeof(g_gh_note),
+                 "None answered - same Wi-Fi?");
+    set_status("%s", g_gh_note);
+}
+
+/* ---- CastV2 wire format (Android GoogleHomeProtocol port) ---- */
+#define GH_NS_CONNECTION "urn:x-cast:com.google.cast.tp.connection"
+#define GH_NS_RECEIVER   "urn:x-cast:com.google.cast.receiver"
+#define GH_NS_MEDIA      "urn:x-cast:com.google.cast.media"
+static int gh_varint(unsigned char *out, unsigned long long v) {
+    int o = 0;
+    for (;;) {
+        int b = (int)(v & 0x7F);
+        v >>= 7;
+        if (!v) { out[o++] = (unsigned char)b; return o; }
+        out[o++] = (unsigned char)(b | 0x80);
+    }
+}
+static int gh_field_str(unsigned char *out, int num, const char *s) {
+    int o = gh_varint(out, (unsigned long long)((num << 3) | 2));
+    int n = (int)strlen(s ? s : "");
+    o += gh_varint(out + o, (unsigned long long)n);
+    memcpy(out + o, s ? s : "", n);
+    return o + n;
+}
+/* One framed CastMessage: 4-byte BE length + protobuf body
+   (1 version=0, 2 source, 3 dest, 4 namespace, 5 type=0,
+   6 payload_utf8). Same channel the Cast SDK uses. */
+static int gh_cast_frame(unsigned char *out, int cap,
+                         const char *dest, const char *ns,
+                         const char *payload) {
+    unsigned char body[1024];
+    int o = 0;
+    o += gh_varint(body + o, (1 << 3) | 0);
+    o += gh_varint(body + o, 0);
+    o += gh_field_str(body + o, 2, "sender-couchcommander");
+    o += gh_field_str(body + o, 3, dest);
+    o += gh_field_str(body + o, 4, ns);
+    o += gh_varint(body + o, (5 << 3) | 0);
+    o += gh_varint(body + o, 0);
+    o += gh_field_str(body + o, 6, payload);
+    if (o + 4 > cap) return -1;
+    out[0] = (unsigned char)(o >> 24);
+    out[1] = (unsigned char)(o >> 16);
+    out[2] = (unsigned char)(o >> 8);
+    out[3] = (unsigned char)o;
+    memcpy(out + 4, body, o);
+    return o + 4;
+}
+static int gh_read_varint(const unsigned char *d, int len, int *off,
+                          unsigned long long *out) {
+    unsigned long long v = 0;
+    int shift = 0;
+    while (*off < len && shift < 64) {
+        unsigned char b = d[(*off)++];
+        v |= (unsigned long long)(b & 0x7F) << shift;
+        if (!(b & 0x80)) { *out = v; return 1; }
+        shift += 7;
+    }
+    return 0;
+}
+static int gh_parse_cast(const unsigned char *d, int len,
+                         char *ns, int ns_cap,
+                         char *payload, int payload_cap) {
+    ns[0] = 0; payload[0] = 0;
+    int off = 0;
+    while (off < len) {
+        unsigned long long tag;
+        if (!gh_read_varint(d, len, &off, &tag)) break;
+        int field = (int)(tag >> 3), wire = (int)(tag & 7);
+        if (wire == 0) {
+            unsigned long long v;
+            if (!gh_read_varint(d, len, &off, &v)) break;
+        } else if (wire == 2) {
+            unsigned long long ln;
+            if (!gh_read_varint(d, len, &off, &ln)) break;
+            int n = (int)ln;
+            if (n < 0 || off + n > len) break;
+            if (field == 4) {
+                int c = n < ns_cap - 1 ? n : ns_cap - 1;
+                memcpy(ns, d + off, c); ns[c] = 0;
+            } else if (field == 6) {
+                int c = n < payload_cap - 1 ? n : payload_cap - 1;
+                memcpy(payload, d + off, c); payload[c] = 0;
+            }
+            off += n;
+        } else break;
+    }
+    return ns[0] || payload[0];
+}
+/* Parse a JSON number as milliunits (0.35 -> 350) by hand:
+   strtod would pull float parsing into segment 0 (v01.23 lesson). */
+static int gh_json_milli(const char *json, const char *key, int dflt) {
+    char pat[64];
+    snprintf(pat, sizeof(pat), "\"%s\"", key);
+    const char *p = json ? strstr(json, pat) : NULL;
+    if (!p) return dflt;
+    p = strchr(p + strlen(pat), ':');
+    if (!p) return dflt;
+    p++;
+    while (*p == ' ' || *p == '\t') p++;
+    int neg = 0;
+    if (*p == '-') { neg = 1; p++; }
+    if (!isdigit((unsigned char)*p)) return dflt;
+    long v = 0;
+    while (isdigit((unsigned char)*p)) v = v * 10 + (*p++ - '0');
+    v *= 1000;
+    if (*p == '.') {
+        p++;
+        int scale = 100;
+        while (isdigit((unsigned char)*p) && scale >= 1) {
+            v += (*p++ - '0') * scale;
+            scale /= 10;
+        }
+    }
+    if (*p == 'e' || *p == 'E') { /* tiny exponents only */
+        int e = atoi(p + 1);
+        while (e > 0) { v *= 10; e--; }
+        while (e < 0) { v /= 10; e++; }
+    }
+    return (int)(neg ? -v : v);
+}
+static int gh_json_bool(const char *json, const char *key, int dflt) {
+    char pat[64];
+    snprintf(pat, sizeof(pat), "\"%s\"", key);
+    const char *p = json ? strstr(json, pat) : NULL;
+    if (!p) return dflt;
+    p = strchr(p + strlen(pat), ':');
+    if (!p) return dflt;
+    p++;
+    while (*p == ' ' || *p == '\t') p++;
+    if (!strncmp(p, "true", 4)) return 1;
+    if (!strncmp(p, "false", 5)) return 0;
+    return dflt;
+}
+/* Human one-liner from a RECEIVER_STATUS payload. */
+static void gh_receiver_line(const char *json, char *out, int cap) {
+    if (!json || !*json) { copy_str(out, cap, "No status reply"); return; }
+    char app[96] = "", st[128] = "";
+    json_str(json, "displayName", app, sizeof(app));
+    json_str(json, "statusText", st, sizeof(st));
+    int level = gh_json_milli(json, "level", -1);
+    int muted = gh_json_bool(json, "muted", 0);
+    int n;
+    if (app[0] && strcasecmp(app, "Backdrop"))
+        n = snprintf(out, cap, "%s%s%s", app,
+                     st[0] && strcasecmp(st, app) ? " - " : "",
+                     st[0] && strcasecmp(st, app) ? st : "");
+    else
+        n = snprintf(out, cap, "Idle (nothing casting)");
+    if (level >= 0 && n > 0 && n < cap)
+        snprintf(out + n, cap - n, " - volume %d%%%s",
+                 (level + 5) / 10, muted ? " - muted" : "");
+    else if (muted && n > 0 && n < cap)
+        snprintf(out + n, cap - n, " - muted");
+}
+typedef struct {
+    mbedtls_ssl_context ssl;
+    mbedtls_ssl_config conf;
+    mbedtls_ctr_drbg_context drbg;
+    int sock;
+} GhTls;
+static int gh_tls_write(GhTls *t, const unsigned char *buf, int len) {
+    int sent = 0;
+    long long deadline = now_ms() + 5000;
+    while (sent < len) {
+        int r = mbedtls_ssl_write(&t->ssl, buf + sent, len - sent);
+        if (r == MBEDTLS_ERR_SSL_WANT_READ ||
+            r == MBEDTLS_ERR_SSL_WANT_WRITE) {
+            if (now_ms() > deadline) return -1;
+            sceKernelDelayThread(10 * 1000);
+            continue;
+        }
+        if (r <= 0) return -1;
+        sent += r;
+    }
+    return 0;
+}
+static int gh_tls_read_exact(GhTls *t, unsigned char *buf, int len,
+                             long long deadline) {
+    int got = 0;
+    while (got < len) {
+        int r = mbedtls_ssl_read(&t->ssl, buf + got, len - got);
+        if (r == MBEDTLS_ERR_SSL_WANT_READ ||
+            r == MBEDTLS_ERR_SSL_WANT_WRITE) {
+            if (now_ms() > deadline) return -1;
+            sceKernelDelayThread(10 * 1000);
+            continue;
+        }
+        if (r <= 0) return -1;
+        got += r;
+    }
+    return 0;
+}
+static int gh_send_msg(GhTls *t, const char *dest, const char *ns,
+                       const char *payload) {
+    unsigned char frame[1200];
+    int n = gh_cast_frame(frame, sizeof(frame), dest, ns, payload);
+    if (n < 0) return -1;
+    return gh_tls_write(t, frame, n);
+}
+/* Read framed messages until namespace+type match. Payload into
+   out; returns 1 on match, 0 on timeout/close. */
+static int gh_read_payload(GhTls *t, const char *want_ns,
+                           const char *want_type,
+                           char *out, int cap) {
+    long long deadline = now_ms() + 5000;
+    char type_pat[64];
+    snprintf(type_pat, sizeof(type_pat), "\"%s\"", want_type);
+    while (now_ms() < deadline) {
+        unsigned char head[4];
+        if (gh_tls_read_exact(t, head, 4, deadline) < 0) return 0;
+        int len = (head[0] << 24) | (head[1] << 16) |
+                  (head[2] << 8) | head[3];
+        if (len <= 0 || len > 262144) return 0;
+        static unsigned char body[65536];
+        if (len > (int)sizeof(body)) {
+            /* Oversized frame: drain and keep listening. */
+            int left = len;
+            unsigned char sink[4096];
+            while (left > 0) {
+                int chunk = left < (int)sizeof(sink)
+                                ? left : (int)sizeof(sink);
+                if (gh_tls_read_exact(t, sink, chunk, deadline) < 0)
+                    return 0;
+                left -= chunk;
+            }
+            continue;
+        }
+        if (gh_tls_read_exact(t, body, len, deadline) < 0) return 0;
+        char ns[128], payload[8192];
+        if (!gh_parse_cast(body, len, ns, sizeof(ns), payload,
+                           sizeof(payload)))
+            continue;
+        if (!strcmp(ns, want_ns) && strstr(payload, type_pat)) {
+            copy_str(out, cap, payload);
+            return 1;
+        }
+    }
+    return 0;
+}
+static void gh_get_status(GhTls *t, const char *dest, int req) {
+    char payload[96];
+    snprintf(payload, sizeof(payload),
+             "{\"type\":\"GET_STATUS\",\"requestId\":%d}", req);
+    gh_send_msg(t, dest, dest[0] == 'r' && !strcmp(dest, "receiver-0")
+                            ? GH_NS_RECEIVER : GH_NS_MEDIA, payload);
+}
+enum GhAction { GH_ACT_STATUS, GH_ACT_VOLUP, GH_ACT_VOLDOWN,
+                GH_ACT_MUTE, GH_ACT_STOP, GH_ACT_PLAYPAUSE };
+/* One CastV2 session, Android castSession() port. TLS authmode
+   NONE: receivers present self-signed certs and this is a
+   LAN-only control channel (same as pychromecast). Result line
+   lands in the device row + status toast. */
+static void gh_cast_command(int idx, int action) {
+    if (idx < 0 || idx >= g_ngh) return;
+    GhDev *d = &g_gh[idx];
+    if (d->kind != GH_CAST) {
+        set_status("Matter view-only - use Google Home");
+        return;
+    }
+    set_status("Asking %s...", d->name);
+    draw_screen(); /* loading frame before blocking TLS */
+    char result[192];
+    snprintf(result, sizeof(result),
+             "No reply from %s - same Wi-Fi?", d->ip);
+    GhTls t;
+    memset(&t, 0, sizeof(t));
+    t.sock = tcp_connect(d->ip, 8009, 4000);
+    if (t.sock < 0) {
+        copy_str(d->status, sizeof(d->status), result);
+        set_status("%s", result);
+        boot_log("ghome cast %s connect failed stage=%d err=0x%08x",
+                 d->ip, g_net_last_stage, g_net_last_err);
+        return;
+    }
+    mbedtls_ssl_init(&t.ssl);
+    mbedtls_ssl_config_init(&t.conf);
+    mbedtls_ctr_drbg_init(&t.drbg);
+    int rc = mbedtls_ctr_drbg_seed(&t.drbg, cc_entropy, NULL,
+                                   (const unsigned char *)"cc-ghome",
+                                   8);
+    if (rc == 0)
+        rc = mbedtls_ssl_config_defaults(&t.conf,
+                                         MBEDTLS_SSL_IS_CLIENT,
+                                         MBEDTLS_SSL_TRANSPORT_STREAM,
+                                         MBEDTLS_SSL_PRESET_DEFAULT);
+    if (rc == 0) {
+        mbedtls_ssl_conf_authmode(&t.conf, MBEDTLS_SSL_VERIFY_NONE);
+        mbedtls_ssl_conf_min_tls_version(&t.conf,
+                                         MBEDTLS_SSL_VERSION_TLS1_2);
+        mbedtls_ssl_conf_max_tls_version(&t.conf,
+                                         MBEDTLS_SSL_VERSION_TLS1_2);
+        mbedtls_ssl_conf_rng(&t.conf, mbedtls_ctr_drbg_random,
+                             &t.drbg);
+        mbedtls_ssl_conf_read_timeout(&t.conf, 4000);
+        rc = mbedtls_ssl_setup(&t.ssl, &t.conf);
+    }
+    if (rc == 0) {
+        mbedtls_ssl_set_bio(&t.ssl, &t.sock, cc_bio_send,
+                            cc_bio_recv, NULL);
+        long long deadline = now_ms() + 6000;
+        while ((rc = mbedtls_ssl_handshake(&t.ssl)) != 0) {
+            if ((rc == MBEDTLS_ERR_SSL_WANT_READ ||
+                 rc == MBEDTLS_ERR_SSL_WANT_WRITE) &&
+                now_ms() < deadline) {
+                sceKernelDelayThread(10 * 1000);
+                continue;
+            }
+            break;
+        }
+    }
+    if (rc != 0) {
+        boot_log("ghome cast %s tls rc=-0x%04x", d->ip, -rc);
+        snprintf(result, sizeof(result),
+                 "TLS to %s failed - Cast port not answering?", d->ip);
+        goto done;
+    }
+    {
+        char payload[256], status_json[8192];
+        int req = 1;
+        gh_send_msg(&t, "receiver-0", GH_NS_CONNECTION,
+                    "{\"type\":\"CONNECT\"}");
+        gh_get_status(&t, "receiver-0", req++);
+        if (!gh_read_payload(&t, GH_NS_RECEIVER, "RECEIVER_STATUS",
+                             status_json, sizeof(status_json))) {
+            copy_str(result, sizeof(result),
+                     "Connected, but no status reply");
+            goto done;
+        }
+        int level = gh_json_milli(status_json, "level", -1);
+        int muted = gh_json_bool(status_json, "muted", 0);
+        char session_id[128] = "", transport_id[128] = "";
+        json_str(status_json, "sessionId", session_id,
+                 sizeof(session_id));
+        json_str(status_json, "transportId", transport_id,
+                 sizeof(transport_id));
+        d->level = level;
+        d->muted = muted;
+        if (action == GH_ACT_STATUS) {
+            gh_receiver_line(status_json, result, sizeof(result));
+            goto done;
+        }
+        if (action == GH_ACT_PLAYPAUSE) {
+            if (!transport_id[0]) {
+                gh_receiver_line(status_json, result, sizeof(result));
+                strncat(result, " - nothing playing",
+                        sizeof(result) - strlen(result) - 1);
+                goto done;
+            }
+            gh_send_msg(&t, transport_id, GH_NS_CONNECTION,
+                        "{\"type\":\"CONNECT\"}");
+            gh_get_status(&t, transport_id, req++);
+            char media[8192];
+            if (!gh_read_payload(&t, GH_NS_MEDIA, "MEDIA_STATUS",
+                                 media, sizeof(media))) {
+                copy_str(result, sizeof(result),
+                         "Playing app did not report media status");
+                goto done;
+            }
+            long media_session =
+                gh_json_milli(media, "mediaSessionId", -1000) / 1000;
+            char player_state[32] = "";
+            json_str(media, "playerState", player_state,
+                     sizeof(player_state));
+            if (media_session < 0) {
+                copy_str(result, sizeof(result),
+                         "No media session to play/pause");
+                goto done;
+            }
+            const char *cmd = !strcmp(player_state, "PLAYING")
+                                  ? "PAUSE" : "PLAY";
+            snprintf(payload, sizeof(payload),
+                     "{\"type\":\"%s\",\"mediaSessionId\":%ld,"
+                     "\"requestId\":%d}",
+                     cmd, media_session, req++);
+            gh_send_msg(&t, transport_id, GH_NS_MEDIA, payload);
+            char after[8192];
+            const char *now_state = cmd;
+            char after_state[32] = "";
+            if (gh_read_payload(&t, GH_NS_MEDIA, "MEDIA_STATUS",
+                                after, sizeof(after)) &&
+                json_str(after, "playerState", after_state,
+                         sizeof(after_state)))
+                now_state = after_state;
+            snprintf(result, sizeof(result), "%s - %s",
+                     !strcmp(cmd, "PAUSE") ? "Paused" : "Playing",
+                     now_state);
+            goto done;
+        }
+        if (action == GH_ACT_STOP && !session_id[0]) {
+            gh_receiver_line(status_json, result, sizeof(result));
+            strncat(result, " - nothing to stop",
+                    sizeof(result) - strlen(result) - 1);
+            goto done;
+        }
+        if (action == GH_ACT_VOLUP || action == GH_ACT_VOLDOWN) {
+            int next = (level < 0 ? 500 : level) +
+                       (action == GH_ACT_VOLUP ? 50 : -50);
+            if (next < 0) next = 0;
+            if (next > 1000) next = 1000;
+            snprintf(payload, sizeof(payload),
+                     "{\"type\":\"SET_VOLUME\",\"volume\":"
+                     "{\"level\":%d.%03d},\"requestId\":%d}",
+                     next / 1000, next % 1000, req++);
+        } else if (action == GH_ACT_MUTE) {
+            snprintf(payload, sizeof(payload),
+                     "{\"type\":\"SET_VOLUME\",\"volume\":"
+                     "{\"muted\":%s},\"requestId\":%d}",
+                     muted ? "false" : "true", req++);
+        } else { /* STOP */
+            snprintf(payload, sizeof(payload),
+                     "{\"type\":\"STOP\",\"sessionId\":\"%s\","
+                     "\"requestId\":%d}",
+                     session_id, req++);
+        }
+        gh_send_msg(&t, "receiver-0", GH_NS_RECEIVER, payload);
+        gh_get_status(&t, "receiver-0", req);
+        char after[8192];
+        if (gh_read_payload(&t, GH_NS_RECEIVER, "RECEIVER_STATUS",
+                            after, sizeof(after))) {
+            gh_receiver_line(after, result, sizeof(result));
+            d->level = gh_json_milli(after, "level", d->level);
+            d->muted = gh_json_bool(after, "muted", d->muted);
+        } else {
+            gh_receiver_line(status_json, result, sizeof(result));
+        }
+    }
+done:
+    mbedtls_ssl_close_notify(&t.ssl);
+    mbedtls_ssl_free(&t.ssl);
+    mbedtls_ssl_config_free(&t.conf);
+    mbedtls_ctr_drbg_free(&t.drbg);
+    sceNetSocketClose(t.sock);
+    copy_str(d->status, sizeof(d->status), result);
+    set_status("%s", result);
+    boot_log("ghome cast %s action=%d -> %s", d->ip, action, result);
+}
+
 /* Broadcast a Govee LAN payload to subnet + global broadcast.
    Fallback when the stored IP is host-down (stale DHCP) but the
    light is alive on this LAN at a new address. */
@@ -7959,7 +8830,7 @@ static vita2d_pgf *g_font = NULL;
 enum Screen {
     SCR_HOME, SCR_ADD_PLATFORM, SCR_ADD_METHOD, SCR_FOUND,
     SCR_PAD, SCR_LIGHT, SCR_SETTINGS, SCR_EDIT, SCR_KEYBOARD, SCR_ABOUT,
-    SCR_THEMES, SCR_SCENES, SCR_DIAG
+    SCR_THEMES, SCR_SCENES, SCR_DIAG, SCR_GHOME
 };
 static int g_screen = SCR_HOME;
 static int g_focus = 0;          /* focused button id within screen list */
@@ -7999,7 +8870,7 @@ static void dcircle(int x, int y, int r, unsigned int color) {
 static int screen_depth(int scr) {
     switch (scr) {
     case SCR_HOME: return 0;
-    case SCR_ADD_PLATFORM: case SCR_SETTINGS: return 1;
+    case SCR_ADD_PLATFORM: case SCR_SETTINGS: case SCR_GHOME: return 1;
     case SCR_FOUND: case SCR_KEYBOARD: return 3;
     default: return 2;
     }
@@ -8903,6 +9774,12 @@ static void collect_rooms(char rooms[][32], int *n_rooms) {
             copy_str(rooms[(*n_rooms)++], 32, g_devs[i].room);
     }
 }
+static void draw_gh_house(int cx, int cy) {
+    draw_triangle(cx, cy - 9, 13, 0, RGBA8(0x42,0x85,0xF4,0xFF));
+    drect(cx - 10, cy - 4, 7, 13, RGBA8(0xEA,0x43,0x35,0xFF));
+    drect(cx - 3, cy - 4, 7, 13, RGBA8(0xFB,0xBC,0x05,0xFF));
+    drect(cx + 4, cy - 4, 7, 13, RGBA8(0x34,0xA8,0x53,0xFF));
+}
 static void draw_home(void) {
     Palette p = pal();
     char sub[128];
@@ -8936,7 +9813,21 @@ static void draw_home(void) {
         g_local_dx = g_local_dy = 0; g_local_alpha = 255;
         btn_reg(x, y, w, 44, id);
         x += w + 12;
-        if (x > SCR_W - 160) break;
+        if (x > SCR_W - 500) break; /* leave room for Google Home */
+    }
+    /* Google Home entry: its own pill, four-color house + name,
+       like Android v7.30. Local Cast/Matter, no sign-in. */
+    {
+        int gx = SCR_W - 262, gy = 102, gw = 230, gh = 44;
+        int focused = (g_focus == 401);
+        rrect(gx, gy, gw, gh, 22, focused ? p.card2 : p.card);
+        rrect_outline(gx, gy, gw, gh, 22, focused ? 3 : 1,
+                      focused ? accent() : p.line,
+                      focused ? p.card2 : p.card);
+        /* drawn house: blue roof, red/yellow/green walls */
+        draw_gh_house(gx + 26, gy + 22);
+        text_at(gx + 48, gy + 30, p.ink, 1.05f, "Google Home");
+        btn_reg(gx, gy, gw, gh, 401);
     }
     /* device cards */
     n_vis = 0;
@@ -9078,6 +9969,9 @@ static void home_activate(int id) {
         }
     } else if (id == 400) {
         g_screen = SCR_ADD_PLATFORM; g_focus = 0;
+    } else if (id == 401) {
+        g_screen = SCR_GHOME; g_focus = 500;
+        if (g_ngh == 0) gh_scan(); /* first open: scan right away */
     }
 }
 static void cycle_room(int dir) {
@@ -9092,6 +9986,134 @@ static void cycle_room(int dir) {
     if (nxt < 0) g_room_filter[0] = 0;
     else copy_str(g_room_filter, sizeof(g_room_filter), rooms[nxt]);
     g_scroll = 0; g_room_start = now_ms();
+}
+
+
+/* ---------------- Google Home screen (v01.65) ---------------- */
+static void draw_gh_icon(int cat, int cx, int cy) {
+    Palette p = pal();
+    rrect(cx - 26, cy - 26, 52, 52, 12, p.card2);
+    rrect_outline(cx - 26, cy - 26, 52, 52, 12, 1, p.line, p.card2);
+    if (cat == GH_CAT_TV) {
+        drect(cx - 16, cy - 14, 32, 22, accent());
+        drect(cx - 12, cy - 10, 24, 14, p.card2);
+        drect(cx - 4, cy + 12, 8, 4, accent());
+    } else if (cat == GH_CAT_MATTER) {
+        draw_gh_house(cx, cy);
+    } else if (cat == GH_CAT_GROUP) {
+        dcircle(cx - 10, cy - 6, 9, accent());
+        dcircle(cx + 11, cy - 6, 9, accent());
+        drect(cx - 16, cy + 8, 12, 5, accent());
+        drect(cx + 5, cy + 8, 12, 5, accent());
+    } else if (cat == GH_CAT_DISPLAY) {
+        rrect(cx - 17, cy - 15, 34, 26, 4, accent());
+        rrect(cx - 13, cy - 11, 26, 18, 3, p.card2);
+        drect(cx - 10, cy + 14, 20, 4, accent());
+    } else { /* speaker / cast */
+        dcircle(cx, cy - 4, 13, accent());
+        dcircle(cx, cy - 4, 6, p.card2);
+        drect(cx - 9, cy + 12, 18, 5, accent());
+    }
+}
+static void draw_ghome(void) {
+    Palette p = pal();
+    draw_header("Google Home",
+                "Cast + Matter on this Wi-Fi - local, no sign-in");
+    ui_button(32, 98, 250, 42, 500, "Scan this Wi-Fi", 1);
+    text_at(300, 116, p.sub, 0.92f,
+            "Cast controllable here. Matter view-only");
+    text_at(300, 136, p.sub, 0.92f,
+            "(needs Google Home/pairing - no Vita sign-in)");
+    if (g_gh_note[0])
+        text_at(32, 162, accent(), 0.92f, g_gh_note);
+    if (g_ngh == 0) {
+        text_center(SCR_W / 2, 270, p.ink, 1.3f,
+                    "No Cast or Matter devices yet");
+        text_center(SCR_W / 2, 308, p.sub, 1.0f,
+                    "Same Wi-Fi as your speakers/TVs, then Scan");
+        draw_footer("Cross Scan   Circle Back");
+        return;
+    }
+    int max_rows = 3, card_h = 104, gap = 6, y0 = 170;
+    if (g_gh_scroll > g_ngh - max_rows)
+        g_gh_scroll = g_ngh > max_rows ? g_ngh - max_rows : 0;
+    if (g_gh_scroll < 0) g_gh_scroll = 0;
+    for (int row = 0; row < max_rows && g_gh_scroll + row < g_ngh;
+         row++) {
+        int idx = g_gh_scroll + row;
+        GhDev *d = &g_gh[idx];
+        int cx = 32, cw = SCR_W - 64;
+        int cy = y0 + row * (card_h + gap);
+        int focused = (g_focus == 600 + idx * 10);
+        unsigned int card_bg = focused ? p.card2 : p.card;
+        rrect(cx, cy, cw, card_h, 18, card_bg);
+        rrect_outline(cx, cy, cw, card_h, 18, focused ? 3 : 1,
+                      focused ? accent() : p.line, card_bg);
+        draw_gh_icon(d->cat, cx + 42, cy + 36);
+        text_at(cx + 88, cy + 26, p.ink, 1.25f, d->name);
+        char meta[256];
+        if (d->kind == GH_CAST)
+            snprintf(meta, sizeof(meta), "%s%s%s  -  %s",
+                     d->detail, d->model[0] ? "  -  " : "",
+                     d->model, d->ip);
+        else
+            snprintf(meta, sizeof(meta), "Matter  -  %s  -  %s",
+                     d->detail, d->ip);
+        text_at(cx + 88, cy + 46, p.sub, 0.9f, meta);
+        if (d->kind == GH_CAST) {
+            text_at(cx + 88, cy + 64, accent(), 0.92f,
+                    d->status[0] ? d->status
+                                 : "Tap Status to ask it what's on");
+            static const char *labels[6] = {
+                "Status", "Play/Pause", "Vol -", "Mute", "Vol +",
+                "Stop"
+            };
+            int bw = 124, bh = 32, bx = cx + 88;
+            for (int b = 0; b < 6; b++)
+                ui_button(bx + b * (bw + 8), cy + card_h - bh - 8,
+                          bw, bh, 601 + idx * 10 + b, labels[b],
+                          b == 1 && d->cat == GH_CAT_TV);
+        } else {
+            text_at(cx + 88, cy + 70, p.sub, 0.92f,
+                    "View-only - control in Google Home");
+        }
+        btn_reg(cx, cy, 76, card_h, 600 + idx * 10);
+    }
+    if (g_ngh > max_rows) {
+        char s[64];
+        snprintf(s, sizeof(s), "%d-%d of %d  (D-pad scrolls)",
+                 g_gh_scroll + 1,
+                 g_gh_scroll + max_rows < g_ngh
+                     ? g_gh_scroll + max_rows : g_ngh,
+                 g_ngh);
+        text_center(SCR_W / 2, SCR_H - 52, p.sub, 0.9f, s);
+    }
+    draw_footer("Cross Select   L/R Volume   Square Rescan   Circle Back");
+}
+static void ghome_activate(int id) {
+    if (id == 500) {
+        gh_scan();
+        g_focus = g_ngh ? 601 : 500;
+        return;
+    }
+    if (id >= 600) {
+        int idx = (id - 600) / 10;
+        int b = (id - 600) % 10;
+        if (idx < 0 || idx >= g_ngh) return;
+        if (b == 0) { /* card tap: status for Cast */
+            if (g_gh[idx].kind == GH_CAST)
+                gh_cast_command(idx, GH_ACT_STATUS);
+            else
+                set_status("Matter is view-only here - "
+                           "control in Google Home");
+            return;
+        }
+        static const int acts[6] = {
+            GH_ACT_STATUS, GH_ACT_PLAYPAUSE, GH_ACT_VOLDOWN,
+            GH_ACT_MUTE, GH_ACT_VOLUP, GH_ACT_STOP
+        };
+        if (b >= 1 && b <= 6) gh_cast_command(idx, acts[b - 1]);
+    }
 }
 
 static void draw_add_platform(void) {
@@ -10086,7 +11108,7 @@ static void draw_settings(void) {
     Palette p = pal();
     char subtitle[96];
     snprintf(subtitle, sizeof(subtitle),
-             "Couch Commander for PS Vita v%s - update test", CC_VERSION_STR);
+             "Couch Commander for PS Vita v%s", CC_VERSION_STR);
     draw_header("Settings", subtitle);
     const char *themes[3] = { "OLED true black (Vita 1000)", "LCD dark (Vita 2000)", "Light" };
     char label[192];
@@ -10437,6 +11459,11 @@ static void handle_input(Input *in) {
                 if (i >= g_scroll + 3) g_scroll = i - 2;
             }
     }
+    if (g_screen == SCR_GHOME && g_focus >= 600) {
+        int idx = (g_focus - 600) / 10;
+        if (idx < g_gh_scroll) g_gh_scroll = idx;
+        if (idx >= g_gh_scroll + 3) g_gh_scroll = idx - 2;
+    }
     int back = (in->pressed & SCE_CTRL_CIRCLE) != 0;
 
     switch (g_screen) {
@@ -10460,6 +11487,25 @@ static void handle_input(Input *in) {
         else if (in->pressed & SCE_CTRL_LTRIGGER) lr_action(-1);
         else if (in->pressed & SCE_CTRL_RTRIGGER) lr_action(1);
         else if (activate >= 0) home_activate(activate);
+        break;
+    case SCR_GHOME:
+        if (back) { go_home(); g_focus = 401; }
+        else if (in->pressed & SCE_CTRL_SQUARE) {
+            gh_scan();
+            g_focus = g_ngh ? 601 : 500;
+        }
+        else if ((in->pressed & SCE_CTRL_LTRIGGER) ||
+                 (in->pressed & SCE_CTRL_RTRIGGER)) {
+            if (g_focus >= 600) {
+                int idx = (g_focus - 600) / 10;
+                if (idx >= 0 && idx < g_ngh &&
+                    g_gh[idx].kind == GH_CAST)
+                    gh_cast_command(idx,
+                        (in->pressed & SCE_CTRL_RTRIGGER)
+                            ? GH_ACT_VOLUP : GH_ACT_VOLDOWN);
+            }
+        }
+        else if (activate >= 0) ghome_activate(activate);
         break;
     case SCR_ADD_PLATFORM:
         if (back) go_home();
@@ -10709,6 +11755,7 @@ static void draw_screen(void) {
     case SCR_EDIT: draw_edit(); break;
     case SCR_KEYBOARD: draw_keyboard(); break;
     case SCR_ABOUT: draw_about(); break;
+    case SCR_GHOME: draw_ghome(); break;
     default: draw_home(); break;
     }
     if (g_upd_dialog_open) draw_update_dialog();
