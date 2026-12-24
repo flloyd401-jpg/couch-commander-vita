@@ -459,9 +459,141 @@ static int try_promote(int op, const char **stage_out) {
     boot_log("updater try_promote op=%d pkg=%s rc=0x%08x", op, pkg, r);
     return r;
 }
+
+/* In-place install fallback (v01.54). If main LoadExec'd us, this
+   process still occupies the CCMD00001 slot, so the promoter may
+   refuse over the "running" title exactly as before. Copying the
+   extracted VPK file-by-file over ux0:app/CCMD00001 needs no
+   promoter and no shell (vita_loader self-update pattern: app dir
+   cannot be swapped while mounted, but files can be rewritten).
+   eboot.bin is written before param.sfo so APP_VER only flips
+   once the new binary is fully in place; old eboot/param are
+   backed up first and restored on any failure. sce_sys/package
+   (installed head.bin/registration) is left untouched. */
+static int copy_file_verify(const char *src, const char *dst) {
+    SceUID in = sceIoOpen(src, SCE_O_RDONLY, 0);
+    if (in < 0) return in;
+    long long sz = sceIoLseek(in, 0, SCE_SEEK_END);
+    sceIoLseek(in, 0, SCE_SEEK_SET);
+    mkdirs_for(dst);
+    char tmp[512];
+    snprintf(tmp, sizeof(tmp), "%s.ccnew", dst);
+    sceIoRemove(tmp);
+    SceUID out = sceIoOpen(tmp, SCE_O_WRONLY | SCE_O_CREAT |
+                           SCE_O_TRUNC, 0666);
+    if (out < 0) { sceIoClose(in); return out; }
+    char buf[32768];
+    long long done = 0;
+    int r = 0;
+    while (done < sz) {
+        int want = (int)((sz - done) > (long long)sizeof(buf)
+                         ? sizeof(buf) : (sz - done));
+        int n = sceIoRead(in, buf, want);
+        if (n <= 0) { r = n < 0 ? n : -300; break; }
+        if (sceIoWrite(out, buf, n) != n) { r = -301; break; }
+        done += n;
+    }
+    sceIoClose(in);
+    sceIoClose(out);
+    if (r < 0) { sceIoRemove(tmp); return r; }
+    sceIoRemove(dst);
+    r = sceIoRename(tmp, dst);
+    if (r < 0) { /* rename across mount may fail: direct copy */
+        in = sceIoOpen(tmp, SCE_O_RDONLY, 0);
+        out = sceIoOpen(dst, SCE_O_WRONLY | SCE_O_CREAT |
+                        SCE_O_TRUNC, 0666);
+        if (in < 0 || out < 0) return -302;
+        done = 0; r = 0;
+        while (done < sz) {
+            int want = (int)((sz - done) > (long long)sizeof(buf)
+                             ? sizeof(buf) : (sz - done));
+            int n = sceIoRead(in, buf, want);
+            if (n <= 0) { r = -303; break; }
+            if (sceIoWrite(out, buf, n) != n) { r = -304; break; }
+            done += n;
+        }
+        sceIoClose(in); sceIoClose(out);
+        sceIoRemove(tmp);
+        if (r < 0) return r;
+    }
+    SceIoStat st;
+    if (sceIoGetstat(dst, &st) < 0 || st.st_size != sz) return -305;
+    return 0;
+}
+static int inplace_copy_tree(const char *src_dir, const char *dst_dir,
+                             const char *rel) {
+    char src[512];
+    snprintf(src, sizeof(src), "%s%s", src_dir, rel);
+    SceUID d = sceIoDopen(src);
+    if (d < 0) return d;
+    SceIoDirent ent;
+    int r = 0;
+    while (sceIoDread(d, &ent) > 0) {
+        if (!strcmp(ent.d_name, ".") || !strcmp(ent.d_name, ".."))
+            continue;
+        char child_rel[512];
+        snprintf(child_rel, sizeof(child_rel), "%s/%s", rel,
+                 ent.d_name);
+        if (!strcmp(child_rel, "/eboot.bin") ||
+            !strcmp(child_rel, "/sce_sys/param.sfo") ||
+            !strcmp(child_rel, "/sce_sys/package"))
+            continue; /* handled last / preserved */
+        if (SCE_S_ISDIR(ent.d_stat.st_mode)) {
+            r = inplace_copy_tree(src_dir, dst_dir, child_rel);
+        } else {
+            char s2[512], d2[512];
+            snprintf(s2, sizeof(s2), "%s%s", src_dir, child_rel);
+            snprintf(d2, sizeof(d2), "%s%s", dst_dir, child_rel);
+            r = copy_file_verify(s2, d2);
+            boot_log("inplace copy %s rc=0x%08x", child_rel, r);
+        }
+        if (r < 0) break;
+    }
+    sceIoDclose(d);
+    return r;
+}
+static int try_inplace(const char **stage_out) {
+    *stage_out = "helper in-place";
+    const char *pkg = DATA_DIR "/update_pkg";
+    int r = vpk_extract(UPDATE_VPK_PATH, pkg);
+    if (r < 0) return r;
+    /* sanity: extracted param.sfo must be our title */
+    int sfo_size = 0;
+    unsigned char *sfo = read_file_alloc(
+        DATA_DIR "/update_pkg/sce_sys/param.sfo", &sfo_size);
+    if (!sfo) return -310;
+    char tid[16] = "";
+    sfo_get_string(sfo, sfo_size, "TITLE_ID", tid, sizeof(tid));
+    free(sfo);
+    if (strcmp(tid, "CCMD00001")) return -311;
+    draw_msg("Installing update - do not close...");
+    /* backup current eboot/param for restore-on-failure */
+    ensure_dir(DATA_DIR "/app_backup_files");
+    copy_file_verify("ux0:app/CCMD00001/eboot.bin",
+                     DATA_DIR "/app_backup_files/eboot.bin");
+    copy_file_verify("ux0:app/CCMD00001/sce_sys/param.sfo",
+                     DATA_DIR "/app_backup_files/param.sfo");
+    r = inplace_copy_tree(pkg, "ux0:app/CCMD00001", "");
+    if (r >= 0)
+        r = copy_file_verify(DATA_DIR "/update_pkg/eboot.bin",
+                             "ux0:app/CCMD00001/eboot.bin");
+    if (r >= 0)
+        r = copy_file_verify(
+            DATA_DIR "/update_pkg/sce_sys/param.sfo",
+            "ux0:app/CCMD00001/sce_sys/param.sfo");
+    boot_log("inplace install rc=0x%08x", r);
+    if (r < 0) {
+        copy_file_verify(DATA_DIR "/app_backup_files/eboot.bin",
+                         "ux0:app/CCMD00001/eboot.bin");
+        copy_file_verify(DATA_DIR "/app_backup_files/param.sfo",
+                         "ux0:app/CCMD00001/sce_sys/param.sfo");
+        boot_log("inplace failed - old eboot/param restored");
+    }
+    return r;
+}
 int main(int argc, char *argv[]) {
     (void)argc; (void)argv;
-    boot_log("updater helper boot v01.53");
+    boot_log("updater helper boot v01.54");
     vita2d_init_advanced(1024 * 1024);
     sceSysmoduleLoadModule(SCE_SYSMODULE_PGF);
     g_font = vita2d_load_default_pgf();
@@ -477,6 +609,13 @@ int main(int argc, char *argv[]) {
     if (r < 0) {
         sceKernelDelayThread(3000 * 1000);
         r = try_promote(1, &stage);            /* WithRif variant */
+    }
+    if (r < 0) {
+        /* Promoter refused (e.g. we occupy the CCMD00001 slot via
+           LoadExec): in-place file copy needs no promoter. */
+        const char *st_ip = stage;
+        r = try_inplace(&st_ip);
+        if (r >= 0) stage = st_ip;
     }
     if (r < 0) {
         /* Delete the old title first, then promote fresh: bypasses
@@ -530,7 +669,14 @@ int main(int argc, char *argv[]) {
        still running made SceShell ask Justin to click Close
        before Couch Commander would reopen (hardware v01.39). */
     sceKernelDelayThread(300 * 1000);
-    int lr = sceAppMgrLaunchAppByName(0x60000, "CCMD00001", NULL);
+    /* Relaunch v01.54: LoadExec main eboot in-place first (same
+       process slot whether we were LoadExec'd from main or opened
+       as the helper bubble -- no SceShell switch either way);
+       by-name/URI fallbacks keep the proven hands-off path. */
+    int lr = sceAppMgrLoadExec("ux0:app/CCMD00001/eboot.bin",
+                               NULL, NULL);
+    boot_log("updater relaunch main LoadExec rc=0x%08x", lr);
+    lr = sceAppMgrLaunchAppByName(0x60000, "CCMD00001", NULL);
     boot_log("updater relaunch main by-name rc=0x%08x", lr);
     if (lr < 0) {
         lr = sceAppMgrLaunchAppByUri(

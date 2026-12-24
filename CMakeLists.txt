@@ -13,7 +13,7 @@ include("${VITASDK}/share/vita.cmake" REQUIRED)
 
 set(VITA_APP_NAME "Couch Commander")
 set(VITA_TITLEID "CCMD00001")
-set(VITA_VERSION "01.53")
+set(VITA_VERSION "01.54")
 
 set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -Wall -Os -ffunction-sections -fdata-sections")
 # Release would append -O3 AFTER -Os, bloating .text past a page boundary
@@ -72,14 +72,16 @@ target_link_libraries(updater
   m
 )
 vita_create_self(updater.self updater UNSAFE)
-# Helper is a NON-GAME application (CATEGORY=gdc, v01.48): as a
-# game (gd) launching it from Couch Commander was a game switch
-# and SceShell asked "following application will close" every
-# update. Non-game apps open alongside the running title, which
-# then exits itself. Reset flags after so main stays gd.
-set(VITA_MKSFOEX_FLAGS "-s CATEGORY=gdc" CACHE STRING "" FORCE)
+# Helper param.sfo matches PSVitaAlive PSVAUPDT1 exactly
+# (v01.54): plain gd (the v01.48 gdc experiment did not stop
+# the SceShell close dialog on hardware v01.50->51, v01.52->53),
+# PARENTAL_LEVEL=1, APP_VER pinned 01.00. The handoff itself no
+# longer goes through SceShell at all: main sceAppMgrLoadExecs
+# the helper eboot in-place (same process slot, no game switch,
+# no dialog), URI launch only as fallback.
+set(VITA_MKSFOEX_FLAGS "-s CATEGORY=gd -d PARENTAL_LEVEL=1" CACHE STRING "" FORCE)
 vita_create_vpk(updater.vpk CCMDUPD01 updater.self
-  VERSION ${VITA_VERSION}
+  VERSION "01.00"
   NAME "CC Updater"
   FILE sce_sys/icon0.png sce_sys/icon0.png
 )
@@ -87,7 +89,7 @@ vita_create_vpk(updater.vpk CCMDUPD01 updater.self
 # vita.cmake accumulates pack/mksfo flags in cache vars across
 # calls; reset so helper flags/title don't leak into main VPK.
 set(VITA_PACK_VPK_FLAGS "" CACHE STRING "" FORCE)
-set(VITA_MKSFOEX_FLAGS "" CACHE STRING "" FORCE)
+set(VITA_MKSFOEX_FLAGS "-d PARENTAL_LEVEL=1" CACHE STRING "" FORCE)
 set(resources "")
 vita_create_vpk(${PROJECT_NAME}.vpk ${VITA_TITLEID} ${PROJECT_NAME}.self
   VERSION ${VITA_VERSION}

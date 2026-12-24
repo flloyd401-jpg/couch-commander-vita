@@ -1,6 +1,6 @@
 #define _GNU_SOURCE
 /*
- * Couch Commander for PS Vita — v01.53
+ * Couch Commander for PS Vita — v01.54
  * Network universal remote: Smart TVs + smart lights over Wi-Fi.
  * (Vita has no IR blaster; this is the no-blaster half of the Android app,
  *  reusing its design, icon, colors, device model and protocol logic.)
@@ -70,9 +70,9 @@
  * (param.sfo APP_VER, "01.19" form). Numeric components are what
  * the update checker compares against the GitHub release tag, so
  * v01.20 / v1.20 / v02.00 all read as newer than 01.19. */
-#define CC_VERSION_STR "01.53"
+#define CC_VERSION_STR "01.54"
 #define CC_VERSION_MAJOR 1
-#define CC_VERSION_MINOR 53
+#define CC_VERSION_MINOR 54
 #define CC_USER_AGENT "CouchCommander-Vita/" CC_VERSION_STR
 /* GitHub repo the update checker polls (releases?per_page=2, so
  * the panel can show the latest AND previous release notes).
@@ -4669,12 +4669,23 @@ static void update_pump(void) {
                             "updates to install");
             break;
         case UPD_RES_HELPER_READY:
-            /* Main-thread handoff (v01.52, PSVitaAlive shape):
-               LaunchAppByUri 0xFFFFF + ExitProcess, no delay. */
-            boot_log("launch helper on MAIN thread uri psgm:play?titleid="
-                     HELPER_TITLEID);
+            /* Hands-off handoff v01.54: hardware v01.52->53 STILL
+               showed SceShell "following application will close"
+               with main-thread LaunchAppByUri 0xFFFFF (PSVitaAlive
+               shape; only its updater->client direction is proven
+               hands-off, same as ours). Any SceShell launch of a
+               second title from a running gd title prompts. So do
+               not ask SceShell at all: sceAppMgrLoadExec replaces
+               THIS process image with the helper eboot in the same
+               slot (RetroArch core-swap / vita_loader self-restart
+               pattern) -- no game switch, no dialog. URI/by-name
+               remain fallbacks if LoadExec errors. */
+            boot_log("LoadExec helper eboot in-place (no shell switch)");
             {
-                int lr = sceAppMgrLaunchAppByUri(
+                int lr = sceAppMgrLoadExec(
+                    "ux0:app/" HELPER_TITLEID "/eboot.bin", NULL, NULL);
+                boot_log("helper LoadExec rc=0x%08x (fallback uri)", lr);
+                lr = sceAppMgrLaunchAppByUri(
                     0xFFFFF, "psgm:play?titleid=" HELPER_TITLEID);
                 boot_log("helper launch by-uri 0xFFFFF rc=0x%08x", lr);
                 if (lr < 0) {
@@ -9817,7 +9828,7 @@ static void draw_settings(void) {
     Palette p = pal();
     char subtitle[96];
     snprintf(subtitle, sizeof(subtitle),
-             "Couch Commander for PS Vita v%s - update test", CC_VERSION_STR);
+             "Couch Commander for PS Vita v%s", CC_VERSION_STR);
     draw_header("Settings", subtitle);
     const char *themes[3] = { "OLED true black (Vita 1000)", "LCD dark (Vita 2000)", "Light" };
     char label[192];
