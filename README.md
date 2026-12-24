@@ -7,6 +7,18 @@ protocol logic as the Android app. Native 960×544 layout.
 
 Title ID: `CCMD00001` · Version 01.18 · Config: `ux0:data/couchcommander/config.txt`
 
+## Screenshots
+
+UI renders matching the app as verified on Vita 1000 hardware photos.
+
+| LiveArea | Bubble | Home |
+|---|---|---|
+| ![LiveArea](screenshots/01-livearea.png) | ![Bubble](screenshots/02-bubble-home.png) | ![Home](screenshots/03-home.png) |
+| **TV pad** | **Themes** | **Light control** |
+| ![TV pad](screenshots/04-tv-pad.png) | ![Themes](screenshots/05-themes.png) | ![Light](screenshots/06-light-control.png) |
+| **Discovery** | **Add device** | **Settings** |
+| ![Discovery](screenshots/07-discovery.png) | ![Add device](screenshots/08-add-device.png) | ![Settings](screenshots/09-settings.png) |
+
 ## Install
 
 1. Vita must be running HENkaku / h-encore / Ensō with **unsafe homebrew
