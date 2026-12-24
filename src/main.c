@@ -1,6 +1,6 @@
 #define _GNU_SOURCE
 /*
- * Couch Commander for PS Vita — v01.26
+ * Couch Commander for PS Vita — v01.27
  * Network universal remote: Smart TVs + smart lights over Wi-Fi.
  * (Vita has no IR blaster; this is the no-blaster half of the Android app,
  *  reusing its design, icon, colors, device model and protocol logic.)
@@ -68,9 +68,9 @@
  * (param.sfo APP_VER, "01.19" form). Numeric components are what
  * the update checker compares against the GitHub release tag, so
  * v01.20 / v1.20 / v02.00 all read as newer than 01.19. */
-#define CC_VERSION_STR "01.26"
+#define CC_VERSION_STR "01.27"
 #define CC_VERSION_MAJOR 1
-#define CC_VERSION_MINOR 26
+#define CC_VERSION_MINOR 27
 #define CC_USER_AGENT "CouchCommander-Vita/" CC_VERSION_STR
 /* GitHub repo the update checker polls (releases?per_page=2, so
  * the panel can show the latest AND previous release notes).
@@ -2518,6 +2518,9 @@ static int g_upd_manual = 0;        /* current/last check was manual */
 static int g_upd_result = UPD_RES_NONE;
 static int g_upd_http_status = 0;
 static int g_upd_err = 0;           /* sceHttp error when no HTTP status */
+static char g_upd_stage[96] = "";   /* failing stage, shown in UI (v01.27) */
+static int g_upd_mbed_err = 0;      /* primary mbedTLS/DNS/socket error */
+static unsigned int g_upd_verify = 0; /* cert verify flags when relevant */
 static int g_upd_no_release = 0;    /* HTTP 200 but releases list empty */
 #define UPD_NOTES_CAP 4096
 static char g_upd_new_version[32] = "";  /* latest release tag, no "v" */
@@ -2780,7 +2783,8 @@ static int cc_bio_send(void *ctx, const unsigned char *buf, size_t len) {
     int r = sceNetSend(s, buf, (int)len, 0);
     if (r < 0) {
         int e = net_errno();
-        if (e == SCE_NET_EAGAIN || e == SCE_NET_EWOULDBLOCK)
+        if (e == SCE_NET_EAGAIN || e == SCE_NET_EWOULDBLOCK ||
+            e == SCE_NET_ETIMEDOUT)
             return MBEDTLS_ERR_SSL_WANT_WRITE;
         return MBEDTLS_ERR_NET_SEND_FAILED;
     }
@@ -2791,7 +2795,8 @@ static int cc_bio_recv(void *ctx, unsigned char *buf, size_t len) {
     int r = sceNetRecv(s, buf, (int)len, 0);
     if (r < 0) {
         int e = net_errno();
-        if (e == SCE_NET_EAGAIN || e == SCE_NET_EWOULDBLOCK)
+        if (e == SCE_NET_EAGAIN || e == SCE_NET_EWOULDBLOCK ||
+            e == SCE_NET_ETIMEDOUT)
             return MBEDTLS_ERR_SSL_WANT_READ;
         return MBEDTLS_ERR_NET_RECV_FAILED;
     }
@@ -2805,10 +2810,15 @@ typedef struct {
 static int hr_fill(HttpsReader *hr) {
     if (hr->pos < hr->len) return hr->len - hr->pos;
     if (hr->eof) return 0;
+    long long deadline = now_ms() + 25000;
     for (;;) {
         int r = mbedtls_ssl_read(hr->ssl, hr->buf, sizeof(hr->buf));
         if (r == MBEDTLS_ERR_SSL_WANT_READ ||
-            r == MBEDTLS_ERR_SSL_WANT_WRITE) continue;
+            r == MBEDTLS_ERR_SSL_WANT_WRITE) {
+            if (now_ms() > deadline) return MBEDTLS_ERR_SSL_TIMEOUT;
+            sceKernelDelayThread(10 * 1000);
+            continue;
+        }
         if (r == MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY || r == 0) {
             hr->eof = 1; return 0;
         }
@@ -2853,14 +2863,78 @@ static int resolve_host(const char *host, char *ip, int cap) {
     }
     if (digits && dots == 3) { copy_str(ip, cap, host); return 0; }
     int rid = sceNetResolverCreate("cc-dns", NULL, 0);
-    if (rid < 0) return rid;
-    SceNetInAddr addr; memset(&addr, 0, sizeof(addr));
-    int r = sceNetResolverStartNtoa(rid, host, &addr, 5, 2, 0);
-    sceNetResolverDestroy(rid);
-    if (r < 0) return r;
-    const unsigned char *b = (const unsigned char *)&addr;
-    snprintf(ip, cap, "%u.%u.%u.%u", b[0], b[1], b[2], b[3]);
-    return 0;
+    if (rid >= 0) {
+        SceNetInAddr addr; memset(&addr, 0, sizeof(addr));
+        int r = sceNetResolverStartNtoa(rid, host, &addr, 5, 2, 0);
+        sceNetResolverDestroy(rid);
+        if (r >= 0) {
+            const unsigned char *b = (const unsigned char *)&addr;
+            snprintf(ip, cap, "%u.%u.%u.%u", b[0], b[1], b[2], b[3]);
+            boot_log("update dns %s -> %s (resolver)", host, ip);
+            return 0;
+        }
+        boot_log("update dns resolver %s failed 0x%08x, manual DNS", host, r);
+    } else boot_log("update dns resolver create failed 0x%08x, manual DNS", rid);
+    /* Manual DNS A query to public resolvers: sceNetResolver can
+       fail on some setups while plain UDP works fine. */
+    static const char *dns_srv[2] = { "1.1.1.1", "8.8.8.8" };
+    for (int srv = 0; srv < 2; srv++) {
+        unsigned char q[512]; int qn = 0;
+        unsigned short id = (unsigned short)(now_ms() & 0xffff);
+        q[qn++] = id >> 8; q[qn++] = id & 255;
+        q[qn++] = 0x01; q[qn++] = 0x00; /* RD */
+        q[qn++] = 0; q[qn++] = 1; q[qn++] = 0; q[qn++] = 0;
+        q[qn++] = 0; q[qn++] = 0; q[qn++] = 0; q[qn++] = 0;
+        const char *hp = host; int okq = 1;
+        while (*hp) {
+            const char *dot = strchr(hp, '.');
+            int ll = dot ? (int)(dot - hp) : (int)strlen(hp);
+            if (ll <= 0 || ll > 63 || qn + ll + 6 > (int)sizeof(q)) { okq = 0; break; }
+            q[qn++] = (unsigned char)ll; memcpy(q + qn, hp, ll); qn += ll;
+            hp += ll + (dot ? 1 : 0);
+            if (!dot) break;
+        }
+        if (!okq) return -12;
+        q[qn++] = 0; q[qn++] = 0; q[qn++] = 1; q[qn++] = 0; q[qn++] = 1;
+        int us = sceNetSocket("cc-dnsq", SCE_NET_AF_INET,
+                              SCE_NET_SOCK_DGRAM, SCE_NET_IPPROTO_UDP);
+        if (us < 0) continue;
+        set_timeouts(us, 4000);
+        SceNetSockaddrIn da;
+        if (fill_addr(&da, dns_srv[srv], 53) < 0 ||
+            sceNetSendto(us, q, qn, 0, (SceNetSockaddr *)&da,
+                         sizeof(da)) < 0) { sceNetSocketClose(us); continue; }
+        unsigned char resp[1024];
+        int rn = sceNetRecv(us, resp, sizeof(resp), 0);
+        sceNetSocketClose(us);
+        if (rn < 12) continue;
+        int an = (resp[6] << 8) | resp[7];
+        int off = 12;
+        /* skip question */
+        while (off < rn && resp[off]) off += resp[off] + 1;
+        off += 5;
+        for (int i = 0; i < an && off + 10 <= rn; i++) {
+            if ((resp[off] & 0xc0) == 0xc0) off += 2;
+            else { while (off < rn && resp[off]) off += resp[off] + 1; off++; }
+            if (off + 10 > rn) break;
+            int type = (resp[off] << 8) | resp[off + 1];
+            int rdlen = (resp[off + 8] << 8) | resp[off + 9];
+            off += 10;
+            if (type == 1 && rdlen == 4 && off + 4 <= rn) {
+                snprintf(ip, cap, "%u.%u.%u.%u",
+                         resp[off], resp[off+1], resp[off+2], resp[off+3]);
+                boot_log("update dns %s -> %s (manual %s)",
+                         host, ip, dns_srv[srv]);
+                return 0;
+            }
+            off += rdlen;
+        }
+    }
+    return -13;
+}
+static void upd_stage(const char *stage) {
+    copy_str(g_upd_stage, sizeof(g_upd_stage), stage);
+    boot_log("update stage: %s", stage);
 }
 /* One HTTPS GET (following <=5 redirects). On success returns 0,
  * status/total/clen filled, body delivered to sink (only for the
@@ -2878,24 +2952,27 @@ static int https_fetch_mbed(const char *url, const char *accept,
         const char *p = cur;
         if (!strncmp(p, "https://", 8)) p += 8;
         else if (!strncmp(p, "http://", 7)) { p += 7; port = 80; }
-        else { *err_out = -10; return -1; }
+        else { upd_stage("bad URL"); *err_out = -10; return -1; }
         const char *slash = strchr(p, '/');
         const char *hend = slash ? slash : p + strlen(p);
         const char *colon = NULL;
         for (const char *q = p; q < hend; q++) if (*q == ':') colon = q;
         int hlen = (int)((colon ? colon : hend) - p);
-        if (hlen <= 0 || hlen >= (int)sizeof(host)) { *err_out = -11; return -1; }
+        if (hlen <= 0 || hlen >= (int)sizeof(host)) { upd_stage("bad host"); *err_out = -11; return -1; }
         snprintf(host, sizeof(host), "%.*s", hlen, p);
         if (colon) port = atoi(colon + 1);
         if (slash) copy_str(path, sizeof(path), slash);
         char ip[48] = "";
+        upd_stage("DNS lookup");
         int r = resolve_host(host, ip, sizeof(ip));
         if (r < 0) {
             boot_log("update mbed dns %s failed 0x%08x", host, r);
             *err_out = r; return -1;
         }
+        upd_stage("TCP connect");
         int sock = tcp_connect(ip, port, 10000);
-        if (sock < 0) { *err_out = g_net_last_err; return -1; }
+        if (sock < 0) { *err_out = g_net_last_err ? g_net_last_err : -14; return -1; }
+        boot_log("update tcp %s (%s:%d) connected", host, ip, port);
         set_timeouts(sock, 20000);
         mbedtls_entropy_context entropy;
         mbedtls_ctr_drbg_context drbg;
@@ -2917,6 +2994,13 @@ static int https_fetch_mbed(const char *url, const char *accept,
             rc = mbedtls_ssl_config_defaults(&conf, MBEDTLS_SSL_IS_CLIENT,
                      MBEDTLS_SSL_TRANSPORT_STREAM, MBEDTLS_SSL_PRESET_DEFAULT);
         if (rc == 0) {
+            /* Cap at TLS 1.2: mbedTLS 3.6 defaults to TLS 1.3,
+               whose PSA crypto needs entropy/init the Vita port
+               lacks -- handshake dies with internal error before
+               GitHub (which happily speaks 1.2) can answer. This
+               was the masked failure behind Sony 0x80431075. */
+            mbedtls_ssl_conf_min_tls_version(&conf, MBEDTLS_SSL_VERSION_TLS1_2);
+            mbedtls_ssl_conf_max_tls_version(&conf, MBEDTLS_SSL_VERSION_TLS1_2);
             mbedtls_ssl_conf_authmode(&conf, MBEDTLS_SSL_VERIFY_REQUIRED);
             mbedtls_ssl_conf_ca_chain(&conf, &ca, NULL);
             mbedtls_ssl_conf_rng(&conf, mbedtls_ctr_drbg_random, &drbg);
@@ -2924,15 +3008,26 @@ static int https_fetch_mbed(const char *url, const char *accept,
             rc = mbedtls_ssl_setup(&ssl, &conf);
         }
         if (rc == 0) rc = mbedtls_ssl_set_hostname(&ssl, host);
+        if (rc != 0) upd_stage("TLS setup/CA parse");
         if (rc == 0) {
+            upd_stage("TLS handshake");
             mbedtls_ssl_set_bio(&ssl, &sock, cc_bio_send, cc_bio_recv, NULL);
+            long long hs_deadline = now_ms() + 25000;
             while ((rc = mbedtls_ssl_handshake(&ssl)) != 0) {
                 if (rc != MBEDTLS_ERR_SSL_WANT_READ &&
                     rc != MBEDTLS_ERR_SSL_WANT_WRITE) break;
+                if (now_ms() > hs_deadline) { rc = MBEDTLS_ERR_SSL_TIMEOUT; break; }
+                sceKernelDelayThread(10 * 1000);
             }
+            if (rc == 0)
+                boot_log("update tls %s ok %s %s", host,
+                         mbedtls_ssl_get_version(&ssl),
+                         mbedtls_ssl_get_ciphersuite(&ssl));
         }
         if (rc != 0) {
             unsigned int flags = mbedtls_ssl_get_verify_result(&ssl);
+            g_upd_verify = flags;
+            if (flags) upd_stage("TLS cert verify");
             boot_log("update mbed tls %s failed rc=-0x%04x verify=0x%x",
                      host, -rc, flags);
             *err_out = rc;
@@ -2950,7 +3045,18 @@ static int https_fetch_mbed(const char *url, const char *accept,
             accept ? accept : "*/*",
             (accept && strstr(accept, "github"))
                 ? "X-GitHub-Api-Version: 2022-11-28\r\n" : "");
-        rc = mbedtls_ssl_write(&ssl, (const unsigned char *)req, reqlen);
+        upd_stage("HTTPS request");
+        rc = 0;
+        for (int sent = 0; sent < reqlen; ) {
+            int w = mbedtls_ssl_write(&ssl,
+                        (const unsigned char *)req + sent, reqlen - sent);
+            if (w == MBEDTLS_ERR_SSL_WANT_READ ||
+                w == MBEDTLS_ERR_SSL_WANT_WRITE) {
+                sceKernelDelayThread(10 * 1000); continue;
+            }
+            if (w < 0) { rc = w; break; }
+            sent += w;
+        }
         HttpsReader hr; memset(&hr, 0, sizeof(hr)); hr.ssl = &ssl;
         char line[1024];
         int status = 0;
@@ -2972,7 +3078,9 @@ static int https_fetch_mbed(const char *url, const char *accept,
             }
         }
         int fail = 0;
-        if (!status) fail = -20;
+        upd_stage("HTTPS response");
+        if (rc < 0) fail = rc;
+        else if (!status) fail = -20;
         else if ((status == 301 || status == 302 || status == 303 ||
                   status == 307 || status == 308) && location[0]) {
             boot_log("update mbed redirect HTTP %d hop %d", status, hop + 1);
@@ -3150,13 +3258,20 @@ static int update_check_worker(SceSize args, void *argp) {
     int status = 0, err = 0, total = 0, read_err = 0;
     MemSink ms = { resp, (int)sizeof(resp), 0 };
     long long mtotal = 0, mclen = 0;
-    if (https_fetch_mbed(url, "application/vnd.github+json",
+    int mbed_ok = 0;
+    for (int attempt = 0; attempt < 2 && !mbed_ok; attempt++) {
+        if (attempt) { boot_log("update check mbed retry"); sceKernelDelayThread(500*1000); ms.len = 0; status = 0; err = 0; }
+        mbed_ok = https_fetch_mbed(url, "application/vnd.github+json",
                          mem_sink, &ms, &status, &mtotal, &mclen,
-                         &err) == 0) {
+                         &err) == 0;
+    }
+    if (mbed_ok) {
         total = ms.len;
         resp[total] = 0;
     } else {
-        boot_log("update check mbed failed err=%d, sceHttp fallback", err);
+        g_upd_mbed_err = err;
+        boot_log("update check mbed failed stage=%s err=%d verify=0x%x, "
+                 "sceHttp fallback", g_upd_stage, err, g_upd_verify);
         int tmpl, conn, req;
         status = 0; err = 0;
         if (https_get_open_follow(url, "application/vnd.github+json", 15,
@@ -3300,8 +3415,9 @@ static int update_download_worker(SceSize args, void *argp) {
                               &err) == 0 && status == 200 && !fs.fail;
     if (!ok && fs.done == 0) {
         /* sceHttp fallback (Sony TLS / vitals / iTLS systems) */
-        boot_log("update download mbed failed status=%d err=%d, "
-                 "sceHttp fallback", status, err);
+            g_upd_mbed_err = err;
+            boot_log("update download mbed failed stage=%s status=%d "
+                     "err=%d, sceHttp fallback", g_upd_stage, status, err);
         int tmpl, conn, req;
         status = 0; err = 0;
         if (https_get_open_follow(g_upd_asset_url,
@@ -3544,6 +3660,7 @@ static int update_start_thread(int downloading) {
     g_upd_busy = downloading ? downloading : 1;
     g_upd_result = UPD_RES_NONE;
     g_upd_http_status = 0; g_upd_err = 0; g_upd_no_release = 0;
+    g_upd_stage[0] = 0; g_upd_mbed_err = 0; g_upd_verify = 0;
     g_upd_dl_percent = -1; g_upd_dl_kb_done = 0; g_upd_dl_kb_total = 0;
     SceUID thid = sceKernelCreateThread(
         "cc-update",
@@ -3655,8 +3772,10 @@ static void update_pump(void) {
                     set_status("Update check failed (HTTP %d)",
                                g_upd_http_status);
                 else
-                    set_status("Update check failed err 0x%08x - "
-                               "offline? (see boot.log)", g_upd_err);
+                    set_status("Update failed at %s (mbed %d, "
+                               "Sony 0x%08x) - see boot.log",
+                               g_upd_stage[0] ? g_upd_stage : "network",
+                               g_upd_mbed_err, g_upd_err);
             } /* auto-check errors stay silent */
             break;
         case UPD_RES_DOWNLOADED:
@@ -3680,8 +3799,10 @@ static void update_pump(void) {
                 set_status("Download failed (HTTP %d) - try again",
                            g_upd_http_status);
             else
-                set_status("Download failed err %d - try again "
-                           "(see boot.log)", g_upd_err);
+                set_status("Download failed at %s err %d - "
+                           "try again (see boot.log)",
+                           g_upd_stage[0] ? g_upd_stage : "network",
+                           g_upd_err);
             break;
         default: break;
         }

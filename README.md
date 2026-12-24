@@ -5,7 +5,7 @@ The Vita has no IR blaster, so this controls **Smart TVs and smart lights
 over Wi-Fi** — same design, couch-buddy icon, colors, device model and
 protocol logic as the Android app. Native 960×544 layout.
 
-Title ID: `CCMD00001` · Version 01.26 · Config: `ux0:data/couchcommander/config.txt`
+Title ID: `CCMD00001` · Version 01.27 · Config: `ux0:data/couchcommander/config.txt`
 
 ## Install
 
@@ -22,7 +22,7 @@ true black; switch to **LCD dark** in Settings on a 2000, or Light.
 
 ## What works in v1
 
-**Update check + in-app install (v01.26)** — fixed invalid worker-thread priority (0x80028023, check never ran); GitHub fetch over mbedTLS with embedded roots (Sony TLS can't do modern GitHub), sceHttp fallback, latest+previous notes, 40s auto-check, Download > Install now extracts + PromoteImport in place, VitaShell fallback kept.
+**Update check + in-app install (v01.27)** — GitHub fetch over mbedTLS capped at TLS 1.2 (3.6's default TLS 1.3/PSA path dies on Vita; that masked failure surfaced as Sony SSL 0x80431075), embedded roots, manual-DNS fallback, one retry, failing stage shown in UI (DNS/TCP/TLS handshake/cert/request/response) with both error codes, sceHttp fallback, latest+previous notes, 40s auto-check, Download > Install now extracts + PromoteImport in place, VitaShell fallback kept.
 
 **IR <-> network fallback (v01.25)** — Android v7.14 falls back
 across transports both ways on linked TVs. The Vita has no IR
