@@ -1,6 +1,6 @@
 #define _GNU_SOURCE
 /*
- * Couch Commander for PS Vita — v01.50
+ * Couch Commander for PS Vita — v01.51
  * Network universal remote: Smart TVs + smart lights over Wi-Fi.
  * (Vita has no IR blaster; this is the no-blaster half of the Android app,
  *  reusing its design, icon, colors, device model and protocol logic.)
@@ -70,9 +70,9 @@
  * (param.sfo APP_VER, "01.19" form). Numeric components are what
  * the update checker compares against the GitHub release tag, so
  * v01.20 / v1.20 / v02.00 all read as newer than 01.19. */
-#define CC_VERSION_STR "01.50"
+#define CC_VERSION_STR "01.51"
 #define CC_VERSION_MAJOR 1
-#define CC_VERSION_MINOR 50
+#define CC_VERSION_MINOR 51
 #define CC_USER_AGENT "CouchCommander-Vita/" CC_VERSION_STR
 /* GitHub repo the update checker polls (releases?per_page=2, so
  * the panel can show the latest AND previous release notes).
@@ -8035,10 +8035,10 @@ static void draw_header(const char *title, const char *subtitle) {
             /* Edition badge beside the home title, clear of the
                subtitle pill below and the screen's right edge. */
             int bx = 96 + title_w + 14;
-            int bw = text_w(0.92f, "Vita edition") + 24;
+            int bw = text_w(0.92f, "Vita edition - update test") + 24;
             rrect(bx, 17, bw, 27, 13, p.card);
             rrect_outline(bx, 17, bw, 27, 13, 1, accent(), p.card);
-            text_at(bx + 12, 37, accent(), 0.92f, "Vita edition");
+            text_at(bx + 12, 37, accent(), 0.92f, "Vita edition - update test");
         }
     } else {
         text_at(96, 46, p.ink, 1.7f, title);
@@ -9812,7 +9812,7 @@ static void draw_settings(void) {
     Palette p = pal();
     char subtitle[96];
     snprintf(subtitle, sizeof(subtitle),
-             "Couch Commander for PS Vita v%s", CC_VERSION_STR);
+             "Couch Commander for PS Vita v%s - update test", CC_VERSION_STR);
     draw_header("Settings", subtitle);
     const char *themes[3] = { "OLED true black (Vita 1000)", "LCD dark (Vita 2000)", "Light" };
     char label[192];
