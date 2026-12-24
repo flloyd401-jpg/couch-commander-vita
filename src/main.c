@@ -72,9 +72,9 @@
  * (param.sfo APP_VER, "01.19" form). Numeric components are what
  * the update checker compares against the GitHub release tag, so
  * v01.20 / v1.20 / v02.00 all read as newer than 01.19. */
-#define CC_VERSION_STR "01.65"
+#define CC_VERSION_STR "01.66"
 #define CC_VERSION_MAJOR 1
-#define CC_VERSION_MINOR 65
+#define CC_VERSION_MINOR 66
 #define CC_USER_AGENT "CouchCommander-Vita/" CC_VERSION_STR
 /* GitHub repo the update checker polls (releases?per_page=2, so
  * the panel can show the latest AND previous release notes).
@@ -2748,8 +2748,18 @@ enum UpdDialogMode {
     UPD_DLG_URL, UPD_DLG_PROGRESS, UPD_DLG_DONE,
     UPD_DLG_INSTALLING, UPD_DLG_INSTALLED
 };
-static volatile int g_upd_busy = 0; /* 0 idle, 1 checking, 2 downloading */
+static volatile int g_upd_busy = 0; /* 0 idle, 1 checking, 2 downloading, 3 installing */
 static volatile int g_upd_result_ready = 0;
+/* v01.66 verified helper launch: main stays alive (Installing
+   dialog on screen) until the helper process is confirmed
+   running; launch retries in-app instead of blind ExitProcess
+   dropping the user to LiveArea (Justin Dec 24, 2026:
+   "No I don't want it to close... all do it from within the
+   app only"). */
+static int g_helper_launching = 0;
+static int g_helper_launch_tries = 0;
+static long long g_helper_launch_next_ms = 0;
+static long long g_helper_launch_poll_ms = 0;
 static volatile int g_upd_dl_percent = -1; /* -1 = total unknown */
 static volatile int g_upd_dl_kb_done = 0, g_upd_dl_kb_total = 0;
 static int g_upd_manual = 0;        /* current/last check was manual */
@@ -4832,6 +4842,54 @@ static void update_install_start(void) {
     update_dialog_open(UPD_DLG_INSTALLING);
 }
 static void update_pump(void) {
+    if (g_helper_launching) {
+        long long now = now_ms();
+        if (now >= g_helper_launch_poll_ms) {
+            g_helper_launch_poll_ms = now + 100;
+            SceUID hpid = 0;
+            int gr = sceAppMgrGetIdByName(&hpid, HELPER_TITLEID);
+            if (gr >= 0 && hpid > 0) {
+                boot_log("helper confirmed running pid=0x%08x "
+                         "after %d launch tr%s - exiting",
+                         hpid, g_helper_launch_tries,
+                         g_helper_launch_tries == 1 ? "y" : "ies");
+                sceKernelExitProcess(0);
+            }
+        }
+        if (now >= g_helper_launch_next_ms) {
+            if (g_helper_launch_tries >= 8) {
+                g_helper_launching = 0;
+                g_upd_busy = 0;
+                g_upd_err = -322;
+                upd_stage("opening updater");
+                boot_log("helper launch FAILED after 8 tries - "
+                         "staying in app (pending kept)");
+                set_status("Updater didn't open - tap Install "
+                           "now to retry");
+                if (g_upd_dialog_open)
+                    update_dialog_open(UPD_DLG_DONE);
+            } else {
+                int t = g_helper_launch_tries++;
+                int lr;
+                if (t == 2 || t == 5) {
+                    lr = sceAppMgrLaunchAppByName(
+                        0x60000, HELPER_TITLEID, NULL);
+                    boot_log("helper launch try %d by-name "
+                             "rc=0x%08x", t + 1, lr);
+                } else {
+                    lr = sceAppMgrLaunchAppByUri(
+                        0xFFFFF, "psgm:play?titleid=" HELPER_TITLEID);
+                    boot_log("helper launch try %d by-uri "
+                             "0xFFFFF rc=0x%08x", t + 1, lr);
+                }
+                char stg[64];
+                snprintf(stg, sizeof(stg),
+                         "opening updater (try %d)", t + 1);
+                upd_stage(stg);
+                g_helper_launch_next_ms = now + 2000;
+            }
+        }
+    }
     if (g_upd_result_ready && !g_ime_active) {
         __sync_synchronize();
         int result = g_upd_result;
@@ -4943,18 +5001,31 @@ static void update_pump(void) {
                helper now also installs in-place FIRST from
                the bubble (writing another title's dir is
                allowed) and shows a verbose stage log. */
-            boot_log("launch helper bubble by-uri 0xFFFFF (v01.61)");
-            {
-                int lr = sceAppMgrLaunchAppByUri(
-                    0xFFFFF, "psgm:play?titleid=" HELPER_TITLEID);
-                boot_log("helper launch by-uri 0xFFFFF rc=0x%08x", lr);
-                if (lr < 0) {
-                    lr = sceAppMgrLaunchAppByName(0x60000,
-                                                  HELPER_TITLEID, NULL);
-                    boot_log("helper launch by-name rc=0x%08x", lr);
-                }
-            }
-            sceKernelExitProcess(0);
+            /* v01.66: hardware v01.63->v01.64 closed to
+               LiveArea on the first attempt; reopening
+               auto-resumed and the same launch then worked.
+               LaunchAppByUri returned, we ExitProcess'd
+               immediately, and the shell launch request died
+               with us (freshly-promoted bubble registration
+               lag makes the first launch the fragile one).
+               Never exit blind again: stay in-app with the
+               Installing dialog up, launch, then VERIFY the
+               helper process exists (sceAppMgrGetIdByName)
+               before exiting; retry the launch in-app for
+               ~16s. The helper's DestroyOtherApp may kill us
+               first -- that is the intended handoff, user
+               sees CC Updater, never LiveArea. If every try
+               fails we stay open with a retryable error. */
+            boot_log("helper launch: verified handoff (v01.66)");
+            g_helper_launching = 1;
+            g_helper_launch_tries = 0;
+            g_helper_launch_next_ms = 0;
+            g_helper_launch_poll_ms = 0;
+            g_upd_busy = 3;
+            upd_stage("opening updater");
+            if (!g_upd_dialog_open)
+                update_dialog_open(UPD_DLG_INSTALLING);
+            set_status("Opening updater...");
             break;
         case UPD_RES_INSTALLED:
             if (g_upd_dialog_open) update_dialog_open(UPD_DLG_INSTALLED);

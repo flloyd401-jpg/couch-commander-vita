@@ -692,7 +692,7 @@ int main(int argc, char *argv[]) {
     vita2d_init_advanced(1024 * 1024);
     sceSysmoduleLoadModule(SCE_SYSMODULE_PGF);
     g_font = vita2d_load_default_pgf();
-    boot_log("CC Updater v01.65 boot argc=%d argv1=%s%s", argc,
+    boot_log("CC Updater v01.66 boot argc=%d argv1=%s%s", argc,
              argc > 1 && argv[1] ? argv[1] : "(none)",
              from_main ? " (main slot!)" : " (bubble)");
     if (from_main) {
@@ -749,13 +749,36 @@ int main(int argc, char *argv[]) {
        VHBB/PSVitaAlive both directions), 250ms settle (VHBB),
        ExitProcess. ByName 0x60000 only as fallback. */
     sceKernelDelayThread(250 * 1000);
-    int lr = sceAppMgrLaunchAppByUri(
-        0xFFFFF, "psgm:play?titleid=CCMD00001");
-    boot_log("relaunch main by-uri 0xFFFFF rc=0x%08x", lr);
-    if (lr < 0) {
-        lr = sceAppMgrLaunchAppByName(0x60000, "CCMD00001", NULL);
-        boot_log("relaunch main by-name rc=0x%08x", lr);
+    /* v01.66 verified relaunch, same rule as main->helper:
+       never exit blind into LiveArea. Launch, confirm the
+       main process exists, retry in-app for ~16s; only then
+       exit (or give up after every try, stage log held). */
+    for (int t = 0; t < 8; t++) {
+        int lr;
+        if (t == 2 || t == 5) {
+            lr = sceAppMgrLaunchAppByName(0x60000, "CCMD00001", NULL);
+            boot_log("relaunch main try %d by-name rc=0x%08x",
+                     t + 1, lr);
+        } else {
+            lr = sceAppMgrLaunchAppByUri(
+                0xFFFFF, "psgm:play?titleid=CCMD00001");
+            boot_log("relaunch main try %d by-uri 0xFFFFF "
+                     "rc=0x%08x", t + 1, lr);
+        }
+        for (int w = 0; w < 20; w++) {
+            sceKernelDelayThread(100 * 1000);
+            SceUID mpid = 0;
+            int gr = sceAppMgrGetIdByName(&mpid, "CCMD00001");
+            if (gr >= 0 && mpid > 0) {
+                boot_log("main confirmed running pid=0x%08x "
+                         "after %d relaunch tr%s - exiting",
+                         mpid, t + 1, t == 0 ? "y" : "ies");
+                sceKernelExitProcess(0);
+                return 0;
+            }
+        }
     }
+    boot_log("relaunch main FAILED after 8 tries - exiting");
     sceKernelExitProcess(0);
     return 0;
 }
