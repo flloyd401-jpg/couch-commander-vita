@@ -1,6 +1,6 @@
 #define _GNU_SOURCE
 /*
- * Couch Commander for PS Vita — v01.57
+ * Couch Commander for PS Vita — v01.58
  * Network universal remote: Smart TVs + smart lights over Wi-Fi.
  * (Vita has no IR blaster; this is the no-blaster half of the Android app,
  *  reusing its design, icon, colors, device model and protocol logic.)
@@ -70,9 +70,9 @@
  * (param.sfo APP_VER, "01.19" form). Numeric components are what
  * the update checker compares against the GitHub release tag, so
  * v01.20 / v1.20 / v02.00 all read as newer than 01.19. */
-#define CC_VERSION_STR "01.57"
+#define CC_VERSION_STR "01.58"
 #define CC_VERSION_MAJOR 1
-#define CC_VERSION_MINOR 57
+#define CC_VERSION_MINOR 58
 #define CC_USER_AGENT "CouchCommander-Vita/" CC_VERSION_STR
 /* GitHub repo the update checker polls (releases?per_page=2, so
  * the panel can show the latest AND previous release notes).
@@ -411,7 +411,7 @@ static void net_init(void) {
     int r = sceSysmoduleLoadModule(SCE_SYSMODULE_NET);
     boot_log("sysmodule NET load: 0x%08x", r);
     if (r < 0) return;
-    static char net_mem[1024 * 1024]; /* VitaSDK sample size; 256K starved socket churn + cloud */
+    static char net_mem[4 * 1024 * 1024]; /* v01.58: 1MB pool capped TCP receive window; download crawled ~16KB/4-5s (one TLS record per window/RTO) and eventually failed. 4MB lets the update socket take a 512KB SO_RCVBUF. */
     SceNetInitParam param;
     param.memory = net_mem;
     param.size = sizeof(net_mem);
@@ -508,7 +508,8 @@ static int udp_send(const char *ip, int port, const void *data, int len, int bro
  * reported "unreachable" for a TV discovery had just found.
  * On success the socket is switched back to blocking with timeouts
  * for the send/recv phase. Failures log rc/errno/SO_ERROR. */
-static int tcp_connect_once(const char *ip, int port, int timeout_ms) {
+static int tcp_connect_once_rcv(const char *ip, int port, int timeout_ms,
+                                int rcvbuf) {
     g_net_last_err = 0; g_net_last_stage = 0;
     if (!g_net_ready) { g_net_last_stage = 1; return -1; }
     int s = sceNetSocket("cc-tcp", SCE_NET_AF_INET, SCE_NET_SOCK_STREAM,
@@ -520,6 +521,23 @@ static int tcp_connect_once(const char *ip, int port, int timeout_ms) {
         return -1;
     }
     int one = 1;
+    if (rcvbuf > 0) {
+        /* Before connect: window scaling is negotiated in the SYN,
+           so SO_RCVBUF after connect cannot widen the window. */
+        int rb = rcvbuf;
+        int rr = sceNetSetsockopt(s, SCE_NET_SOL_SOCKET,
+                                  SCE_NET_SO_RCVBUF, &rb, sizeof(rb));
+        int sb = 64 * 1024;
+        sceNetSetsockopt(s, SCE_NET_SOL_SOCKET, SCE_NET_SO_SNDBUF,
+                         &sb, sizeof(sb));
+        sceNetSetsockopt(s, SCE_NET_IPPROTO_TCP, SCE_NET_TCP_NODELAY,
+                         &one, sizeof(one));
+        unsigned int gl = sizeof(rb); int got = -1;
+        sceNetGetsockopt(s, SCE_NET_SOL_SOCKET, SCE_NET_SO_RCVBUF,
+                         &got, &gl);
+        boot_log("tcp %s:%d rcvbuf set=%d rc=%d actual=%d",
+                 ip, port, rcvbuf, rr, got);
+    }
     sceNetSetsockopt(s, SCE_NET_SOL_SOCKET, SCE_NET_SO_NBIO, &one, sizeof(one));
     SceNetSockaddrIn a;
     if (fill_addr(&a, ip, port) < 0) {
@@ -598,13 +616,17 @@ static int tcp_connect_once(const char *ip, int port, int timeout_ms) {
     boot_log("tcp %s:%d connected", ip, port);
     return s;
 }
-static int tcp_connect(const char *ip, int port, int timeout_ms) {
-    int s = tcp_connect_once(ip, port, timeout_ms);
+static int tcp_connect_rcv(const char *ip, int port, int timeout_ms,
+                           int rcvbuf) {
+    int s = tcp_connect_once_rcv(ip, port, timeout_ms, rcvbuf);
     if (s >= 0) return s;
     /* One retry: TVs drop the first SYN after idle/Wi-Fi power save. */
     sceKernelDelayThread(150 * 1000);
     boot_log("tcp %s:%d retrying", ip, port);
-    return tcp_connect_once(ip, port, timeout_ms);
+    return tcp_connect_once_rcv(ip, port, timeout_ms, rcvbuf);
+}
+static int tcp_connect(const char *ip, int port, int timeout_ms) {
+    return tcp_connect_rcv(ip, port, timeout_ms, 0);
 }
 static int send_all(int s, const void *data, int len) {
     const char *p = (const char *)data;
@@ -1560,7 +1582,7 @@ static int adb_connect_once(int idx, int attempt) {
              g_adb_fingerprint);
     adb_status("Connecting to %s (ADB)...", d->name);
     if (!g_adb_sig_only) draw_screen();
-    int s = tcp_connect_once(d->ip, ADB_PORT, g_adb_sig_only ? 3500 : 3000); /* wrapper retries whole handshake */
+    int s = tcp_connect_once_rcv(d->ip, ADB_PORT, g_adb_sig_only ? 3500 : 3000, 0); /* wrapper retries whole handshake */
     if (s < 0) {
         boot_log("adb tcp failed stage=%d err=0x%08x",
                  g_net_last_stage, g_net_last_err);
@@ -2998,6 +3020,10 @@ static void https_close_ids(int tmpl, int conn, int req) {
  * are handled; body streams to a sink callback. sceHttp remains
  * as fallback if this path fails before any body byte. */
 typedef int (*HttpsSink)(void *ctx, const unsigned char *data, int len);
+/* v01.58 download resume: when >0, https_fetch_mbed sends
+   "Range: bytes=<n>-" on every hop (GitHub 302 -> signed CDN
+   honours it with 206). Set only by the download worker. */
+static long long g_https_range_from = 0;
 static int cc_entropy(void *ctx, unsigned char *out, size_t len) {
     (void)ctx;
     return sceKernelGetRandomNumber(out, len) == 0 ? 0 : -1;
@@ -3028,7 +3054,7 @@ static int cc_bio_recv(void *ctx, unsigned char *buf, size_t len) {
 }
 typedef struct {
     mbedtls_ssl_context *ssl;
-    unsigned char buf[8192];
+    unsigned char buf[32768]; /* v01.58: was 8KB; ssl_read now drains 2 TLS records per call */
     int pos, len, eof;
 } HttpsReader;
 static int hr_fill(HttpsReader *hr) {
@@ -3450,7 +3476,7 @@ static int https_fetch_mbed(const char *url, const char *accept,
             snprintf(stage, sizeof(stage), "TCP connect %s (%s)",
                      host, ip);
             upd_stage(stage);
-            sock = tcp_connect(ip, port, 8000);
+            sock = tcp_connect_rcv(ip, port, 8000, 512 * 1024);
             if (sock < 0) {
                 rc = g_net_last_err ? g_net_last_err : -14;
                 snprintf(last_why, sizeof(last_why),
@@ -3547,13 +3573,18 @@ static int https_fetch_mbed(const char *url, const char *accept,
             return -1;
         }
         char req[2304];
+        char range_hdr[64] = "";
+        if (g_https_range_from > 0)
+            snprintf(range_hdr, sizeof(range_hdr),
+                     "Range: bytes=%lld-\r\n", g_https_range_from);
         int reqlen = snprintf(req, sizeof(req),
             "GET %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: %s\r\n"
-            "Accept: %s\r\n%sConnection: close\r\n\r\n",
+            "Accept: %s\r\n%s%sConnection: close\r\n\r\n",
             path, host, CC_USER_AGENT,
             accept ? accept : "*/*",
             (accept && strstr(accept, "github"))
-                ? "X-GitHub-Api-Version: 2022-11-28\r\n" : "");
+                ? "X-GitHub-Api-Version: 2022-11-28\r\n" : "",
+            range_hdr);
         upd_stage("HTTPS request");
         rc = 0;
         for (int sent = 0; sent < reqlen; ) {
@@ -3571,6 +3602,7 @@ static int https_fetch_mbed(const char *url, const char *accept,
         int status = 0;
         long long clen = -1;
         int chunked = 0;
+        long long range_start = -1;
         char location[2048] = "";
         if (rc >= 0 && hr_line(&hr, line, sizeof(line)) >= 0)
             sscanf(line, "HTTP/%*s %d", &status);
@@ -3580,6 +3612,10 @@ static int https_fetch_mbed(const char *url, const char *accept,
             else if (!strncasecmp(line, "Transfer-Encoding:", 18) &&
                      strcasestr(line, "chunked"))
                 chunked = 1;
+            else if (!strncasecmp(line, "Content-Range:", 14)) {
+                const char *v = strstr(line, "bytes ");
+                if (v) range_start = atoll(v + 6);
+            }
             else if (!strncasecmp(line, "Location:", 9)) {
                 const char *v = line + 9;
                 while (*v == ' ') v++;
@@ -3605,6 +3641,21 @@ static int https_fetch_mbed(const char *url, const char *accept,
             mbedtls_entropy_free(&entropy);
             sceNetSocketClose(sock);
             continue;
+        } else if (g_https_range_from > 0 && status == 200) {
+            /* Server ignored Range: full body would corrupt the
+               partial file if appended. Fail before any body byte
+               so the worker truncates and restarts clean. */
+            *status_out = status;
+            boot_log("update mbed range ignored (HTTP 200 at %lld), "
+                     "restart from zero", g_https_range_from);
+            fail = -30;
+        } else if (g_https_range_from > 0 && status == 206 &&
+                   range_start >= 0 &&
+                   range_start != g_https_range_from) {
+            *status_out = status;
+            boot_log("update mbed range mismatch want %lld got %lld",
+                     g_https_range_from, range_start);
+            fail = -31;
         } else {
             *status_out = status;
             *clen_out = clen > 0 ? clen : 0;
@@ -3888,19 +3939,43 @@ typedef struct {
     SceUID fd;
     long long done, expect;
     int fail;
+    /* v01.58: buffer to 128KB before sceIoWrite. Writing every
+       8KB TLS chunk straight to ux0: stalled the recv loop
+       (window closed while the card wrote), compounding the
+       tiny-window crawl. Progress still updates on receive. */
+    unsigned char buf[128 * 1024];
+    int buflen;
 } FileSink;
+static int file_sink_flush(FileSink *f) {
+    int off = 0;
+    while (off < f->buflen) {
+        int w = sceIoWrite(f->fd, f->buf + off, f->buflen - off);
+        if (w <= 0) { f->fail = w < 0 ? w : -1; return -1; }
+        off += w;
+    }
+    f->buflen = 0;
+    return 0;
+}
 static int file_sink(void *ctx, const unsigned char *data, int len) {
     FileSink *f = ctx;
-    int w = sceIoWrite(f->fd, data, len);
-    if (w != len) { f->fail = w < 0 ? w : -1; return -1; }
     f->done += len;
     g_upd_dl_kb_done = (int)(f->done / 1024);
     if (f->expect > 0)
         g_upd_dl_percent = clampi((int)(f->done * 100 / f->expect), 0, 100);
+    while (len > 0) {
+        int room = (int)sizeof(f->buf) - f->buflen;
+        int take = len < room ? len : room;
+        memcpy(f->buf + f->buflen, data, take);
+        f->buflen += take; data += take; len -= take;
+        if (f->buflen == (int)sizeof(f->buf) &&
+            file_sink_flush(f) < 0)
+            return -1;
+    }
     return 0;
 }
 static int update_download_worker(SceSize args, void *argp) {
     (void)args; (void)argp;
+    long long dl_start = now_ms();
     boot_log("update download start asset=%s size=%d -> %s",
              g_upd_asset_name, g_upd_asset_size, UPDATE_VPK_PATH);
     sceIoMkdir("ux0:data", 0777);
@@ -3915,18 +3990,62 @@ static int update_download_worker(SceSize args, void *argp) {
         update_finish(UPD_RES_DL_ERROR);
         return sceKernelExitDeleteThread(0);
     }
-    FileSink fs = { fd, 0, g_upd_asset_size, 0 };
+    static FileSink fs; /* 128KB buffer: keep off the thread stack */
+    memset(&fs, 0, sizeof(fs));
+    fs.fd = fd; fs.expect = g_upd_asset_size;
     g_upd_dl_kb_total = g_upd_asset_size / 1024;
-    int status = 0, err = 0;
+    int status = 0, err = 0, ok = 0;
     long long total = 0, clen = 0;
-    int ok = https_fetch_mbed(g_upd_asset_url, "application/octet-stream",
-                              file_sink, &fs, &status, &total, &clen,
-                              &err) == 0 && status == 200 && !fs.fail;
-    if (!ok && fs.done == 0) {
+    /* v01.58: resume instead of dying. Hardware v01.56->57 crawled
+       ~16KB every 4-5s and eventually failed, losing everything.
+       Now a stall/truncation retries with Range from the byte we
+       already have (up to 5 attempts, backoff), so a bad patch of
+       Wi-Fi or a CDN hiccup costs seconds, not the whole file. */
+    for (int attempt = 0; attempt < 5 && !ok; attempt++) {
+        if (attempt > 0) {
+            if (file_sink_flush(&fs) < 0) break;
+            boot_log("update download retry %d resume at %lld/%lld "
+                     "err=%d status=%d", attempt, fs.done,
+                     fs.expect, err, status);
+            sceKernelDelayThread((unsigned int)attempt * 1000 * 1000);
+        }
+        long long offset = fs.done;
+        g_https_range_from = offset;
+        status = 0; err = 0; total = 0; clen = 0;
+        int rc = https_fetch_mbed(g_upd_asset_url,
+                                  "application/octet-stream",
+                                  file_sink, &fs, &status, &total,
+                                  &clen, &err);
+        g_https_range_from = 0;
+        if (file_sink_flush(&fs) < 0) break;
+        if (err == -30) {
+            /* Range ignored: truncate and restart from zero. */
+            sceIoClose(fd);
+            sceIoRemove(UPDATE_PART_PATH);
+            fd = sceIoOpen(UPDATE_PART_PATH,
+                           SCE_O_WRONLY | SCE_O_CREAT | SCE_O_TRUNC,
+                           0666);
+            if (fd < 0) { fs.fail = fd; break; }
+            fs.fd = fd; fs.done = 0; fs.buflen = 0;
+            continue;
+        }
+        long long expect = g_upd_asset_size > 0 ? g_upd_asset_size
+            : (status == 206 ? offset + clen : clen);
+        if (expect > 0) fs.expect = expect;
+        ok = (rc == 0 && (status == 200 || status == 206) &&
+              !fs.fail && expect > 0 && fs.done == expect) ||
+             (status == 416 && expect > 0 && fs.done == expect);
+        boot_log("update download attempt %d rc=%d status=%d "
+                 "err=%d done=%lld/%lld %lldms",
+                 attempt, rc, status, err, fs.done, expect,
+                 now_ms() - dl_start);
+        if (fs.fail) break; /* local write error: retrying won't help */
+    }
+    if (!ok && fs.done == 0 && !fs.fail) {
         /* sceHttp fallback (Sony TLS / vitals / iTLS systems) */
-            g_upd_mbed_err = err;
-            boot_log("update download mbed failed stage=%s status=%d "
-                     "err=%d, sceHttp fallback", g_upd_stage, status, err);
+        g_upd_mbed_err = err;
+        boot_log("update download mbed failed stage=%s status=%d "
+                 "err=%d, sceHttp fallback", g_upd_stage, status, err);
         int tmpl, conn, req;
         status = 0; err = 0;
         if (https_get_open_follow(g_upd_asset_url,
@@ -3943,14 +4062,15 @@ static int update_download_worker(SceSize args, void *argp) {
                 if (n == 0) break;
                 if (file_sink(&fs, chunk, n) < 0) break;
             }
+            if (file_sink_flush(&fs) < 0) { /* fs.fail set */ }
             total = fs.done;
-            ok = !fs.fail;
+            ok = !fs.fail && fs.expect > 0 && fs.done == fs.expect;
             https_close_ids(tmpl, conn, req);
         }
     }
     sceIoClose(fd);
     g_upd_http_status = status;
-    long long expect = clen ? clen : g_upd_asset_size;
+    long long expect = fs.expect > 0 ? fs.expect : g_upd_asset_size;
     int fail_err = fs.fail;
     if (!ok && !fail_err) fail_err = err ? err : -1;
     if (!fail_err && expect > 0 && fs.done != expect) fail_err = -2;
@@ -3963,6 +4083,10 @@ static int update_download_worker(SceSize args, void *argp) {
             fail_err = -3;
         if (vf >= 0) sceIoClose(vf);
     }
+    long long dl_ms = now_ms() - dl_start;
+    boot_log("update download %s: %lld bytes in %lldms (%lld KB/s)",
+             fail_err ? "failed" : "complete", fs.done, dl_ms,
+             dl_ms > 0 ? fs.done / dl_ms : 0);
     if (fail_err) {
         g_upd_err = fail_err;
         sceIoRemove(UPDATE_PART_PATH);
@@ -9885,7 +10009,7 @@ static void draw_settings(void) {
     Palette p = pal();
     char subtitle[96];
     snprintf(subtitle, sizeof(subtitle),
-             "Couch Commander for PS Vita v%s - update test", CC_VERSION_STR);
+             "Couch Commander for PS Vita v%s", CC_VERSION_STR);
     draw_header("Settings", subtitle);
     const char *themes[3] = { "OLED true black (Vita 1000)", "LCD dark (Vita 2000)", "Light" };
     char label[192];
