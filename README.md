@@ -5,7 +5,7 @@ The Vita has no IR blaster, so this controls **Smart TVs and smart lights
 over Wi-Fi** — same design, couch-buddy icon, colors, device model and
 protocol logic as the Android app. Native 960×544 layout.
 
-Title ID: `CCMD00001` · Version 01.32 · Config: `ux0:data/couchcommander/config.txt`
+Title ID: `CCMD00001` · Version 01.33 · Config: `ux0:data/couchcommander/config.txt`
 
 ## Install
 
