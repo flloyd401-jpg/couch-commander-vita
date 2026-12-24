@@ -1,6 +1,6 @@
 #define _GNU_SOURCE
 /*
- * Couch Commander for PS Vita — v01.44
+ * Couch Commander for PS Vita — v01.45
  * Network universal remote: Smart TVs + smart lights over Wi-Fi.
  * (Vita has no IR blaster; this is the no-blaster half of the Android app,
  *  reusing its design, icon, colors, device model and protocol logic.)
@@ -70,9 +70,9 @@
  * (param.sfo APP_VER, "01.19" form). Numeric components are what
  * the update checker compares against the GitHub release tag, so
  * v01.20 / v1.20 / v02.00 all read as newer than 01.19. */
-#define CC_VERSION_STR "01.44"
+#define CC_VERSION_STR "01.45"
 #define CC_VERSION_MAJOR 1
-#define CC_VERSION_MINOR 44
+#define CC_VERSION_MINOR 45
 #define CC_USER_AGENT "CouchCommander-Vita/" CC_VERSION_STR
 /* GitHub repo the update checker polls (releases?per_page=2, so
  * the panel can show the latest AND previous release notes).
@@ -7927,8 +7927,18 @@ static void draw_header(const char *title, const char *subtitle) {
     dcircle(52, 31 + bob, 3, p.red);               /* power dot */
     dcircle(52, 41 + bob, 3, accent());
     if (!strcmp(title, "Couch Commander")) {
+        int title_w = text_w(1.7f, "Couch Commander");
         text_at(96, 46, p.ink, 1.7f, "Couch");
         text_at(96 + text_w(1.7f, "Couch "), 46, accent(), 1.7f, "Commander");
+        if (g_screen == SCR_HOME) {
+            /* Edition badge beside the home title, clear of the
+               subtitle pill below and the screen's right edge. */
+            int bx = 96 + title_w + 14;
+            int bw = text_w(0.92f, "Vita edition") + 24;
+            rrect(bx, 17, bw, 27, 13, p.card);
+            rrect_outline(bx, 17, bw, 27, 13, 1, accent(), p.card);
+            text_at(bx + 12, 37, accent(), 0.92f, "Vita edition");
+        }
     } else {
         text_at(96, 46, p.ink, 1.7f, title);
     }
