@@ -1,6 +1,6 @@
 #define _GNU_SOURCE
 /*
- * Couch Commander for PS Vita — v01.20
+ * Couch Commander for PS Vita — v01.21
  * Network universal remote: Smart TVs + smart lights over Wi-Fi.
  * (Vita has no IR blaster; this is the no-blaster half of the Android app,
  *  reusing its design, icon, colors, device model and protocol logic.)
@@ -59,9 +59,9 @@
  * (param.sfo APP_VER, "01.19" form). Numeric components are what
  * the update checker compares against the GitHub release tag, so
  * v01.20 / v1.20 / v02.00 all read as newer than 01.19. */
-#define CC_VERSION_STR "01.20"
+#define CC_VERSION_STR "01.21"
 #define CC_VERSION_MAJOR 1
-#define CC_VERSION_MINOR 20
+#define CC_VERSION_MINOR 21
 #define CC_USER_AGENT "CouchCommander-Vita/" CC_VERSION_STR
 /* GitHub repo the update checker polls (releases?per_page=2, so
  * the panel can show the latest AND previous release notes).
@@ -4559,24 +4559,48 @@ static void pair_device(int idx) {
 
 /* ---------------- discovery ---------------- */
 typedef struct {
-    char name[64];
+    char name[96];      /* actual device name when the device tells us */
+    char detail[64];    /* model / platform detail for the list row */
     char ip[48];
     int platform;
     char extra[64];
     char token[160];
+    char location[192]; /* SSDP LOCATION description URL, if any */
 } Found;
 static Found g_found[MAX_FOUND];
 static int g_nfound = 0;
 
+static int found_name_is_generic(const char *name) {
+    if (!name || !*name) return 1;
+    static const char *generic[] = {
+        "Roku", "Roku TV", "LG", "LG TV", "LG webOS", "Samsung", "Samsung TV",
+        "Fire TV", "Fire TV (ADB)", "Android TV", "Android / Fire TV (ADB)",
+        "Chromecast / Google TV", "Govee light", "WiZ light", "Hue Bridge",
+        "Philips Hue", "Yeelight", "Nanoleaf", "LIFX light", "LIFX", NULL
+    };
+    for (int i = 0; generic[i]; i++)
+        if (!strcmp(name, generic[i])) return 1;
+    if (strstr(name, "(ADB)")) return 1;
+    /* "Govee H619A" / "Yeelight <model>" are model labels, not names */
+    if (!strncmp(name, "Govee ", 6) || !strncmp(name, "Yeelight ", 9)) return 1;
+    return 0;
+}
 static void found_add(const char *name, const char *ip, int platform,
                       const char *extra, const char *token) {
     if (!ip || !*ip) return;
     for (int i = 0; i < g_nfound; i++)
         if (!strcmp(g_found[i].ip, ip) && g_found[i].platform == platform
-            && !strcmp(g_found[i].extra, extra ? extra : ""))
+            && !strcmp(g_found[i].extra, extra ? extra : "")) {
+            if (name && *name && found_name_is_generic(g_found[i].name) &&
+                !found_name_is_generic(name))
+                copy_str(g_found[i].name, sizeof(g_found[i].name), name);
+            if (token && *token && !g_found[i].token[0])
+                copy_str(g_found[i].token, sizeof(g_found[i].token), token);
             return;
+        }
     if (g_nfound >= MAX_FOUND) return;
     Found *f = &g_found[g_nfound++];
+    memset(f, 0, sizeof(*f));
     copy_str(f->name, sizeof(f->name), name && *name ? name : PLATFORM_NAMES[platform]);
     copy_str(f->ip, sizeof(f->ip), ip);
     f->platform = platform;
@@ -4657,24 +4681,55 @@ static void subnet_broadcast(char *out, int cap) {
         if (dot) strcpy(dot + 1, "255");
     }
 }
-/* Android mergeTv(): one row per IP; a specific platform beats generic. */
-static void found_merge_tv(const char *name, const char *ip, int platform) {
+/* One row per IP. A real device name always beats a generic platform
+   label; a specific platform beats the generic "(ADB)" subnet guess. */
+static void found_merge_tv_ex(const char *name, const char *ip, int platform,
+                              const char *location) {
     for (int i = 0; i < g_nfound; i++) {
         if (!strcmp(g_found[i].ip, ip)) {
-            /* Specific platform beats the generic "(ADB)" subnet guess,
-               exactly like Android mergeTv(). */
-            int old_generic = strstr(g_found[i].name, "(ADB)") != NULL;
-            int new_generic = strstr(name, "(ADB)") != NULL;
-            if ((old_generic && !new_generic) ||
+            int old_generic = found_name_is_generic(g_found[i].name);
+            int new_generic = found_name_is_generic(name);
+            if ((!new_generic && old_generic) ||
                 (old_generic == new_generic &&
                  strlen(name) > strlen(g_found[i].name))) {
                 copy_str(g_found[i].name, sizeof(g_found[i].name), name);
                 g_found[i].platform = platform;
             }
+            if (location && *location && !g_found[i].location[0])
+                copy_str(g_found[i].location, sizeof(g_found[i].location), location);
             return;
         }
     }
     found_add(name, ip, platform, "", "");
+    if (location && *location && g_nfound > 0 &&
+        !strcmp(g_found[g_nfound - 1].ip, ip))
+        copy_str(g_found[g_nfound - 1].location,
+                 sizeof(g_found[g_nfound - 1].location), location);
+}
+static void found_merge_tv(const char *name, const char *ip, int platform) {
+    found_merge_tv_ex(name, ip, platform, NULL);
+}
+/* Strict platform filter: searching Roku shows Roku only (the photo
+   bug: Chromecasts listed under "Found Roku devices"). Fire and
+   Android are distinct picks too; each is labelled as itself. */
+static int tv_want_matches(int want, int got) { return want == got; }
+static void ssdp_header(const char *resp, const char *hdr, char *out, int cap) {
+    out[0] = 0;
+    const char *p = resp;
+    int hl = (int)strlen(hdr);
+    while ((p = strcasestr(p, hdr)) != NULL) {
+        if ((p == resp || p[-1] == '\n') && p[hl] == ':') {
+            p += hl + 1;
+            while (*p == ' ' || *p == '\t') p++;
+            int i = 0;
+            while (p[i] && p[i] != '\r' && p[i] != '\n' && i < cap - 1) {
+                out[i] = p[i]; i++;
+            }
+            out[i] = 0;
+            return;
+        }
+        p += hl;
+    }
 }
 /* Parse SSDP reply. TV classification/order ported from Android
    discoverSsdp(); Hue/Nanoleaf/Yeelight parsing from SmartLightProtocol. */
@@ -4683,15 +4738,19 @@ static void ssdp_handle(int want_platform, const char *resp, const char *sender_
     snprintf(low, sizeof(low), "%s", resp);
     for (char *p = low; *p; p++) *p = tolower((unsigned char)*p);
     if (platform_is_tv(want_platform)) {
-        if (strstr(low, "roku")) found_merge_tv("Roku TV", sender_ip, PL_ROKU);
-        else if (strstr(low, "samsung")) found_merge_tv("Samsung TV", sender_ip, PL_SAMSUNG);
-        else if (strstr(low, "webos") || strstr(low, "lge"))
-            found_merge_tv("LG TV", sender_ip, PL_LG);
+        int got = -1; const char *label = NULL;
+        if (strstr(low, "roku")) { got = PL_ROKU; label = "Roku TV"; }
+        else if (strstr(low, "samsung")) { got = PL_SAMSUNG; label = "Samsung TV"; }
+        else if (strstr(low, "webos") || strstr(low, "lge")) { got = PL_LG; label = "LG TV"; }
         else if (strstr(low, "fire tv") || strstr(low, "amazon") ||
-                 strstr(low, "insignia"))
-            found_merge_tv("Fire TV", sender_ip, PL_FIRE);
-        else if (strstr(low, "android") || strstr(low, "google"))
-            found_merge_tv("Android TV", sender_ip, PL_ANDROID);
+                 strstr(low, "insignia")) { got = PL_FIRE; label = "Fire TV"; }
+        else if (strstr(low, "android") || strstr(low, "google")) {
+            got = PL_ANDROID; label = "Android TV";
+        }
+        if (got >= 0 && tv_want_matches(want_platform, got)) {
+            char loc[192]; ssdp_header(resp, "LOCATION", loc, sizeof(loc));
+            found_merge_tv_ex(label, sender_ip, got, loc);
+        }
         return;
     }
     switch (want_platform) {
@@ -4747,22 +4806,156 @@ static int mdns_query(const char *service, unsigned char *out, int cap) {
     out[o++] = 0; out[o++] = 1;  /* IN */
     return o;
 }
-static void mdns_handle(const unsigned char *buf, int len, const char *sender_ip) {
-    char text[4096];
-    int n = len < (int)sizeof(text) - 1 ? len : (int)sizeof(text) - 1;
-    memcpy(text, buf, n); text[n] = 0;
-    for (int i = 0; i < n; i++) {
-        unsigned char c = (unsigned char)text[i];
-        text[i] = (c >= 32 && c < 127) ? tolower(c) : ' ';
+/* --- mDNS name parsing (v01.21): real instance names, not generics.
+   PTR target = "<Device Name>._googlecast._tcp.local"; TXT fn= is the
+   Chromecast friendly name; androidtvremote instance is the TV name;
+   amzn-wplay instance is usually a UUID, so Fire keeps its label until
+   enrichment. Names may carry \032-style escapes. --- */
+static int dns_name(const unsigned char *buf, int len, int off,
+                    char *out, int cap) {
+    int o = 0, jumped = 0, next = -1, guard = 0;
+    if (cap > 0) out[0] = 0;
+    while (off >= 0 && off < len && guard++ < 32) {
+        unsigned char c = buf[off];
+        if (c == 0) { if (!jumped) next = off + 1; break; }
+        if ((c & 0xC0) == 0xC0) {
+            if (off + 1 >= len) return -1;
+            if (!jumped) next = off + 2;
+            off = ((c & 0x3F) << 8) | buf[off + 1];
+            jumped = 1;
+            continue;
+        }
+        if (c > 63 || off + 1 + c > len) return -1;
+        if (o > 0 && o < cap - 1) out[o++] = '.';
+        for (int i = 0; i < c && o < cap - 1; i++) out[o++] = (char)buf[off + 1 + i];
+        out[o] = 0;
+        off += 1 + c;
     }
-    if (strstr(text, "_amzn-wplay") || strstr(text, "amzn"))
-        found_merge_tv("Fire TV", sender_ip, PL_FIRE);
-    else if (strstr(text, "_androidtvremote"))
-        found_merge_tv("Android TV", sender_ip, PL_ANDROID);
-    else if (strstr(text, "_googlecast"))
-        found_merge_tv("Chromecast / Google TV", sender_ip, PL_ANDROID);
-    else if (strstr(text, "_roku"))
-        found_merge_tv("Roku TV", sender_ip, PL_ROKU);
+    return next;
+}
+static void mdns_unescape(char *s) {
+    char *r = s, *w = s;
+    while (*r) {
+        if (*r == '\\' && isdigit((unsigned char)r[1]) &&
+            isdigit((unsigned char)r[2]) && isdigit((unsigned char)r[3])) {
+            *w++ = (char)((r[1] - '0') * 100 + (r[2] - '0') * 10 + (r[3] - '0'));
+            r += 4;
+        } else if (*r == '\\' && r[1]) { *w++ = r[1]; r += 2; }
+        else *w++ = *r++;
+    }
+    *w = 0;
+}
+static int mdns_looks_like_uuid(const char *s) {
+    int hex = 0, dash = 0;
+    for (; *s; s++) {
+        if (isxdigit((unsigned char)*s)) hex++;
+        else if (*s == '-') dash++;
+        else return 0;
+    }
+    return hex >= 24 && dash >= 3;
+}
+static void mdns_handle(int want_platform, const unsigned char *buf, int len,
+                        const char *sender_ip) {
+    if (len < 12) return;
+    int qd = (buf[4] << 8) | buf[5];
+    int an = (buf[6] << 8) | buf[7];
+    int ns = (buf[8] << 8) | buf[9];
+    int ar = (buf[10] << 8) | buf[11];
+    int off = 12;
+    char tmp[256];
+    for (int i = 0; i < qd; i++) {
+        off = dns_name(buf, len, off, tmp, sizeof(tmp));
+        if (off < 0 || off + 4 > len) return;
+        off += 4;
+    }
+    char instance[128] = "", txt_fn[96] = "", txt_md[64] = "", service[64] = "";
+    for (int i = 0; i < an + ns + ar; i++) {
+        char owner[256] = "";
+        off = dns_name(buf, len, off, owner, sizeof(owner));
+        if (off < 0 || off + 10 > len) break;
+        int type = (buf[off] << 8) | buf[off + 1];
+        int rdlen = (buf[off + 8] << 8) | buf[off + 9];
+        int rdata = off + 10;
+        if (rdata + rdlen > len) break;
+        if (type == 12) { /* PTR */
+            char target[256] = "";
+            dns_name(buf, len, rdata, target, sizeof(target));
+            /* service = owner itself ("_googlecast._tcp.local") */
+            if (owner[0] == '_') copy_str(service, sizeof(service), owner);
+            else {
+                const char *svc = strstr(owner, "._");
+                if (svc) copy_str(service, sizeof(service), svc + 1);
+            }
+            char *dot = strstr(target, "._");
+            if (dot) *dot = 0;
+            if (target[0] && !instance[0])
+                copy_str(instance, sizeof(instance), target);
+            if (!service[0] && dot) copy_str(service, sizeof(service), dot + 2);
+        } else if (type == 16) { /* TXT */
+            int p = rdata, end = rdata + rdlen;
+            while (p < end) {
+                int tl = buf[p++];
+                if (p + tl > end) break;
+                char kv[160]; int n = tl < (int)sizeof(kv) - 1 ? tl : (int)sizeof(kv) - 1;
+                memcpy(kv, buf + p, n); kv[n] = 0;
+                if (!strncmp(kv, "fn=", 3)) copy_str(txt_fn, sizeof(txt_fn), kv + 3);
+                else if (!strncmp(kv, "md=", 3)) copy_str(txt_md, sizeof(txt_md), kv + 3);
+                else if (!strncmp(kv, "name=", 5) && !txt_fn[0])
+                    copy_str(txt_fn, sizeof(txt_fn), kv + 5);
+                p += tl;
+            }
+            /* TXT owner is the instance name too */
+            if (!instance[0]) {
+                char *dot = strstr(owner, "._");
+                if (dot) { *dot = 0; copy_str(instance, sizeof(instance), owner); }
+            }
+            if (!service[0]) {
+                const char *svc = strstr(owner, "._");
+                if (svc) copy_str(service, sizeof(service), svc + 1);
+                else if (owner[0] == '_') copy_str(service, sizeof(service), owner);
+            }
+        } else if (type == 33) { /* SRV owner = instance */
+            if (!instance[0]) {
+                char *dot = strstr(owner, "._");
+                if (dot) { *dot = 0; copy_str(instance, sizeof(instance), owner); }
+            }
+            if (!service[0]) {
+                const char *svc = strstr(owner, "._");
+                if (svc) copy_str(service, sizeof(service), svc + 1);
+                else if (owner[0] == '_') copy_str(service, sizeof(service), owner);
+            }
+        }
+        off = rdata + rdlen;
+    }
+    char svc_low[64]; snprintf(svc_low, sizeof(svc_low), "%s", service);
+    for (char *p = svc_low; *p; p++) *p = tolower((unsigned char)*p);
+    mdns_unescape(instance); mdns_unescape(txt_fn); mdns_unescape(txt_md);
+    int got = -1; const char *generic = NULL;
+    if (strstr(svc_low, "_amzn-wplay")) { got = PL_FIRE; generic = "Fire TV"; }
+    else if (strstr(svc_low, "_androidtvremote")) { got = PL_ANDROID; generic = "Android TV"; }
+    else if (strstr(svc_low, "_googlecast")) { got = PL_ANDROID; generic = "Chromecast / Google TV"; }
+    else if (strstr(svc_low, "_roku")) { got = PL_ROKU; generic = "Roku TV"; }
+    else if (strstr(svc_low, "_nanoleafapi")) { got = PL_NANOLEAF; generic = "Nanoleaf"; }
+    else if (strstr(svc_low, "_hue")) { got = PL_HUE; generic = "Hue Bridge"; }
+    if (got < 0) return;
+    if (platform_is_tv(want_platform) && !tv_want_matches(want_platform, got)) return;
+    if (!platform_is_tv(want_platform) && got != want_platform) return;
+    const char *name = generic;
+    if (txt_fn[0] && !mdns_looks_like_uuid(txt_fn)) name = txt_fn;
+    else if (instance[0] && !mdns_looks_like_uuid(instance) &&
+             strcmp(instance, generic)) name = instance;
+    boot_log("mdns %s svc=%s instance='%s' fn='%s' md='%s' -> %s '%s'",
+             sender_ip, service, instance, txt_fn, txt_md,
+             PLATFORM_NAMES[got], name);
+    if (platform_is_tv(got)) {
+        found_merge_tv(name, sender_ip, got);
+        if (txt_md[0])
+            for (int i = 0; i < g_nfound; i++)
+                if (!strcmp(g_found[i].ip, sender_ip) && !g_found[i].detail[0])
+                    copy_str(g_found[i].detail, sizeof(g_found[i].detail), txt_md);
+    } else {
+        found_add(name, sender_ip, got, got == PL_HUE ? "1" : "", "");
+    }
 }
 static void draw_scanning(const char *label, float frac, int found);
 /* Short nonblocking HTTP identity probe (Android httpProbe timeouts). */
@@ -4897,10 +5090,12 @@ static int subnet_scan_tv(int platform, int *cancelled) {
                     char name[64] = "";
                     const char *t = strstr(body, "<user-device-name>");
                     if (t) sscanf(t + 18, "%63[^<]", name);
+                    if (!name[0]) {
+                        const char *t2 = strstr(body, "<friendly-device-name>");
+                        if (t2) sscanf(t2 + 22, "%63[^<]", name);
+                    }
                     char label[96];
-                    snprintf(label, sizeof(label), "%s%s%s", "Roku TV",
-                             name[0] ? " (" : "", name[0] ? name : "");
-                    if (name[0]) strncat(label, ")", sizeof(label) - strlen(label) - 1);
+                    snprintf(label, sizeof(label), "%s", name[0] ? name : "Roku TV");
                     found_merge_tv(label, ips[i], PL_ROKU);
                     boot_log("discovery subnet hit %s %s", ips[i], label);
                 }
@@ -4912,8 +5107,7 @@ static int subnet_scan_tv(int platform, int *cancelled) {
                               || strstr(body, "\"device\""))) {
                     char name[64] = ""; json_str(body, "name", name, sizeof(name));
                     char label[96];
-                    snprintf(label, sizeof(label), "Samsung TV%s%s%s",
-                             name[0] ? " (" : "", name, name[0] ? ")" : "");
+                    snprintf(label, sizeof(label), "%s", name[0] ? name : "Samsung TV");
                     found_merge_tv(label, ips[i], PL_SAMSUNG);
                     boot_log("discovery subnet hit %s %s", ips[i], label);
                 }
@@ -4941,6 +5135,146 @@ static int subnet_scan_tv(int platform, int *cancelled) {
     boot_log("discovery subnet done found=%d cancelled=%d", g_nfound, *cancelled);
     return g_nfound;
 }
+
+/* ---- v01.21 name enrichment: ask each found device who it is ---- */
+static int xml_tag_text(const char *body, const char *tag, char *out, int cap) {
+    char open[64]; snprintf(open, sizeof(open), "<%s>", tag);
+    const char *p = strstr(body, open);
+    if (!p) {
+        char pat[64]; snprintf(pat, sizeof(pat), ":%s>", tag);
+        p = strstr(body, pat);
+        if (!p) return 0;
+        p += strlen(pat);
+    } else p += strlen(open);
+    int i = 0;
+    while (p[i] && p[i] != '<' && i < cap - 1) { out[i] = p[i]; i++; }
+    out[i] = 0;
+    while (i > 0 && (out[i-1] == ' ' || out[i-1] == '\r' || out[i-1] == '\n'))
+        out[--i] = 0;
+    return out[0] != 0;
+}
+static void found_set_name(Found *f, const char *name, const char *detail) {
+    if (name && *name && !found_name_is_generic(name))
+        copy_str(f->name, sizeof(f->name), name);
+    if (detail && *detail && !f->detail[0])
+        copy_str(f->detail, sizeof(f->detail), detail);
+}
+static void found_enrich_one(Found *f) {
+    char body[8192]; char name[96] = "", detail[64] = "";
+    switch (f->platform) {
+    case PL_ROKU:
+        if (http_probe_nb(f->ip, 8060, "/query/device-info", body, sizeof(body), 900) > 0) {
+            if (!xml_tag_text(body, "user-device-name", name, sizeof(name)))
+                xml_tag_text(body, "friendly-device-name", name, sizeof(name));
+            char vendor[48] = "", model[48] = "";
+            xml_tag_text(body, "vendor-name", vendor, sizeof(vendor));
+            xml_tag_text(body, "model-name", model, sizeof(model));
+            snprintf(detail, sizeof(detail), "%s%s%s", vendor,
+                     vendor[0] && model[0] ? " " : "", model);
+            found_set_name(f, name, detail[0] ? detail : "Roku");
+        }
+        break;
+    case PL_SAMSUNG:
+        if (http_probe_nb(f->ip, 8001, "/api/v2/", body, sizeof(body), 900) > 0) {
+            json_str(body, "name", name, sizeof(name));
+            json_str(body, "modelName", detail, sizeof(detail));
+            found_set_name(f, name, detail[0] ? detail : "Samsung");
+        }
+        break;
+    case PL_ANDROID: case PL_FIRE:
+        if (found_name_is_generic(f->name) &&
+            http_probe_nb(f->ip, 8008, "/setup/eureka_info?options=detail",
+                          body, sizeof(body), 900) > 0) {
+            json_str(body, "name", name, sizeof(name));
+            found_set_name(f, name, NULL);
+        }
+        break;
+    case PL_HUE:
+        if (http_probe_nb(f->ip, 80, "/api/0/config", body, sizeof(body), 900) > 0) {
+            json_str(body, "name", name, sizeof(name));
+            json_str(body, "modelid", detail, sizeof(detail));
+            found_set_name(f, name, detail[0] ? detail : "Hue Bridge");
+        }
+        break;
+    case PL_WIZ:
+        if (f->token[0]) {
+            int n = (int)strlen(f->token);
+            snprintf(detail, sizeof(detail), "WiZ %s", n >= 4 ? f->token + n - 4 : f->token);
+            copy_str(f->detail, sizeof(f->detail), detail);
+        }
+        break;
+    default: break;
+    }
+    if (f->location[0] && found_name_is_generic(f->name)) {
+        char host[64] = "", path[160] = "/"; int port = 80;
+        const char *p = strstr(f->location, "://");
+        p = p ? p + 3 : f->location;
+        const char *slash = strchr(p, '/');
+        const char *colon = strchr(p, ':');
+        if (colon && (!slash || colon < slash)) {
+            int hl = (int)(colon - p); if (hl > 63) hl = 63;
+            memcpy(host, p, hl); host[hl] = 0;
+            port = atoi(colon + 1);
+        } else {
+            int hl = slash ? (int)(slash - p) : (int)strlen(p);
+            if (hl > 63) hl = 63;
+            memcpy(host, p, hl); host[hl] = 0;
+        }
+        if (slash) copy_str(path, sizeof(path), slash);
+        if (host[0] && http_probe_nb(host, port, path, body, sizeof(body), 900) > 0) {
+            name[0] = 0; detail[0] = 0;
+            xml_tag_text(body, "friendlyName", name, sizeof(name));
+            xml_tag_text(body, "modelName", detail, sizeof(detail));
+            found_set_name(f, name, detail);
+        }
+    }
+    boot_log("discovery enrich %s -> '%s' detail='%s'", f->ip, f->name, f->detail);
+}
+static void found_enrich_and_filter(int want_platform) {
+    int any_govee = 0;
+    for (int i = 0; i < g_nfound; i++)
+        if (g_found[i].platform == PL_GOVEE) any_govee = 1;
+    if (any_govee && g_govee_key[0]) {
+        static char cbuf[32768]; int status = 0;
+        if (govee_cloud_request("GET", "/router/api/v1/user/devices", NULL,
+                                cbuf, sizeof(cbuf), &status) > 0) {
+            for (int i = 0; i < g_nfound; i++) {
+                if (g_found[i].platform != PL_GOVEE || !g_found[i].token[0]) continue;
+                const char *p = cbuf;
+                while ((p = strstr(p, g_found[i].token)) != NULL) {
+                    const char *obj = p;
+                    while (obj > cbuf && *obj != '{') obj--;
+                    char chunk[1024];
+                    int n = (int)strlen(obj); if (n > 1023) n = 1023;
+                    memcpy(chunk, obj, n); chunk[n] = 0;
+                    char nm[96] = "";
+                    if (json_str(chunk, "deviceName", nm, sizeof(nm)) && nm[0]) {
+                        found_set_name(&g_found[i], nm, g_found[i].extra);
+                        break;
+                    }
+                    p += strlen(g_found[i].token);
+                }
+            }
+        }
+    }
+    for (int i = 0; i < g_nfound; i++) {
+        draw_scanning("Getting device names...", (float)(i + 1) / (float)g_nfound, g_nfound);
+        found_enrich_one(&g_found[i]);
+    }
+    int w = 0;
+    for (int i = 0; i < g_nfound; i++) {
+        if (platform_is_tv(want_platform) &&
+            !tv_want_matches(want_platform, g_found[i].platform)) continue;
+        if (!platform_is_tv(want_platform) &&
+            g_found[i].platform != want_platform) continue;
+        int dup = 0;
+        for (int j = 0; j < w; j++)
+            if (!strcmp(g_found[j].ip, g_found[i].ip) &&
+                !strcmp(g_found[j].extra, g_found[i].extra)) dup = 1;
+        if (!dup) g_found[w++] = g_found[i];
+    }
+    g_nfound = w;
+}
 /* Discovery ported from Android: same probes, ports, payloads, parse
    rules and 3.5s window (mDNS 4s), adapted to Vita nonblocking sockets
    + sceNetEpollWait so the UI never parks in recvfrom. */
@@ -4959,7 +5293,7 @@ static int discover(int platform) {
     else sock = udp_listen_socket(0, 1);
     if (sock < 0) return 0;
     if (platform == PL_GOVEE) join_multicast(sock, "239.255.255.250");
-    if (is_tv) {
+    if (is_tv || platform == PL_NANOLEAF || platform == PL_HUE) {
         mdns_sock = udp_listen_socket(5353, 1);
         if (mdns_sock >= 0) join_multicast(mdns_sock, "224.0.0.251");
     }
@@ -5028,17 +5362,30 @@ static int discover(int platform) {
                     disc_send(sock, "255.255.255.255", 1900, msg, strlen(msg), "ssdp-bcast");
                 }
                 if (mdns_sock >= 0) {
-                    static const char *svcs[] = {
-                        "_amzn-wplay._tcp.local", "_androidtvremote2._tcp.local",
-                        "_googlecast._tcp.local", "_roku._tcp.local"
+                    static const char *svcs_roku[] = { "_roku._tcp.local" };
+                    static const char *svcs_fire[] = { "_amzn-wplay._tcp.local" };
+                    static const char *svcs_android[] = {
+                        "_androidtvremote2._tcp.local", "_googlecast._tcp.local"
                     };
-                    for (int i = 0; i < 4; i++) {
+                    static const char *svcs_none[] = { "_roku._tcp.local" };
+                    const char **svcs = platform == PL_ROKU ? svcs_roku :
+                        platform == PL_FIRE ? svcs_fire :
+                        platform == PL_ANDROID ? svcs_android : svcs_none;
+                    int nsvc = platform == PL_ANDROID ? 2 : 1;
+                    for (int i = 0; i < nsvc; i++) {
                         unsigned char q[128];
                         int qn = mdns_query(svcs[i], q, sizeof(q));
                         if (qn) disc_send(mdns_sock, "224.0.0.251", 5353, q, qn, "mdns");
                     }
                 }
-            } else { /* Hue / Nanoleaf SSDP (Vita addition; Android is manual/cloud) */
+            } else { /* Hue / Nanoleaf SSDP + mDNS name query */
+                if (mdns_sock >= 0) {
+                    unsigned char q[128];
+                    int qn = mdns_query(platform == PL_HUE
+                        ? "_hue._tcp.local" : "_nanoleafapi._tcp.local",
+                        q, sizeof(q));
+                    if (qn) disc_send(mdns_sock, "224.0.0.251", 5353, q, qn, "mdns");
+                }
                 const char *st = platform == PL_HUE
                     ? "urn:schemas-upnp-org:device:Basic:1" : "nanoleaf_aurora:light";
                 snprintf(msg, sizeof(msg),
@@ -5083,7 +5430,7 @@ static int discover(int platform) {
                          (ipn >> 16) & 0xFF, (ipn >> 24) & 0xFF);
                 boot_log("discovery reply %s from %s len=%d found=%d",
                          which ? "mdns" : "main", sender, r, g_nfound);
-                if (which == 1) { mdns_handle(buf, r, sender); continue; }
+                if (which == 1) { mdns_handle(platform, buf, r, sender); continue; }
                 if (platform == PL_GOVEE) {
                     if (!strstr((char *)buf, "\"scan\"")) continue;
                     char sku[32] = "", ip[48] = "", devid[64] = "";
@@ -5142,6 +5489,7 @@ static int discover(int platform) {
         if (!have_want)
             subnet_scan_tv(platform, &cancelled);
     }
+    if (!cancelled && g_nfound > 0) found_enrich_and_filter(platform);
     boot_log("discovery done platform=%s found=%d cancelled=%d",
              PLATFORM_NAMES[platform], g_nfound, cancelled);
     if (cancelled) set_status("Search cancelled - %d found", g_nfound);
@@ -6551,9 +6899,17 @@ static void draw_found(void) {
                     "Check same Wi-Fi, device on, LAN control enabled - or enter IP manually");
     }
     int y = 120;
-    for (int i = 0; i < g_nfound && i < 4; i++) {
-        char label[160];
-        snprintf(label, sizeof(label), "%s   (%s)", g_found[i].name, g_found[i].ip);
+    int start = g_focus >= 4 && g_focus < g_nfound ? g_focus - 3 : 0;
+    if (start + 4 > g_nfound) start = g_nfound > 4 ? g_nfound - 4 : 0;
+    for (int i = start; i < g_nfound && i < start + 4; i++) {
+        char label[192];
+        const char *det = g_found[i].detail[0] ? g_found[i].detail
+                                                : PLATFORM_NAMES[g_found[i].platform];
+        if (!strcmp(g_found[i].name, det))
+            snprintf(label, sizeof(label), "%s   (%s)", g_found[i].name, g_found[i].ip);
+        else
+            snprintf(label, sizeof(label), "%s - %s   (%s)",
+                     g_found[i].name, det, g_found[i].ip);
         ui_button(140, y, 680, 62, i, label, 0);
         y += 76;
     }

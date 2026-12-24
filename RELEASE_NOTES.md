@@ -1,7 +1,7 @@
-# Couch Commander Vita v01.20
+# Couch Commander Vita v01.21
 
 The network half of Couch Commander as PS Vita homebrew: Smart TVs (Roku, LG webOS, Samsung, Fire TV, Android/Google TV via ADB) and 7 smart-light brands over Wi-Fi, Govee cloud scenes + API key, 14 animated segment themes (Cross play, Circle back keeps playing, Triangle stop/freeze), rooms, OLED/LCD/light themes, animations, system keyboard, peeking-buddy LiveArea, power-state fetch, D-pad power focus. Vita 1000/2000/PSTV, native 960x544. No IR (Vita has no blaster).
 
-New in 01.20: Android power parity. Power state fetches immediately on open, all devices in parallel, network-only: Checking -> On/Off from the device's actual reply, amber No reply after retries. Fire/Android state via signature-only ADB (never an Allow prompt). Aggressive wake: Roku rediscovery, repeated Wake-on-LAN, PowerOn+Home / ADB WAKEUP, 15s probe loop. Settings > Power diagnostics shows per-device state/IP/MAC/last stage.
+New in 01.21: discovery displays actual device names like Android, and filters strictly by the platform you picked - searching Roku shows Roku only, no Chromecasts mixed in. Names come from the devices themselves: Roku user/friendly name + vendor/model (device-info), Chromecast/Google TV mDNS instance + TXT friendly name/model, Android TV mDNS name, Samsung name/model, LG/Fire SSDP description friendlyName, Hue bridge name, Nanoleaf mDNS name, Govee cloud deviceName when an API key is saved, LIFX label, Yeelight name. Rows read "Name - detail (IP)", the list scrolls past four results, and adding a device keeps its real name.
 
 Install: HENkaku/h-encore/Enso with unsafe homebrew enabled; copy the VPK to the Vita and install in VitaShell. Title ID CCMD00001. Updating: Settings > Check for updates > Download VPK, then install ux0:data/couchcommander/update.vpk in VitaShell - devices and settings are kept.
