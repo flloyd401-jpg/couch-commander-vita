@@ -13,7 +13,7 @@ include("${VITASDK}/share/vita.cmake" REQUIRED)
 
 set(VITA_APP_NAME "Couch Commander")
 set(VITA_TITLEID "CCMD00001")
-set(VITA_VERSION "01.55")
+set(VITA_VERSION "01.56")
 
 set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -Wall -Os -ffunction-sections -fdata-sections")
 # Release would append -O3 AFTER -Os, bloating .text past a page boundary
@@ -100,5 +100,6 @@ vita_create_vpk(${PROJECT_NAME}.vpk ${VITA_TITLEID} ${PROJECT_NAME}.self
   FILE sce_sys/livearea/contents/bg.png sce_sys/livearea/contents/bg.png
   FILE sce_sys/livearea/contents/startup.png sce_sys/livearea/contents/startup.png
   FILE ${CMAKE_BINARY_DIR}/updater.vpk updater.vpk
+  FILE ${CMAKE_BINARY_DIR}/updater.self updater.self
 )
 add_dependencies(${PROJECT_NAME}.vpk-vpk updater.vpk-vpk)

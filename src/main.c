@@ -70,7 +70,7 @@
  * (param.sfo APP_VER, "01.19" form). Numeric components are what
  * the update checker compares against the GitHub release tag, so
  * v01.20 / v1.20 / v02.00 all read as newer than 01.19. */
-#define CC_VERSION_STR "01.55"
+#define CC_VERSION_STR "01.56"
 #define CC_VERSION_MAJOR 1
 #define CC_VERSION_MINOR 55
 #define CC_USER_AGENT "CouchCommander-Vita/" CC_VERSION_STR
@@ -4482,6 +4482,7 @@ static int helper_cleanup_worker(SceSize args, void *argp) {
     boot_log("helper bubble DeletePkg rc=0x%08x", r);
     return sceKernelExitDeleteThread(0);
 }
+static int update_start_thread(int downloading);
 static void update_cleanup_start(void) {
     SceIoStat st;
     int has_result =
@@ -4525,6 +4526,37 @@ static void update_cleanup_start(void) {
     }
     sceIoRemove(DATA_DIR "/update_result.txt");
     sceIoRemove(DATA_DIR "/update_pending.txt");
+    /* v01.56 resume: pending with NO result means the helper
+       never ran/finished (hardware v01.54->55: LoadExec closed
+       the app, helper never opened). If the staged VPK is still
+       there, automatically retry the install handoff once per
+       boot (max 3 boots, counter reset when a result lands) so
+       reopening the app fully opens the updater by itself. */
+    if (has_pending && !has_result &&
+        sceIoGetstat(UPDATE_VPK_PATH, &st) >= 0) {
+        int tries = 0, sz = 0;
+        unsigned char *tb = read_file_alloc(
+            DATA_DIR "/update_resume_tries.txt", &sz);
+        if (tb && sz > 0) tries = atoi((char *)tb);
+        free(tb);
+        if (tries < 3) {
+            char nb[8];
+            int nn = snprintf(nb, sizeof(nb), "%d\n", tries + 1);
+            SceUID fd = sceIoOpen(
+                DATA_DIR "/update_resume_tries.txt",
+                SCE_O_WRONLY | SCE_O_CREAT | SCE_O_TRUNC, 0666);
+            if (fd >= 0) { sceIoWrite(fd, nb, nn); sceIoClose(fd); }
+            boot_log("pending without result - auto-resume "
+                     "install (try %d)", tries + 1);
+            set_status("Resuming update install...");
+            update_start_thread(3);
+        } else {
+            boot_log("pending resume tries exhausted");
+            sceIoRemove(DATA_DIR "/update_resume_tries.txt");
+        }
+    }
+    if (has_result)
+        sceIoRemove(DATA_DIR "/update_resume_tries.txt");
 }
 static int update_start_thread(int downloading) {
     if (g_upd_busy || g_upd_result_ready) return -1;
@@ -4680,19 +4712,44 @@ static void update_pump(void) {
                slot (RetroArch core-swap / vita_loader self-restart
                pattern) -- no game switch, no dialog. URI/by-name
                remain fallbacks if LoadExec errors. */
-            boot_log("LoadExec helper eboot in-place (no shell switch)");
+            /* v01.56: hardware v01.54->55 LoadExec of
+               ux0:app/CCMDUPD01/eboot.bin just closed the app --
+               helper never opened; reopening relaunched the
+               updater. LoadExec only reliably execs SELFs inside
+               the caller's own app0: mount (RetroArch cores,
+               vita_loader self-restart); another title's eboot
+               under ux0:app is rejected (INVALID_SELF_PATH /
+               NOEXEC class) and the immediate ExitProcess after
+               the URI fallback killed the handoff before the
+               shell could act. Fix: helper SELF is now bundled
+               in the main VPK as app0:updater.self and LoadExec'd
+               from app0 with a real argv marking from-main, so
+               the helper knows app0:eboot.bin is Couch Commander
+               for the return trip. Fallbacks (only if LoadExec
+               returns an error): URI then by-name, with a settle
+               delay before ExitProcess so the shell launch is
+               not torn down with us. */
+            boot_log("LoadExec app0:updater.self in-place");
             {
-                int lr = sceAppMgrLoadExec(
-                    "ux0:app/" HELPER_TITLEID "/eboot.bin", NULL, NULL);
-                boot_log("helper LoadExec rc=0x%08x (fallback uri)", lr);
+                SceIoStat hst;
+                int hs = sceIoGetstat("app0:updater.self", &hst);
+                boot_log("app0:updater.self stat rc=0x%08x size=%u",
+                         hs, hs >= 0 ? (unsigned)hst.st_size : 0);
+                char *hargv[] = { "updater", "from-main", NULL };
+                int lr = sceAppMgrLoadExec("app0:updater.self",
+                                           hargv, NULL);
+                boot_log("helper LoadExec app0 rc=0x%08x", lr);
                 lr = sceAppMgrLaunchAppByUri(
                     0xFFFFF, "psgm:play?titleid=" HELPER_TITLEID);
                 boot_log("helper launch by-uri 0xFFFFF rc=0x%08x", lr);
                 if (lr < 0) {
+                    sceKernelDelayThread(500 * 1000);
                     lr = sceAppMgrLaunchAppByName(0x60000,
                                                   HELPER_TITLEID, NULL);
                     boot_log("helper launch by-name rc=0x%08x", lr);
                 }
+                /* Let the shell launch land before we exit. */
+                sceKernelDelayThread(700 * 1000);
             }
             sceKernelExitProcess(0);
             break;
@@ -9828,7 +9885,7 @@ static void draw_settings(void) {
     Palette p = pal();
     char subtitle[96];
     snprintf(subtitle, sizeof(subtitle),
-             "Couch Commander for PS Vita v%s - update test", CC_VERSION_STR);
+             "Couch Commander for PS Vita v%s", CC_VERSION_STR);
     draw_header("Settings", subtitle);
     const char *themes[3] = { "OLED true black (Vita 1000)", "LCD dark (Vita 2000)", "Light" };
     char label[192];

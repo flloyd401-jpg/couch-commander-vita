@@ -592,8 +592,14 @@ static int try_inplace(const char **stage_out) {
     return r;
 }
 int main(int argc, char *argv[]) {
-    (void)argc; (void)argv;
-    boot_log("updater helper boot v01.55");
+    /* v01.56: main LoadExecs us from app0:updater.self with
+       argv[1]="from-main"; then app0: is Couch Commander's dir
+       and app0:eboot.bin is the (newly installed) main. Opened
+       as the helper bubble, app0: is our own dir instead. */
+    int from_main = argc > 1 && argv[1] &&
+                    !strcmp(argv[1], "from-main");
+    boot_log("updater helper boot v01.56 argc=%d argv1=%s", argc,
+             argc > 1 && argv[1] ? argv[1] : "(none)");
     vita2d_init_advanced(1024 * 1024);
     sceSysmoduleLoadModule(SCE_SYSMODULE_PGF);
     g_font = vita2d_load_default_pgf();
@@ -673,9 +679,12 @@ int main(int argc, char *argv[]) {
        process slot whether we were LoadExec'd from main or opened
        as the helper bubble -- no SceShell switch either way);
        by-name/URI fallbacks keep the proven hands-off path. */
-    int lr = sceAppMgrLoadExec("ux0:app/CCMD00001/eboot.bin",
-                               NULL, NULL);
-    boot_log("updater relaunch main LoadExec rc=0x%08x", lr);
+    int lr = -1;
+    if (from_main) {
+        char *margv[] = { "eboot.bin", NULL };
+        lr = sceAppMgrLoadExec("app0:eboot.bin", margv, NULL);
+        boot_log("updater relaunch main LoadExec app0 rc=0x%08x", lr);
+    }
     lr = sceAppMgrLaunchAppByName(0x60000, "CCMD00001", NULL);
     boot_log("updater relaunch main by-name rc=0x%08x", lr);
     if (lr < 0) {
@@ -683,7 +692,7 @@ int main(int argc, char *argv[]) {
             0x20000, "psgm:play?titleid=CCMD00001");
         boot_log("updater relaunch main by-uri rc=0x%08x", lr);
     }
-    sceKernelDelayThread(100 * 1000);
+    sceKernelDelayThread(700 * 1000);
     sceKernelExitProcess(0);
     return 0;
 }
