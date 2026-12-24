@@ -1,6 +1,6 @@
 #define _GNU_SOURCE
 /*
- * Couch Commander for PS Vita — v01.22
+ * Couch Commander for PS Vita — v01.23
  * Network universal remote: Smart TVs + smart lights over Wi-Fi.
  * (Vita has no IR blaster; this is the no-blaster half of the Android app,
  *  reusing its design, icon, colors, device model and protocol logic.)
@@ -59,9 +59,9 @@
  * (param.sfo APP_VER, "01.19" form). Numeric components are what
  * the update checker compares against the GitHub release tag, so
  * v01.20 / v1.20 / v02.00 all read as newer than 01.19. */
-#define CC_VERSION_STR "01.22"
+#define CC_VERSION_STR "01.23"
 #define CC_VERSION_MAJOR 1
-#define CC_VERSION_MINOR 22
+#define CC_VERSION_MINOR 23
 #define CC_USER_AGENT "CouchCommander-Vita/" CC_VERSION_STR
 /* GitHub repo the update checker polls (releases?per_page=2, so
  * the panel can show the latest AND previous release notes).
@@ -140,6 +140,7 @@ static int platform_is_tv(int p) { return p <= PL_ANDROID; }
 static int platform_is_adb(int p) { return p == PL_FIRE || p == PL_ANDROID; }
 enum PowerState { PWR_CHECKING = 0, PWR_ON = 1, PWR_OFF = 2, PWR_NO_REPLY = 3 };
 static void wake_start(int idx);
+static void roku_off_start(int idx); /* v01.23 verified Roku OFF */
 static const char *power_state_name(int st) {
     return st == PWR_ON ? "On" : st == PWR_OFF ? "Off" :
            st == PWR_NO_REPLY ? "No reply" : "Checking";
@@ -232,6 +233,22 @@ static int clampi(int v, int lo, int hi) { return v < lo ? lo : (v > hi ? hi : v
 static void copy_str(char *dst, int cap, const char *src) {
     if (!src) src = "";
     snprintf(dst, cap, "%s", src);
+}
+/* sscanf("%N[...]") replacement for the six discovery field scans:
+   mode 0 = [0-9.] (Yeelight IP), 1 = to end of line after blanks
+   (Yeelight headers), 2 = to '<' (Roku XML names). Dropping the
+   only sscanf uses keeps vfscanf (~5 KB) out of segment 0, which
+   vita-elf-create needs slack in for SCE data (v01.23). */
+static void scan_field(char *dst, int cap, const char *src, int mode) {
+    if (mode == 1) while (*src == ' ' || *src == '\t') src++;
+    int i = 0;
+    while (src[i] && i < cap - 1 &&
+           (mode == 0 ? (isdigit((unsigned char)src[i]) || src[i] == '.')
+            : mode == 1 ? (src[i] != '\r' && src[i] != '\n')
+            : src[i] != '<')) {
+        dst[i] = src[i]; i++;
+    }
+    dst[i] = 0;
 }
 /* extract "key":"value" from JSON-ish text; returns 1 if found */
 static int json_str(const char *json, const char *key, char *out, int cap) {
@@ -1998,7 +2015,14 @@ static void tv_power_toggle(int idx) {
     Device *d = &g_devs[idx];
     /* Network-only truth: only a definite On toggles off; Off /
        No reply / Checking all run the aggressive wake sequence. */
-    if (d->power_state == PWR_ON) {
+    if (d->power_state == PWR_ON && d->platform == PL_ROKU) {
+        /* v01.23: ON worked, OFF didn't -- a single fire-and-forget
+           PowerOff with no retry/fallback. Roku now runs the
+           verified off sequence (fresh probe -> PowerOff -> verify
+           power-mode/active-app change -> PowerOff retry -> Power
+           toggle fallback -> verify; stages in Power diagnostics). */
+        roku_off_start(idx);
+    } else if (d->power_state == PWR_ON) {
         tv_key(idx, "poweroff");
         d->power_state = PWR_CHECKING; d->power_known = 0;
         copy_str(d->power_diag, sizeof(d->power_diag),
@@ -4326,19 +4350,35 @@ static void pwr_parse(int idx) {
 static int g_wake_idx = -1;
 static long long g_wake_start = 0, g_wake_next = 0;
 static int g_wake_stage = 0;
-static void wake_diag(int idx, const char *fmt, ...) {
+/* ---- verified Roku power OFF (v01.23) ----
+ * Mirror of aggressive wake for the OFF direction. Attempt ladder:
+ *   1: ECP PowerOff        2: ECP PowerOff (retry)
+ *   3: ECP Power (toggle fallback, only if a fresh verify probe
+ *      still shows the TV On -- never blind, or it would turn a
+ *      TV that did go off back on)
+ * Each attempt is followed by a verify probe (device-info
+ * power-mode, plus active-app when power-mode claims PowerOn, so
+ * a dark-panel/screensaver verdict counts as Off exactly like
+ * v01.22 state fetch). Success = probe verdict flips to Off.
+ * No-reply after an attempt is NOT claimed as Off: the ladder
+ * continues and the final diag says so honestly. */
+static int g_off_idx = -1;
+static long long g_off_start = 0, g_off_verify_at = 0;
+static int g_off_attempt = 0; /* 1 PowerOff, 2 PowerOff retry, 3 Power */
+static char g_off_before[80] = ""; /* fresh-probe verdict, for diag */
+static void stage_diag(int idx, const char *fmt, ...) {
     char buf[112];
     va_list ap; va_start(ap, fmt);
     vsnprintf(buf, sizeof(buf), fmt, ap);
     va_end(ap);
     copy_str(g_devs[idx].power_diag, sizeof(g_devs[idx].power_diag), buf);
-    boot_log("wake %s: %s", g_devs[idx].name, buf);
+    boot_log("power-stage %s: %s", g_devs[idx].name, buf);
 }
 /* SSDP rediscovery for Roku: refresh IP/MAC if DHCP moved it. */
 static void wake_rediscover_roku(int idx) {
     Device *d = &g_devs[idx];
     int s = udp_listen_socket(0, 1);
-    if (s < 0) { wake_diag(idx, "rediscover: socket failed"); return; }
+    if (s < 0) { stage_diag(idx, "rediscover: socket failed"); return; }
     const char *m =
         "M-SEARCH * HTTP/1.1\r\nHost: 239.255.255.250:1900\r\n"
         "Man: \"ssdp:discover\"\r\nMX: 1\r\nST: roku:ecp\r\n\r\n";
@@ -4369,29 +4409,29 @@ static void wake_rediscover_roku(int idx) {
                 (d->mac[0] && mac[0] && !strcasecmp(mac, d->mac)) ||
                 found == 1) {
                 if (strcmp(ip, d->ip)) {
-                    wake_diag(idx, "rediscover: IP %s -> %s", d->ip, ip);
+                    stage_diag(idx, "rediscover: IP %s -> %s", d->ip, ip);
                     copy_str(d->ip, sizeof(d->ip), ip);
                 }
                 if (mac[0] && strcmp(mac, d->mac)) {
                     copy_str(d->mac, sizeof(d->mac), mac);
                 }
                 save_config();
-                wake_diag(idx, "rediscover: Roku at %s MAC %s",
+                stage_diag(idx, "rediscover: Roku at %s MAC %s",
                           d->ip, d->mac[0] ? d->mac : "(unknown)");
                 break;
             }
         }
     }
-    if (!found) wake_diag(idx, "rediscover: no Roku answered SSDP");
+    if (!found) stage_diag(idx, "rediscover: no Roku answered SSDP");
     sceNetSocketClose(s);
 }
 static void wake_send_round(int idx) {
     Device *d = &g_devs[idx];
     if (d->mac[0]) {
         wol_send(d->mac); /* ports 9+7, limited+subnet broadcast */
-        wake_diag(idx, "stage %d: WoL x2 ports to %s",
+        stage_diag(idx, "stage %d: WoL x2 ports to %s",
                   g_wake_stage, d->mac);
-    } else wake_diag(idx, "stage %d: no MAC for WoL (Edit > MAC)",
+    } else stage_diag(idx, "stage %d: no MAC for WoL (Edit > MAC)",
                      g_wake_stage);
     char buf[512]; int st = 0;
     if (d->platform == PL_ROKU) {
@@ -4400,15 +4440,15 @@ static void wake_send_round(int idx) {
            bare PowerOn but Home wakes the panel. */
         http_request(d->ip, 8060, "POST", "/keypress/Home", "",
                      buf, sizeof(buf), &st);
-        wake_diag(idx, "stage %d: Roku Home -> HTTP %d",
+        stage_diag(idx, "stage %d: Roku Home -> HTTP %d",
                   g_wake_stage, st);
         http_request(d->ip, 8060, "POST", "/keypress/PowerOn", "",
                      buf, sizeof(buf), &st);
-        wake_diag(idx, "stage %d: Roku PowerOn -> HTTP %d",
+        stage_diag(idx, "stage %d: Roku PowerOn -> HTTP %d",
                   g_wake_stage, st);
         http_request(d->ip, 8060, "POST", "/keypress/Home", "",
                      buf, sizeof(buf), &st);
-        wake_diag(idx, "stage %d: Roku Home(2) -> HTTP %d",
+        stage_diag(idx, "stage %d: Roku Home(2) -> HTTP %d",
                   g_wake_stage, st);
     } else if (platform_is_adb(d->platform)) {
         g_adb_sig_only = 1;
@@ -4417,21 +4457,22 @@ static void wake_send_round(int idx) {
         if (ok == 0) {
             char out[256];
             adb_shell_once(idx, "input keyevent 224", out, sizeof(out));
-            wake_diag(idx, "stage %d: ADB WAKEUP sent", g_wake_stage);
-        } else wake_diag(idx, "stage %d: ADB unreachable (deep sleep?)",
+            stage_diag(idx, "stage %d: ADB WAKEUP sent", g_wake_stage);
+        } else stage_diag(idx, "stage %d: ADB unreachable (deep sleep?)",
                          g_wake_stage);
     } else if (d->platform == PL_SAMSUNG) {
         http_request(d->ip, 8001, "GET", "/api/v2/", "",
                      buf, sizeof(buf), &st);
-        wake_diag(idx, "stage %d: Samsung WoL + api ping HTTP %d",
+        stage_diag(idx, "stage %d: Samsung WoL + api ping HTTP %d",
                   g_wake_stage, st);
     } else if (d->platform == PL_LG) {
-        wake_diag(idx, "stage %d: LG WoL only (no network power-on)",
+        stage_diag(idx, "stage %d: LG WoL only (no network power-on)",
                   g_wake_stage);
     }
 }
 static void wake_start(int idx) {
     Device *d = &g_devs[idx];
+    if (g_off_idx == idx) g_off_idx = -1; /* wake supersedes off */
     g_wake_idx = idx; g_wake_stage = 0;
     g_wake_start = now_ms(); g_wake_next = 0;
     pwr_set_state(idx, PWR_CHECKING, "waking...");
@@ -4448,14 +4489,14 @@ static void wake_pump(void) {
     int idx = g_wake_idx;
     Device *d = &g_devs[idx];
     if (d->power_state == PWR_ON) {
-        wake_diag(idx, "awake after %llds (stage %d)",
+        stage_diag(idx, "awake after %llds (stage %d)",
                   (now_ms() - g_wake_start) / 1000, g_wake_stage);
         set_status("%s is on", d->name);
         g_wake_idx = -1;
         return;
     }
     if (now_ms() - g_wake_start > 15000) {
-        wake_diag(idx, "wake failed after 15s - Fast TV start / "
+        stage_diag(idx, "wake failed after 15s - Fast TV start / "
                   "network standby on? MAC %s",
                   d->mac[0] ? d->mac : "missing");
         set_status("%s didn't wake - see Settings > Power diagnostics",
@@ -4471,9 +4512,158 @@ static void wake_pump(void) {
         power_refresh_one(idx);
     }
 }
+
+/* Synchronous fresh Roku probe: device-info power-mode, and when it
+   claims PowerOn also active-app (dark panel = Off, v01.22 rule).
+   Returns 1 = definitely On, 0 = definitely Off/dark, -1 = no
+   usable reply. Fills pm/app/ss (may be "") for diagnostics. */
+static int roku_probe_sync(int idx, char *pm, int pm_cap,
+                           char *app, int app_cap,
+                           char *ss, int ss_cap) {
+    Device *d = &g_devs[idx];
+    char buf[4096]; int st = 0;
+    pm[0] = app[0] = ss[0] = 0;
+    if (http_request(d->ip, 8060, "GET", "/query/device-info", "",
+                     buf, sizeof(buf), &st) <= 0)
+        return -1;
+    const char *b = http_body(buf);
+    const char *p = strstr(b, "<power-mode>");
+    if (!p) return -1;
+    snprintf(pm, pm_cap, "%.24s", p + 12);
+    char *e = strchr(pm, '<'); if (e) *e = 0;
+    if (!d->mac[0] && find_mac(b, d->mac, sizeof(d->mac)))
+        save_config();
+    if (strcmp(pm, "PowerOn") != 0) return 0; /* Standby etc: Off */
+    if (http_request(d->ip, 8060, "GET", "/query/active-app", "",
+                     buf, sizeof(buf), &st) <= 0)
+        return 1; /* PowerOn + no active-app answer: trust PowerOn */
+    b = http_body(buf);
+    const char *tags[2] = { "<app", "<screensaver" };
+    char *outs[2] = { app, ss };
+    for (int i = 0; i < 2; i++) {
+        const char *a = strstr(b, tags[i]);
+        const char *gt = a ? strchr(a, '>') : NULL;
+        if (gt) snprintf(outs[i], app_cap, "%.40s", gt + 1);
+        e = strchr(outs[i], '<'); if (e) *e = 0;
+    }
+    int blank = !app[0] || ss[0] ||
+        strcasestr(app, "screensaver") ||
+        strcasestr(app, "power saver") ||
+        strcasestr(app, "blank");
+    return blank ? 0 : 1;
+}
+static void roku_off_send(int idx) {
+    Device *d = &g_devs[idx];
+    const char *key = g_off_attempt >= 3 ? "Power" : "PowerOff";
+    char path[64], buf[512]; int st = 0;
+    snprintf(path, sizeof(path), "/keypress/%s", key);
+    int r = http_request(d->ip, 8060, "POST", path, "",
+                         buf, sizeof(buf), &st);
+    stage_diag(idx, "off stage %d: %s HTTP %d%s, verifying",
+             g_off_attempt, key, st,
+             g_off_attempt == 2 ? " retry" :
+             g_off_attempt >= 3 ? " toggle" : "");
+    if (r < 0)
+        boot_log("power-stage %s: %s send fail stage %d err 0x%08x",
+                 d->name, key, g_net_last_stage, g_net_last_err);
+    /* Verify shortly: panel/standby transition is not instant, and
+       an immediate probe can still read the pre-off app. */
+    pwr_set_state(idx, PWR_CHECKING, NULL); /* keep stage diag */
+    d->power_retries = 0;
+    d->power_next_try_ms = now_ms() + 1200;
+    g_off_verify_at = now_ms() + 1200;
+    g_pwr_sweeping = 1; /* power_pump starts the probe when due */
+}
+static void roku_off_start(int idx) {
+    Device *d = &g_devs[idx];
+    if (g_wake_idx == idx) g_wake_idx = -1; /* off supersedes wake */
+    g_off_idx = idx; g_off_attempt = 0;
+    g_off_start = now_ms();
+    if (g_pwr[idx].active) pwr_slot_close(idx); /* no stale verdict */
+    pwr_set_state(idx, PWR_CHECKING, "off: fresh probe...");
+    set_status("Turning %s off...", d->name);
+    draw_screen();
+    /* Stage 0: fresh probe -- never trust the cached On that got
+       us here (it can be up to a sweep old, and the toggle
+       fallback below is only safe against a fresh On). */
+    char pm[32], app[48], ss[48];
+    int verdict = roku_probe_sync(idx, pm, sizeof(pm), app,
+                                  sizeof(app), ss, sizeof(ss));
+    snprintf(g_off_before, sizeof(g_off_before),
+             "power-mode=%s active-app=%s%s%s",
+             pm[0] ? pm : "?", app[0] ? app : "(none)",
+             ss[0] ? " screensaver=" : "", ss);
+    if (verdict == 0) {
+        stage_diag(idx, "off stage 0: already Off (%s)",
+                 g_off_before);
+        pwr_set_state(idx, PWR_OFF, NULL); /* keep stage diag */
+        set_status("%s is already off", d->name);
+        g_off_idx = -1;
+        save_config();
+        return;
+    }
+    stage_diag(idx, "off stage 0: probe %s (%s)",
+             verdict == 1 ? "On" : "no reply, sending",
+             verdict == 1 ? g_off_before : d->ip);
+    g_off_attempt = 1;
+    roku_off_send(idx);
+    save_config();
+}
+static void roku_off_pump(void) {
+    if (g_off_idx < 0) return;
+    int idx = g_off_idx;
+    Device *d = &g_devs[idx];
+    if (d->power_state == PWR_OFF) {
+        stage_diag(idx, "off confirmed %llds attempt %d (was %s)",
+                 (now_ms() - g_off_start) / 1000, g_off_attempt,
+                 g_off_before);
+        set_status("%s is off", d->name);
+        g_off_idx = -1;
+        return;
+    }
+    int still_on = d->power_state == PWR_ON;
+    int no_reply = d->power_state == PWR_NO_REPLY;
+    if (!still_on && !no_reply) {
+        /* Verify probe still in flight; hard cap so a wedged
+           sequence cannot sit in Checking forever. */
+        if (now_ms() - g_off_start > 20000) {
+            stage_diag(idx, "off verify timeout attempt %d", g_off_attempt);
+            set_status("%s off not confirmed - see Power diagnostics",
+                       d->name);
+            g_off_idx = -1;
+            power_refresh_one(idx);
+        }
+        return;
+    }
+    if (now_ms() < g_off_verify_at) return;
+    /* Verify verdict is in: still On (or silent) after this attempt. */
+    stage_diag(idx, "off stage %d verify: still %s [%s]", g_off_attempt,
+             still_on ? "On" : "no reply", d->power_diag);
+    if (g_off_attempt < 3) {
+        g_off_attempt++;
+        /* Toggle fallback (attempt 3) only against a fresh On:
+           if the TV went silent it may already be off, and a
+           blind Power toggle would turn it back on. */
+        if (g_off_attempt == 3 && !still_on) {
+            stage_diag(idx, "off: no reply after PowerOff x2, likely off, no blind toggle");
+            set_status("%s not replying after power off", d->name);
+            g_off_idx = -1;
+            return;
+        }
+        roku_off_send(idx);
+        return;
+    }
+    stage_diag(idx, "off FAILED PowerOff x2 + Power (still %s)",
+             still_on ? "On" : "no reply");
+    set_status("%s didn't turn off - see Settings > Power diagnostics",
+               d->name);
+    g_off_idx = -1;
+    power_refresh_one(idx);
+}
 /* Main-loop pump: start every due probe in parallel, advance all. */
 static void power_pump(void) {
     wake_pump();
+    roku_off_pump();
     if (!g_net_ready) return;
     long long t = now_ms();
     if (g_screen == 0 && !g_pwr_sweeping && g_ndevs > 0 &&
@@ -4824,11 +5014,11 @@ static void ssdp_handle(int want_platform, const char *resp, const char *sender_
         const char *p = strstr(resp, "yeelight://");
         if (p) {
             char ip[48] = "", model[64] = "", id[64] = "", name[64] = "";
-            sscanf(p + 11, "%47[0-9.]", ip);
+            scan_field(ip, sizeof(ip), p + 11, 0);
             const char *h;
-            if ((h = strcasestr(resp, "\nmodel:"))) sscanf(h + 7, " %63[^\r\n]", model);
-            if ((h = strcasestr(resp, "\nid:"))) sscanf(h + 4, " %63[^\r\n]", id);
-            if ((h = strcasestr(resp, "\nname:"))) sscanf(h + 6, " %63[^\r\n]", name);
+            if ((h = strcasestr(resp, "\nmodel:"))) scan_field(model, sizeof(model), h + 7, 1);
+            if ((h = strcasestr(resp, "\nid:"))) scan_field(id, sizeof(id), h + 4, 1);
+            if ((h = strcasestr(resp, "\nname:"))) scan_field(name, sizeof(name), h + 6, 1);
             char label[64];
             snprintf(label, sizeof(label), "%s", name[0] ? name :
                      (model[0] ? model : "Yeelight"));
@@ -5147,10 +5337,10 @@ static int subnet_scan_tv(int platform, int *cancelled) {
                 if (n > 0 && (strstr(low, "device-info") || strstr(low, "roku"))) {
                     char name[64] = "";
                     const char *t = strstr(body, "<user-device-name>");
-                    if (t) sscanf(t + 18, "%63[^<]", name);
+                    if (t) scan_field(name, sizeof(name), t + 18, 2);
                     if (!name[0]) {
                         const char *t2 = strstr(body, "<friendly-device-name>");
-                        if (t2) sscanf(t2 + 22, "%63[^<]", name);
+                        if (t2) scan_field(name, sizeof(name), t2 + 22, 2);
                     }
                     char label[96];
                     snprintf(label, sizeof(label), "%s", name[0] ? name : "Roku TV");

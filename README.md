@@ -5,7 +5,7 @@ The Vita has no IR blaster, so this controls **Smart TVs and smart lights
 over Wi-Fi** — same design, couch-buddy icon, colors, device model and
 protocol logic as the Android app. Native 960×544 layout.
 
-Title ID: `CCMD00001` · Version 01.22 · Config: `ux0:data/couchcommander/config.txt`
+Title ID: `CCMD00001` · Version 01.23 · Config: `ux0:data/couchcommander/config.txt`
 
 ## Install
 
@@ -21,6 +21,20 @@ Works on Vita 1000 (OLED) and 2000 (LCD) / PSTV. Default theme is OLED
 true black; switch to **LCD dark** in Settings on a 2000, or Light.
 
 ## What works in v1
+
+**Roku power OFF fixed (v01.23)** — power-on worked in v01.22 but
+turning a Roku off was one fire-and-forget `PowerOff` with no
+retry. Off now mirrors the aggressive wake: a fresh probe first
+(device-info `power-mode` + `active-app`, so an already-dark TV
+is left alone), then ECP `PowerOff`, a verify probe for the
+power-mode/active-app change, a `PowerOff` retry if still on,
+and finally the ECP `Power` toggle as a fallback — only against
+a fresh still-On verdict, never blind (a blind toggle could turn
+a TV that did go off back on; silence after PowerOff is reported
+as likely-off instead). Every stage (`stage 0` fresh probe,
+`stage 1/2` PowerOff, `stage 3` toggle, verify verdicts, final
+confirmed/failed) lands in Settings → Power diagnostics and
+`boot.log` (`power-stage ...` lines). Other TVs' off path unchanged.
 
 **Discovery shows real device names (v01.22)** — searching Roku lists
 Roku only (no Chromecasts mixed in), and every result shows the name
