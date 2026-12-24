@@ -20,6 +20,13 @@
  * the bottom of the tab). Focus navigation is list-aware instead
  * of geometric over visible buttons only, plus touch swipe,
  * right-stick paging and a scrollbar.
+ * v01.74: Midea MSmartHome/SmartHome sign-in in the Google Home
+ * tab (IME email/password, password never stored/logged) fetches
+ * the per-device token/key from the SmartHome cloud, then local
+ * LAN control (encrypted TCP 6444 for V3, plain V2) of FD
+ * humidifiers / A1 dehumidifiers: power, status, humidity, fan.
+ * Token/key + email persist in config.txt; state is only ever
+ * what the appliance itself replies.
  * identity, signature-first AUTH -- see README Insignia lessons),
  * Govee LAN + cloud (API key in Settings: dynamic/DIY scenes,
  * segmented color), WiZ, Philips Hue, Yeelight, Nanoleaf, LIFX.
@@ -85,9 +92,9 @@
  * (param.sfo APP_VER, "01.19" form). Numeric components are what
  * the update checker compares against the GitHub release tag, so
  * v01.20 / v1.20 / v02.00 all read as newer than 01.19. */
-#define CC_VERSION_STR "01.73"
+#define CC_VERSION_STR "01.74"
 #define CC_VERSION_MAJOR 1
-#define CC_VERSION_MINOR 73
+#define CC_VERSION_MINOR 74
 #define CC_USER_AGENT "CouchCommander-Vita/" CC_VERSION_STR
 /* GitHub repo the update checker polls (releases?per_page=2, so
  * the panel can show the latest AND previous release notes).
@@ -209,6 +216,21 @@ static int g_animations = 1; /* Settings toggle; 0 = reduced motion */
    masked, stored in config.txt on ux0 like pairing tokens; never
    logged). Empty = LAN only, exactly like Android without a key. */
 static char g_govee_key[160] = "";
+/* Midea MSmartHome (v01.74): account email + per-device LAN
+   token/key (hex) fetched at sign-in, stored in config.txt like
+   the Govee key. The password is NEVER stored or logged; token/
+   key are never logged either (lengths only). */
+static char g_midea_email[128] = "";
+#define MIDEA_MAX_CRED 8
+typedef struct {
+    unsigned long long devid; /* LAN device id from discovery */
+    char token[160];          /* hex */
+    char key[80];             /* hex */
+} MideaCred;
+static MideaCred g_midea_creds[MIDEA_MAX_CRED];
+static int g_midea_ncred = 0;
+static int g_midea_pending_idx = -1; /* card awaiting sign-in */
+static char g_midea_pending_email[128] = "";
 static int g_theme_speed = 1; /* animated themes: 0 slow 1 normal 2 fast */
 /* L/R shoulder mapping (Settings): 0 Volume/Brightness (context),
    1 Rooms, 2 Brightness/Volume (context), 3 Off. The Vita's
@@ -7944,12 +7966,41 @@ typedef struct {
     int muted;
     int proto;      /* Midea LAN protocol 1/2/3, 0 = not Midea */
     int mtype;      /* Midea appliance type (0xFD/0xA1), else 0 */
+    unsigned long long devid; /* Midea LAN id (v01.74), 0 = none */
+    char sn[40];    /* Midea serial from discovery, sanitized */
+    int port;       /* Midea TCP port (6444) */
 } GhDev;
 static GhDev g_gh[GH_MAX];
 static int g_ngh = 0, g_gh_scroll = 0;
 static int g_gh_shown = 3; /* cards drawn last frame (v01.73) */
 static char g_gh_note[160] = "";
 static int g_gh_scan_pending = 0; /* v01.67: scan after draw */
+/* Midea credential store (v01.74). save_config() is declared
+   far above; creds persist via config.txt midea_cred lines. */
+static MideaCred *midea_cred_find(unsigned long long devid) {
+    if (!devid) return NULL;
+    for (int i = 0; i < g_midea_ncred; i++)
+        if (g_midea_creds[i].devid == devid) return &g_midea_creds[i];
+    return NULL;
+}
+static int midea_linked(const GhDev *d) {
+    return d && (d->mtype == 0xFD || d->mtype == 0xA1) &&
+           midea_cred_find(d->devid) != NULL;
+}
+static void midea_cred_store(unsigned long long devid,
+                             const char *token, const char *key) {
+    MideaCred *c = midea_cred_find(devid);
+    if (!c) {
+        if (g_midea_ncred >= MIDEA_MAX_CRED) return;
+        c = &g_midea_creds[g_midea_ncred++];
+        c->devid = devid;
+    }
+    copy_str(c->token, sizeof(c->token), token);
+    copy_str(c->key, sizeof(c->key), key);
+    boot_log("midea cred stored devid=%llu tokenlen=%d keylen=%d",
+             devid, (int)strlen(c->token), (int)strlen(c->key));
+    save_config();
+}
 
 static int gh_contains_ci(const char *hay, const char *needle) {
     return hay && needle && strcasestr(hay, needle) != NULL;
@@ -8239,14 +8290,11 @@ static void gh_sort(void) {
  * net_<type>_<suffix> where type FD = humidifier, A1 =
  * dehumidifier (AC = air conditioner, logged not listed).
  * V1 modules answer XML containing the same net_.. string.
- * Control is deliberately NOT faked: V3 (everything recent,
- * incl. SmartHome/Google-Home-linked units) needs the
- * per-device token/key issued by the Midea cloud account
- * before the encrypted TCP 6444 channel opens, and FD/A1
- * command bodies have several incompatible Lua-protocol
- * variants chosen by subtype/status we cannot read without
- * that channel. Cards say so and point at Google Home /
- * SmartHome on a phone; the Vita cannot sign in to either. */
+ * Control (v01.74): V3 units need the per-device token/key
+ * from the SmartHome cloud account before the encrypted TCP
+ * 6444 channel opens -- see the MSmartHome sign-in section
+ * below gh_cast_command. Discovery keeps device id, serial
+ * and port for cloud matching + local control. */
 static const unsigned char GH_MIDEA_PROBE[72] = {
     0x5A,0x5A,0x01,0x11,0x48,0x00,0x92,0x00,0,0,0,0,0,0,0,0,
     0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
@@ -8255,7 +8303,9 @@ static const unsigned char GH_MIDEA_PROBE[72] = {
     0x56,0x9E,0xB8,0xEC,0x91,0x8E,0x92,0xE5
 };
 static void gh_midea_add(int proto, int mtype, const char *suffix,
-                         const char *model, const char *ip) {
+                         const char *model, const char *ip,
+                         unsigned long long devid, const char *sn,
+                         int port) {
     if (mtype != 0xFD && mtype != 0xA1) {
         boot_log("ghome midea type=%02x ip=%s proto=%d (not humid, skipped)",
                  mtype, ip, proto);
@@ -8267,21 +8317,25 @@ static void gh_midea_add(int proto, int mtype, const char *suffix,
              dehum ? "dehumidifier" : "humidifier",
              suffix && *suffix ? " " : "", suffix ? suffix : "");
     snprintf(detail, sizeof(detail),
-             "Midea LAN V%d - %s (type %02X)%s", proto,
-             dehum ? "dehumidifier" : "humidifier", mtype,
-             proto >= 3 ? " - token/key needed" : "");
+             "Midea LAN V%d - %s (type %02X)", proto,
+             dehum ? "dehumidifier" : "humidifier", mtype);
     int idx = gh_add(GH_HUMID, name, model ? model : "", detail, ip);
     if (idx >= 0) {
-        g_gh[idx].proto = proto;
-        g_gh[idx].mtype = mtype;
-        if (!g_gh[idx].status[0])
-            copy_str(g_gh[idx].status, sizeof(g_gh[idx].status),
-                     proto >= 3
-                         ? "Found on LAN - control needs Midea token/key"
-                         : "Found on LAN - control not verified yet");
+        GhDev *d = &g_gh[idx];
+        d->proto = proto;
+        d->mtype = mtype;
+        if (devid) d->devid = devid;
+        if (sn && *sn) gh_sanitize(d->sn, sizeof(d->sn), sn);
+        d->port = (port >= 1 && port <= 65535) ? port : 6444;
+        if (!d->status[0])
+            copy_str(d->status, sizeof(d->status),
+                     midea_linked(d)
+                         ? "MSmartHome linked - local control ready"
+                         : "Sign in to MSmartHome to unlock "
+                           "local control");
     }
-    boot_log("ghome midea %s ip=%s proto=%d model='%s'",
-             name, ip, proto, model ? model : "");
+    boot_log("ghome midea %s ip=%s proto=%d model='%s' devid=%llu",
+             name, ip, proto, model ? model : "", devid);
 }
 static void gh_parse_midea(const unsigned char *buf, int len,
                            const char *sender_ip) {
@@ -8304,7 +8358,7 @@ static void gh_parse_midea(const unsigned char *buf, int len,
                isalnum((unsigned char)hit[7 + i]) &&
                i < 12) { suffix[i] = hit[7 + i]; i++; }
         suffix[i] = 0;
-        gh_midea_add(1, mtype, suffix, "", sender_ip);
+        gh_midea_add(1, mtype, suffix, "", sender_ip, 0, "", 6444);
         return;
     }
     if (len < 104) return;
@@ -8354,7 +8408,18 @@ static void gh_parse_midea(const unsigned char *buf, int len,
     memcpy(model, plain + 17, 8); model[8] = 0; /* SN model field */
     for (int i = 7; i >= 0 && (model[i] == '0' || model[i] == ' ');
          i--) model[i] = 0;
-    gh_midea_add(proto, mtype, u2 + 1, model, sender_ip);
+    /* v01.74: keep what local control + cloud matching need --
+       device id (outer frame bytes 20..25, little-endian),
+       serial (plaintext 8..39) and TCP port (plaintext 4..7 LE,
+       normally 6444). All bounded + sanitized before any use. */
+    unsigned long long devid = 0;
+    for (int i = 5; i >= 0; i--) devid = (devid << 8) | d[20 + i];
+    char snbuf[40];
+    memcpy(snbuf, plain + 8, 32); snbuf[32] = 0;
+    int port = (int)(plain[4] | (plain[5] << 8) |
+                     (plain[6] << 16) | ((unsigned int)plain[7] << 24));
+    gh_midea_add(proto, mtype, u2 + 1, model, sender_ip,
+                 devid, snbuf, port);
 }
 /* Blocking scan with the discovery scanning screen + cancel,
    like discover(): mDNS Cast/Matter, then :8008 subnet sweep. */
@@ -8888,7 +8953,7 @@ static void gh_cast_command(int idx, int action) {
     GhDev *d = &g_gh[idx];
     if (d->kind != GH_CAST) {
         set_status(d->kind == GH_HUMID
-                       ? "Humidifier view-only here - Google Home"
+                       ? "Use the humidifier card buttons below"
                        : "Matter view-only - use Google Home");
         return;
     }
@@ -9070,6 +9135,1352 @@ done:
     boot_log("ghome cast %s action=%d -> %s", d->ip, action, result);
 }
 
+
+/* ---- Midea MSmartHome sign-in + local control (v01.74) ----
+ * Justin Dec 24, 2026: the humidifier is in Google Home, so use
+ * "whatever API token whatever app would need to use the sign in
+ * to it to be able to utilize local LAN connection". That app is
+ * MSmartHome/SmartHome: sign in here with the account that OWNS
+ * the appliance in the SmartHome app (a Google Home link alone
+ * is not enough -- cloud error 3201), fetch the per-device
+ * token/key once, then control stays on the LAN (encrypted TCP
+ * 6444 for V3 modules, plain PacketBuilder for V2). Protocol
+ * follows midea-lan/midea-local (SmartHome cloud + local wire
+ * format). Password is used once for the login hashes and never
+ * stored or logged; token/key/email persist in config.txt and
+ * are never logged (lengths only). Every state shown comes from
+ * the appliance's own reply -- nothing is assumed. All buffers
+ * static/bounded, network only on a button press, cloud/LAN
+ * strings sanitized before PGF (v01.72 lesson). */
+#define MIDEA_APP_ID "1010"
+#define MIDEA_APP_KEY "ac21b9f9cbfe4ca5a88562ef25e2b768"
+#define MIDEA_IOT_KEY "meicloud"
+#define MIDEA_HMAC_KEY "PROD_VnoClJI9aikS8dyy"
+#define MIDEA_CLOUD_BASE \
+    "https://mp-prod.appsmb.com/mas/v5/app/proxy?alias="
+static char g_midea_base[256] = MIDEA_CLOUD_BASE;
+static char g_midea_err[192] = "";
+static struct {
+    char uid[64], access[256];
+    char aes_key[32], aes_iv[32]; /* SN decrypt, ascii */
+} g_msess;
+static char g_midea_resp[49152];
+static char g_midea_json[4096];
+
+static void midea_hex_encode(const unsigned char *in, int len,
+                             char *out) {
+    static const char *h = "0123456789abcdef";
+    for (int i = 0; i < len; i++) {
+        out[i * 2] = h[in[i] >> 4];
+        out[i * 2 + 1] = h[in[i] & 15];
+    }
+    out[len * 2] = 0;
+}
+static int midea_hex_val(int c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+static int midea_hex_decode(const char *in, unsigned char *out,
+                            int cap) {
+    int n = in ? (int)strlen(in) : 0;
+    if (!n || (n & 1) || n / 2 > cap) return -1;
+    for (int i = 0; i < n / 2; i++) {
+        int hi = midea_hex_val((unsigned char)in[i * 2]);
+        int lo = midea_hex_val((unsigned char)in[i * 2 + 1]);
+        if (hi < 0 || lo < 0) return -1;
+        out[i] = (unsigned char)((hi << 4) | lo);
+    }
+    return n / 2;
+}
+static void midea_md_hex(int md_type, const char *in, char *out) {
+    unsigned char dig[32];
+    const mbedtls_md_info_t *md = mbedtls_md_info_from_type(md_type);
+    int dlen = md ? mbedtls_md_get_size(md) : 0;
+    if (!md || mbedtls_md(md, (const unsigned char *)in,
+                          strlen(in), dig) != 0) {
+        out[0] = 0;
+        return;
+    }
+    midea_hex_encode(dig, dlen, out);
+}
+static void midea_sha256(const unsigned char *in, int len,
+                         unsigned char out[32]) {
+    const mbedtls_md_info_t *md =
+        mbedtls_md_info_from_type(MBEDTLS_MD_SHA256);
+    if (md) mbedtls_md(md, in, len, out);
+    else memset(out, 0, 32);
+}
+/* AES ECB (len multiple of 16) / CBC with zero-or-given IV. */
+static int midea_aes(const unsigned char *key, int key_bits,
+                     const unsigned char *iv, int cbc, int enc,
+                     const unsigned char *in, unsigned char *out,
+                     int len) {
+    if (len <= 0 || (len & 15)) return -1;
+    mbedtls_aes_context aes;
+    mbedtls_aes_init(&aes);
+    int rc = enc ? mbedtls_aes_setkey_enc(&aes, key, key_bits)
+                 : mbedtls_aes_setkey_dec(&aes, key, key_bits);
+    if (rc == 0 && cbc) {
+        unsigned char ivc[16];
+        if (iv) memcpy(ivc, iv, 16); else memset(ivc, 0, 16);
+        rc = mbedtls_aes_crypt_cbc(&aes,
+            enc ? MBEDTLS_AES_ENCRYPT : MBEDTLS_AES_DECRYPT,
+            len, ivc, in, out);
+    } else {
+        for (int off = 0; rc == 0 && off < len; off += 16)
+            rc = mbedtls_aes_crypt_ecb(&aes,
+                enc ? MBEDTLS_AES_ENCRYPT : MBEDTLS_AES_DECRYPT,
+                in + off, out + off);
+    }
+    mbedtls_aes_free(&aes);
+    return rc;
+}
+static const unsigned char MIDEA_DISC_KEY[16] = {
+    0x6a,0x92,0xef,0x40,0x6b,0xad,0x2f,0x03,
+    0x59,0xba,0xad,0x99,0x41,0x71,0xea,0x6d
+};
+/* AES-CBC decrypt a hex string with ascii key/iv (16 chars each),
+   PKCS7-unpad, NUL-terminate. Returns length or -1. */
+static int midea_aes_cbc_dec_hex(const char *hex, const char *key,
+                                 const char *iv, char *out, int cap) {
+    static unsigned char enc[512], dec[512];
+    if (!key[0] || !iv[0]) return -1;
+    int n = midea_hex_decode(hex, enc, sizeof(enc));
+    if (n <= 0 || (n & 15)) return -1;
+    if (midea_aes((const unsigned char *)key, 128,
+                  (const unsigned char *)iv, 1, 0,
+                  enc, dec, n) != 0)
+        return -1;
+    int pad = dec[n - 1];
+    if (pad < 1 || pad > 16 || pad > n) return -1;
+    n -= pad;
+    if (n >= cap) n = cap - 1;
+    memcpy(out, dec, n);
+    out[n] = 0;
+    return n;
+}
+/* JSON scalar (string or number) for key; 1 if found. */
+static int midea_json_scalar(const char *json, const char *key,
+                             char *out, int cap) {
+    if (json_str(json, key, out, cap)) return 1;
+    char pat[64];
+    snprintf(pat, sizeof(pat), "\"%s\"", key);
+    const char *p = strstr(json, pat);
+    if (!p) return 0;
+    p = strchr(p + strlen(pat), ':');
+    if (!p) return 0;
+    p++;
+    while (*p == ' ' || *p == '\t') p++;
+    int i = 0;
+    while (*p && (isdigit((unsigned char)*p) || *p == '-') &&
+           i < cap - 1)
+        out[i++] = *p++;
+    out[i] = 0;
+    return i > 0;
+}
+static int midea_resp_code(const char *resp, char *msg, int cap) {
+    char code_s[32] = "";
+    if (msg && cap > 0) {
+        msg[0] = 0;
+        if (json_str(resp, "msg", msg, cap)) {
+            char clean[128];
+            gh_sanitize(clean, sizeof(clean), msg);
+            copy_str(msg, cap, clean);
+        }
+    }
+    if (!midea_json_scalar(resp, "code", code_s, sizeof(code_s)))
+        return -999;
+    return atoi(code_s);
+}
+static void midea_stamp(char *out, int cap) {
+    time_t t = time(NULL);
+    struct tm tmv;
+    struct tm *g = gmtime_r(&t, &tmv);
+    if (g)
+        snprintf(out, cap, "%04d%02d%02d%02d%02d%02d",
+                 g->tm_year + 1900, g->tm_mon + 1, g->tm_mday,
+                 g->tm_hour, g->tm_min, g->tm_sec);
+    else copy_str(out, cap, "20260101000000");
+}
+/* General cloud JSON. uid NULL omits the field (login iotData),
+   uid "" emits null (pre-login), else the session uid string.
+   client_type is raw JSON ("\"1\"" or "8"). extra is raw
+   ,"key":value... appended before the closing brace. */
+static void midea_general(char *out, int cap, const char *account,
+                          const char *uid, const char *client_type,
+                          const char *extra, char *stamp_out) {
+    char stamp[20], hello[192], devid_full[65], reqid[33];
+    unsigned char rnd[16];
+    midea_stamp(stamp, sizeof(stamp));
+    if (stamp_out) copy_str(stamp_out, 20, stamp);
+    snprintf(hello, sizeof(hello), "Hello, %s!", account);
+    midea_md_hex(MBEDTLS_MD_SHA256, hello, devid_full);
+    devid_full[16] = 0;
+    if (sceKernelGetRandomNumber(rnd, sizeof(rnd)) < 0)
+        for (int i = 0; i < 16; i++)
+            rnd[i] = (unsigned char)(rand() ^ (now_ms() >> (i % 5)));
+    midea_hex_encode(rnd, 16, reqid);
+    char uid_part[96] = "";
+    if (uid && !uid[0]) copy_str(uid_part, sizeof(uid_part),
+                                 "\"uid\":null,");
+    else if (uid) {
+        char esc[80];
+        json_esc(uid, esc, sizeof(esc));
+        snprintf(uid_part, sizeof(uid_part), "\"uid\":\"%s\",", esc);
+    }
+    snprintf(out, cap,
+        "{\"src\":\"" MIDEA_APP_ID "\",\"format\":\"2\","
+        "\"stamp\":\"%s\",\"platformId\":\"1\",\"deviceId\":\"%s\","
+        "\"reqId\":\"%s\",%s\"clientType\":%s,"
+        "\"appId\":\"" MIDEA_APP_ID "\",\"language\":\"en_US\"%s}",
+        stamp, devid_full, reqid, uid_part, client_type,
+        extra ? extra : "");
+}
+/* Signed SmartHome cloud POST over the sceHttp stack (the
+   Govee-proven path). Body lands in g_midea_resp. Returns bytes
+   or -1; *http_out gets the HTTP status. The request body and
+   response are never logged (password hashes / tokens). */
+static int midea_cloud_post(const char *endpoint, const char *json,
+                            int *http_out) {
+    if (http_out) *http_out = 0;
+    g_midea_resp[0] = 0;
+    if (govee_cloud_init() < 0) {
+        snprintf(g_midea_err, sizeof(g_midea_err),
+                 "Vita HTTPS stack failed err 0x%08x",
+                 g_cloud_last_err);
+        return -1;
+    }
+    static char url[512];
+    snprintf(url, sizeof(url), "%s%s", g_midea_base, endpoint);
+    char random_s[24];
+    snprintf(random_s, sizeof(random_s), "%lld",
+             (long long)time(NULL));
+    /* sign = HMAC-SHA256(hmac_key, iot_key + json + random) */
+    unsigned char sig[32];
+    char sign[65] = "";
+    const mbedtls_md_info_t *md =
+        mbedtls_md_info_from_type(MBEDTLS_MD_SHA256);
+    mbedtls_md_context_t ctx;
+    mbedtls_md_init(&ctx);
+    if (md && mbedtls_md_setup(&ctx, md, 1) == 0 &&
+        mbedtls_md_hmac_starts(&ctx,
+            (const unsigned char *)MIDEA_HMAC_KEY,
+            strlen(MIDEA_HMAC_KEY)) == 0) {
+        mbedtls_md_hmac_update(&ctx,
+            (const unsigned char *)MIDEA_IOT_KEY,
+            strlen(MIDEA_IOT_KEY));
+        mbedtls_md_hmac_update(&ctx, (const unsigned char *)json,
+                               strlen(json));
+        mbedtls_md_hmac_update(&ctx,
+            (const unsigned char *)random_s, strlen(random_s));
+        if (mbedtls_md_hmac_finish(&ctx, sig) == 0)
+            midea_hex_encode(sig, 32, sign);
+    }
+    mbedtls_md_free(&ctx);
+    char auth_raw[96], auth_b64[160], auth[192];
+    snprintf(auth_raw, sizeof(auth_raw), "%s:%s",
+             MIDEA_APP_KEY, MIDEA_IOT_KEY);
+    b64_encode((const unsigned char *)auth_raw,
+               (int)strlen(auth_raw), auth_b64);
+    snprintf(auth, sizeof(auth), "Basic %s", auth_b64);
+    int tmpl = sceHttpCreateTemplate(CC_USER_AGENT,
+                                     SCE_HTTP_VERSION_1_1, 0);
+    if (tmpl < 0) {
+        g_cloud_last_err = tmpl;
+        snprintf(g_midea_err, sizeof(g_midea_err),
+                 "HTTPS template failed 0x%08x", tmpl);
+        boot_log("midea cloud template failed 0x%08x", tmpl);
+        return -1;
+    }
+    sceHttpSetConnectTimeOut(tmpl, 8 * 1000 * 1000);
+    sceHttpSetSendTimeOut(tmpl, 10 * 1000 * 1000);
+    sceHttpSetRecvTimeOut(tmpl, 10 * 1000 * 1000);
+    sceHttpSetResolveTimeOut(tmpl, 5 * 1000 * 1000);
+    int conn = sceHttpCreateConnectionWithURL(tmpl, url, 0);
+    if (conn < 0) {
+        g_cloud_last_err = conn;
+        snprintf(g_midea_err, sizeof(g_midea_err),
+                 "SmartHome cloud unreachable err 0x%08x", conn);
+        boot_log("midea cloud connect failed 0x%08x (%s)",
+                 conn, endpoint);
+        sceHttpDeleteTemplate(tmpl);
+        return -1;
+    }
+    int blen = (int)strlen(json);
+    int req = sceHttpCreateRequestWithURL(conn, SCE_HTTP_METHOD_POST,
+                                          url, blen);
+    if (req < 0) {
+        g_cloud_last_err = req;
+        snprintf(g_midea_err, sizeof(g_midea_err),
+                 "HTTPS request failed 0x%08x", req);
+        boot_log("midea cloud request failed 0x%08x (%s)",
+                 req, endpoint);
+        sceHttpDeleteConnection(conn);
+        sceHttpDeleteTemplate(tmpl);
+        return -1;
+    }
+    sceHttpAddRequestHeader(req, "x-recipe-app", MIDEA_APP_ID,
+                            SCE_HTTP_HEADER_OVERWRITE);
+    sceHttpAddRequestHeader(req, "authorization", auth,
+                            SCE_HTTP_HEADER_OVERWRITE);
+    sceHttpAddRequestHeader(req, "Content-Type",
+                            "application/json; charset=utf-8",
+                            SCE_HTTP_HEADER_OVERWRITE);
+    sceHttpAddRequestHeader(req, "secretVersion", "1",
+                            SCE_HTTP_HEADER_OVERWRITE);
+    sceHttpAddRequestHeader(req, "sign", sign,
+                            SCE_HTTP_HEADER_OVERWRITE);
+    sceHttpAddRequestHeader(req, "random", random_s,
+                            SCE_HTTP_HEADER_OVERWRITE);
+    if (g_msess.uid[0])
+        sceHttpAddRequestHeader(req, "uid", g_msess.uid,
+                                SCE_HTTP_HEADER_OVERWRITE);
+    if (g_msess.access[0])
+        sceHttpAddRequestHeader(req, "accessToken", g_msess.access,
+                                SCE_HTTP_HEADER_OVERWRITE);
+    int r = sceHttpSendRequest(req, json, blen);
+    if (r < 0) {
+        int ssl_err = 0;
+        unsigned int ssl_detail = 0;
+        sceHttpsGetSslError(req, &ssl_err, &ssl_detail);
+        g_cloud_last_err = r;
+        snprintf(g_midea_err, sizeof(g_midea_err),
+                 "SmartHome cloud send failed 0x%08x "
+                 "(Vita TLS may be too old)", r);
+        boot_log("midea cloud %s send failed 0x%08x "
+                 "ssl_err=0x%08x detail=0x%x",
+                 endpoint, r, ssl_err, ssl_detail);
+        sceHttpDeleteRequest(req);
+        sceHttpDeleteConnection(conn);
+        sceHttpDeleteTemplate(tmpl);
+        return -1;
+    }
+    int status = 0;
+    sceHttpGetStatusCode(req, &status);
+    if (http_out) *http_out = status;
+    int total = 0;
+    while (total < (int)sizeof(g_midea_resp) - 1) {
+        int n = sceHttpReadData(req, g_midea_resp + total,
+                                (int)sizeof(g_midea_resp) - 1 - total);
+        if (n <= 0) break;
+        total += n;
+    }
+    g_midea_resp[total] = 0;
+    boot_log("midea cloud %s -> HTTP %d, %d bytes",
+             endpoint, status, total);
+    sceHttpDeleteRequest(req);
+    sceHttpDeleteConnection(conn);
+    sceHttpDeleteTemplate(tmpl);
+    return total;
+}
+/* Best-effort regional reroute; failure keeps the default base. */
+static void midea_reroute(const char *account) {
+    copy_str(g_midea_base, sizeof(g_midea_base), MIDEA_CLOUD_BASE);
+    char tmp[65];
+    midea_md_hex(MBEDTLS_MD_SHA256, MIDEA_APP_KEY, tmp);
+    char key[17], iv[17];
+    memcpy(key, tmp, 16); key[16] = 0;
+    memcpy(iv, tmp + 16, 16); iv[16] = 0;
+    /* userName = AES-CBC hex of the account (first route) */
+    unsigned char plain[160], enc[176];
+    int alen = (int)strlen(account);
+    if (alen > 144) alen = 144;
+    memcpy(plain, account, alen);
+    int pad = 16 - (alen & 15);
+    for (int i = 0; i < pad; i++) plain[alen + i] = (unsigned char)pad;
+    char enc_hex[353] = "";
+    if (midea_aes((const unsigned char *)key, 128,
+                  (const unsigned char *)iv, 1, 1,
+                  plain, enc, alen + pad) == 0)
+        midea_hex_encode(enc, alen + pad, enc_hex);
+    static char extra[768];
+    for (int attempt = 0; attempt < 2; attempt++) {
+        if (attempt == 0)
+            snprintf(extra, sizeof(extra),
+                ",\"clientSrc\":8,\"userType\":\"0\","
+                "\"userName\":\"%s\"", enc_hex);
+        else {
+            char esc[256];
+            json_esc(account, esc, sizeof(esc));
+            snprintf(extra, sizeof(extra),
+                ",\"userType\":\"0\",\"userName\":\"%s\"", esc);
+        }
+        midea_general(g_midea_json, sizeof(g_midea_json), account,
+                      "", attempt == 0 ? "8" : "\"1\"", extra, NULL);
+        int http = 0;
+        int n = midea_cloud_post(attempt == 0
+                ? "/v1/unitcenter/router/user/name"
+                : "/v1/multicloud/platform/user/route",
+                g_midea_json, &http);
+        if (n < 0 || http >= 400) continue;
+        char msg[96];
+        int code = midea_resp_code(g_midea_resp, msg, sizeof(msg));
+        char mas[256] = "";
+        if (code == 0 &&
+            json_str(g_midea_resp, "masUrl", mas, sizeof(mas)) &&
+            !strncmp(mas, "https://", 8) && !strchr(mas, ' ') &&
+            !strchr(mas, '"')) {
+            char *q = strchr(mas, '?');
+            if (q) *q = 0;
+            snprintf(g_midea_base, sizeof(g_midea_base),
+                     "%s?alias=", mas);
+            boot_log("midea reroute attempt=%d ok", attempt);
+            return;
+        }
+        boot_log("midea reroute attempt=%d code=%d http=%d",
+                 attempt, code, http);
+    }
+}
+/* Sign in to SmartHome. 0 ok (session set), -1 with g_midea_err.
+   The password only feeds the login hashes below. */
+static int midea_login(const char *account, const char *password) {
+    memset(&g_msess, 0, sizeof(g_msess));
+    g_midea_err[0] = 0;
+    midea_reroute(account);
+    char esc[256], extra[384];
+    json_esc(account, esc, sizeof(esc));
+    snprintf(extra, sizeof(extra), ",\"loginAccount\":\"%s\"", esc);
+    midea_general(g_midea_json, sizeof(g_midea_json), account, "",
+                  "\"1\"", extra, NULL);
+    int http = 0;
+    int n = midea_cloud_post("/v1/user/login/id/get",
+                             g_midea_json, &http);
+    if (n < 0) return -1;
+    char msg[128], login_id[64] = "";
+    int code = midea_resp_code(g_midea_resp, msg, sizeof(msg));
+    if (http >= 400 || code != 0 ||
+        !midea_json_scalar(g_midea_resp, "loginId", login_id,
+                           sizeof(login_id))) {
+        snprintf(g_midea_err, sizeof(g_midea_err),
+                 "MSmartHome sign-in failed (code %d%s%s) - "
+                 "check email/password", code,
+                 msg[0] ? ": " : "", msg);
+        boot_log("midea loginId failed code=%d http=%d", code, http);
+        return -1;
+    }
+    char pw_sha[65], pw_field[65], md5_1[33], md5_2[33], iampwd[65];
+    static char hash_in[512];
+    midea_md_hex(MBEDTLS_MD_SHA256, password, pw_sha);
+    snprintf(hash_in, sizeof(hash_in), "%s%s%s",
+             login_id, pw_sha, MIDEA_APP_KEY);
+    midea_md_hex(MBEDTLS_MD_SHA256, hash_in, pw_field);
+    midea_md_hex(MBEDTLS_MD_MD5, password, md5_1);
+    midea_md_hex(MBEDTLS_MD_MD5, md5_1, md5_2);
+    snprintf(hash_in, sizeof(hash_in), "%s%s%s",
+             login_id, md5_2, MIDEA_APP_KEY);
+    midea_md_hex(MBEDTLS_MD_SHA256, hash_in, iampwd);
+    memset(hash_in, 0, sizeof(hash_in));
+    memset(pw_sha, 0, sizeof(pw_sha));
+    memset(md5_1, 0, sizeof(md5_1));
+    memset(md5_2, 0, sizeof(md5_2));
+    static char iot[2048], extra2[768];
+    char stamp[20];
+    snprintf(extra2, sizeof(extra2),
+             ",\"iampwd\":\"%s\",\"loginAccount\":\"%s\","
+             "\"password\":\"%s\"", iampwd, esc, pw_field);
+    /* stamp appended after general is built so both match */
+    midea_general(iot, sizeof(iot), account, NULL, "\"1\"",
+                  extra2, stamp);
+    memset(pw_field, 0, sizeof(pw_field));
+    memset(iampwd, 0, sizeof(iampwd));
+    char hello[192], devid_full[65];
+    snprintf(hello, sizeof(hello), "Hello, %s!", account);
+    midea_md_hex(MBEDTLS_MD_SHA256, hello, devid_full);
+    devid_full[16] = 0;
+    /* iotData gains ,"stamp":"..." before its closing brace */
+    int ilen = (int)strlen(iot);
+    if (ilen > 0 && iot[ilen - 1] == '}') iot[ilen - 1] = 0;
+    snprintf(g_midea_json, sizeof(g_midea_json),
+        "{\"iotData\":%s,\"stamp\":\"%s\"},"
+        "\"data\":{\"appKey\":\"" MIDEA_APP_KEY "\","
+        "\"deviceId\":\"%s\",\"platform\":\"2\"},"
+        "\"stamp\":\"%s\"}",
+        iot, stamp, devid_full, stamp);
+    n = midea_cloud_post("/mj/user/login", g_midea_json, &http);
+    memset(g_midea_json, 0, sizeof(g_midea_json));
+    if (n < 0) return -1;
+    code = midea_resp_code(g_midea_resp, msg, sizeof(msg));
+    char random_data[256] = "";
+    midea_json_scalar(g_midea_resp, "uid", g_msess.uid,
+                      sizeof(g_msess.uid));
+    json_str(g_midea_resp, "accessToken", g_msess.access,
+             sizeof(g_msess.access));
+    json_str(g_midea_resp, "randomData", random_data,
+             sizeof(random_data));
+    if (http >= 400 || code != 0 || !g_msess.uid[0] ||
+        !g_msess.access[0]) {
+        snprintf(g_midea_err, sizeof(g_midea_err),
+                 "MSmartHome sign-in failed (code %d%s%s) - "
+                 "check email/password", code,
+                 msg[0] ? ": " : "", msg);
+        boot_log("midea login failed code=%d http=%d uidlen=%d "
+                 "acclen=%d", code, http,
+                 (int)strlen(g_msess.uid),
+                 (int)strlen(g_msess.access));
+        memset(&g_msess, 0, sizeof(g_msess));
+        return -1;
+    }
+    /* SN decrypt keys: AES-CBC(accessToken / randomData) under
+       sha256(app_key) hex halves, ascii result. Best effort:
+       without them, matching falls back to type + local auth. */
+    char tmp[65], key[17], iv[17];
+    midea_md_hex(MBEDTLS_MD_SHA256, MIDEA_APP_KEY, tmp);
+    memcpy(key, tmp, 16); key[16] = 0;
+    memcpy(iv, tmp + 16, 16); iv[16] = 0;
+    if (midea_aes_cbc_dec_hex(g_msess.access, key, iv,
+                              g_msess.aes_key,
+                              sizeof(g_msess.aes_key)) < 0)
+        g_msess.aes_key[0] = 0;
+    if (midea_aes_cbc_dec_hex(random_data, key, iv,
+                              g_msess.aes_iv,
+                              sizeof(g_msess.aes_iv)) < 0)
+        g_msess.aes_iv[0] = 0;
+    boot_log("midea login ok uidlen=%d acclen=%d snkeylen=%d "
+             "snivlen=%d", (int)strlen(g_msess.uid),
+             (int)strlen(g_msess.access),
+             (int)strlen(g_msess.aes_key),
+             (int)strlen(g_msess.aes_iv));
+    return 0;
+}
+typedef struct {
+    char id[40];
+    int type;
+    char sn[40];   /* decrypted, sanitized; may be empty */
+    char name[64];
+} MideaAppliance;
+static MideaAppliance g_midea_apps[16];
+/* List appliances on the account. Returns count or -1. */
+static int midea_list_appliances(const char *account) {
+    midea_general(g_midea_json, sizeof(g_midea_json), account,
+                  g_msess.uid, "\"1\"", NULL, NULL);
+    int http = 0;
+    int n = midea_cloud_post("/v1/appliance/user/list/get",
+                             g_midea_json, &http);
+    if (n < 0) return -1;
+    char msg[128];
+    int code = midea_resp_code(g_midea_resp, msg, sizeof(msg));
+    if (http >= 400 || code != 0) {
+        snprintf(g_midea_err, sizeof(g_midea_err),
+                 "MSmartHome device list failed (code %d%s%s)",
+                 code, msg[0] ? ": " : "", msg);
+        boot_log("midea list failed code=%d http=%d", code, http);
+        return -1;
+    }
+    const char *p = strstr(g_midea_resp, "\"list\"");
+    if (!p) p = g_midea_resp;
+    int count = 0;
+    while (count < 16 && (p = strstr(p, "\"id\"")) != NULL) {
+        const char *next = strstr(p + 4, "\"id\"");
+        static char chunk[4096];
+        int clen = next ? (int)(next - p) : (int)strlen(p);
+        if (clen > (int)sizeof(chunk) - 1)
+            clen = (int)sizeof(chunk) - 1;
+        memcpy(chunk, p, clen);
+        chunk[clen] = 0;
+        p += 4;
+        MideaAppliance *a = &g_midea_apps[count];
+        memset(a, 0, sizeof(*a));
+        char type_s[24] = "", sn_enc[256] = "", name_raw[96] = "";
+        if (!midea_json_scalar(chunk, "id", a->id, sizeof(a->id)))
+            continue;
+        if (midea_json_scalar(chunk, "type", type_s, sizeof(type_s)))
+            a->type = (int)strtol(type_s, NULL, 16);
+        json_str(chunk, "name", name_raw, sizeof(name_raw));
+        gh_sanitize(a->name, sizeof(a->name), name_raw);
+        if (json_str(chunk, "sn", sn_enc, sizeof(sn_enc)) &&
+            g_msess.aes_key[0]) {
+            char sn_dec[64] = "";
+            if (midea_aes_cbc_dec_hex(sn_enc, g_msess.aes_key,
+                                      g_msess.aes_iv, sn_dec,
+                                      sizeof(sn_dec)) >= 0)
+                gh_sanitize(a->sn, sizeof(a->sn), sn_dec);
+        }
+        count++;
+    }
+    boot_log("midea list ok appliances=%d", count);
+    return count;
+}
+static void midea_udpid(unsigned long long devid, int method,
+                        char *out) {
+    unsigned char id6[6], dig[32], x[16];
+    for (int i = 0; i < 6; i++)
+        id6[i] = method == 1
+            ? (unsigned char)(devid >> (40 - 8 * i))   /* BE */
+            : (unsigned char)(devid >> (8 * i));       /* LE */
+    midea_sha256(id6, 6, dig);
+    for (int i = 0; i < 16; i++) x[i] = dig[i] ^ dig[i + 16];
+    midea_hex_encode(x, 16, out);
+}
+/* Fetch token/key for one appliance code + udpid. 0 ok. */
+static int midea_get_token(const char *account, const char *code_s,
+                           const char *udpid, char *token, int tcap,
+                           char *key, int kcap) {
+    for (int attempt = 0; attempt < 3; attempt++) {
+        char esc[64], extra[256];
+        json_esc(code_s, esc, sizeof(esc));
+        snprintf(extra, sizeof(extra),
+                 ",\"udpid\":\"%s\",\"applianceCodes\":\"%s\"",
+                 udpid, esc);
+        midea_general(g_midea_json, sizeof(g_midea_json), account,
+                      g_msess.uid, "\"1\"", extra, NULL);
+        int http = 0;
+        int n = midea_cloud_post("/v1/iot/secure/getToken",
+                                 g_midea_json, &http);
+        if (n < 0) return -1;
+        char msg[128];
+        int code = midea_resp_code(g_midea_resp, msg, sizeof(msg));
+        if (code == 9999 && attempt < 2) {
+            boot_log("midea getToken 9999, retry %d", attempt + 1);
+            sceKernelDelayThread(600 * 1000);
+            continue;
+        }
+        if (http >= 400 || code != 0) {
+            if (code == 3201)
+                snprintf(g_midea_err, sizeof(g_midea_err),
+                    "MSmartHome says no permission (3201) - the "
+                    "account must own it in the SmartHome app; "
+                    "Google Home link alone is not enough");
+            else if (code == 3102)
+                snprintf(g_midea_err, sizeof(g_midea_err),
+                    "MSmartHome device not found (3102) - add it "
+                    "in the SmartHome app first");
+            else
+                snprintf(g_midea_err, sizeof(g_midea_err),
+                    "MSmartHome token fetch failed (code %d%s%s)",
+                    code, msg[0] ? ": " : "", msg);
+            boot_log("midea getToken failed code=%d http=%d",
+                     code, http);
+            return -1;
+        }
+        /* tokenlist[]: pick the udpId match, else a lone entry */
+        const char *p = g_midea_resp;
+        int entries = 0;
+        char lone_token[160] = "", lone_key[80] = "";
+        while ((p = strstr(p, "\"udpId\"")) != NULL) {
+            const char *next = strstr(p + 7, "\"udpId\"");
+            static char chunk[2048];
+            int clen = next ? (int)(next - p) : (int)strlen(p);
+            if (clen > (int)sizeof(chunk) - 1)
+                clen = (int)sizeof(chunk) - 1;
+            memcpy(chunk, p, clen);
+            chunk[clen] = 0;
+            p += 7;
+            char udp[64] = "", tok[160] = "", k[80] = "";
+            midea_json_scalar(chunk, "udpId", udp, sizeof(udp));
+            json_str(chunk, "token", tok, sizeof(tok));
+            json_str(chunk, "key", k, sizeof(k));
+            if (!tok[0] || !k[0]) continue;
+            entries++;
+            copy_str(lone_token, sizeof(lone_token), tok);
+            copy_str(lone_key, sizeof(lone_key), k);
+            if (!strcasecmp(udp, udpid)) {
+                copy_str(token, tcap, tok);
+                copy_str(key, kcap, k);
+                boot_log("midea getToken ok tokenlen=%d keylen=%d",
+                         (int)strlen(token), (int)strlen(key));
+                return 0;
+            }
+        }
+        if (entries == 1) {
+            copy_str(token, tcap, lone_token);
+            copy_str(key, kcap, lone_key);
+            boot_log("midea getToken ok (lone entry) tokenlen=%d "
+                     "keylen=%d", (int)strlen(token),
+                     (int)strlen(key));
+            return 0;
+        }
+        snprintf(g_midea_err, sizeof(g_midea_err),
+                 "MSmartHome returned no token for this device");
+        boot_log("midea getToken no match entries=%d", entries);
+        return -1;
+    }
+    return -1;
+}
+
+/* ---- local LAN protocol ---- */
+typedef struct {
+    int power, fan, target, tank, cur_hum, temp2, mode, screen;
+    int body_type;
+} MideaState;
+static unsigned char g_midea_crc_serial = 0;
+static int midea_crc8(const unsigned char *data, int len) {
+    /* Midea crc8_854 table, bitwise form: reflected poly 0x8C,
+       init 0 (table starts 00 5E BC E2 61 3F DD 83 ...). */
+    int crc = 0;
+    for (int i = 0; i < len; i++) {
+        crc ^= data[i];
+        for (int b = 0; b < 8; b++)
+            crc = (crc & 1) ? (crc >> 1) ^ 0x8C : crc >> 1;
+    }
+    return crc & 0xFF;
+}
+/* Build a PacketBuilder frame: 5A5A header (40) + AES-ECB(AA
+   command) + MD5(packet + salt). Returns total length. */
+static int midea_build_packet(const GhDev *d, int msg_type,
+                              int body_type,
+                              const unsigned char *fields, int flen,
+                              unsigned char *out, int cap) {
+    unsigned char aa[64];
+    int body_len = 1 + flen + 2; /* type + fields + serial + crc */
+    if (body_len + 11 > (int)sizeof(aa)) return -1;
+    aa[0] = 0xAA;
+    aa[1] = (unsigned char)(10 + body_len);
+    aa[2] = (unsigned char)d->mtype;
+    memset(aa + 3, 0, 6);
+    aa[9] = (unsigned char)msg_type;
+    aa[10] = (unsigned char)body_type;
+    memcpy(aa + 11, fields, flen);
+    aa[11 + flen] = g_midea_crc_serial++;
+    aa[12 + flen] = (unsigned char)midea_crc8(aa + 10, body_len - 1);
+    int aa_len = 10 + body_len;
+    int sum = 0;
+    for (int i = 1; i < aa_len; i++) sum += aa[i];
+    aa[aa_len++] = (unsigned char)((~sum + 1) & 0xFF);
+    int enc_len = (aa_len + 15) & ~15;
+    int pad = enc_len - aa_len;
+    for (int i = 0; i < pad; i++) aa[aa_len + i] = (unsigned char)pad;
+    if (40 + enc_len + 16 > cap) return -1;
+    memset(out, 0, 40);
+    out[0] = 0x5A; out[1] = 0x5A; out[2] = 0x01; out[3] = 0x11;
+    int len_field = 40 + enc_len + 16;
+    out[4] = (unsigned char)(len_field & 0xFF);
+    out[5] = (unsigned char)((len_field >> 8) & 0xFF);
+    out[6] = 0x20;
+    /* time: UTC pairs reversed (centisec, sec, min, hour, day,
+       month, year%100, year/100) */
+    time_t t = time(NULL);
+    struct tm tmv;
+    struct tm *g = gmtime_r(&t, &tmv);
+    if (g) {
+        out[12] = (unsigned char)((now_ms() / 10) % 100);
+        out[13] = (unsigned char)g->tm_sec;
+        out[14] = (unsigned char)g->tm_min;
+        out[15] = (unsigned char)g->tm_hour;
+        out[16] = (unsigned char)g->tm_mday;
+        out[17] = (unsigned char)(g->tm_mon + 1);
+        out[18] = (unsigned char)((g->tm_year + 1900) % 100);
+        out[19] = (unsigned char)((g->tm_year + 1900) / 100);
+    }
+    for (int i = 0; i < 8; i++)
+        out[20 + i] = (unsigned char)(d->devid >> (8 * i));
+    if (midea_aes(MIDEA_DISC_KEY, 128, NULL, 0, 1,
+                  aa, out + 40, enc_len) != 0)
+        return -1;
+    static const char salt[] = "xhdiwjnchekd4d512chdjx5d8e4c394D2D7S";
+    const mbedtls_md_info_t *md =
+        mbedtls_md_info_from_type(MBEDTLS_MD_MD5);
+    mbedtls_md_context_t ctx;
+    mbedtls_md_init(&ctx);
+    int ok = 0;
+    if (md && mbedtls_md_setup(&ctx, md, 0) == 0 &&
+        mbedtls_md_starts(&ctx) == 0) {
+        mbedtls_md_update(&ctx, out, 40 + enc_len);
+        mbedtls_md_update(&ctx, (const unsigned char *)salt,
+                          sizeof(salt) - 1);
+        ok = mbedtls_md_finish(&ctx, out + 40 + enc_len) == 0;
+    }
+    mbedtls_md_free(&ctx);
+    return ok ? 40 + enc_len + 16 : -1;
+}
+typedef struct {
+    int sock, proto;
+    unsigned char tcp_key[32];
+    int tcp_key_len;
+    unsigned int counter;
+    unsigned char rbuf[4096];
+    int rlen;
+} MideaLocal;
+static MideaLocal g_mlocal;
+static int midea_local_send(MideaLocal *L,
+                            const unsigned char *packet, int len) {
+    if (L->proto < 3)
+        return send_all(L->sock, packet, len);
+    /* 8370 encrypted request (type 6): 6-byte header, 2-byte
+       counter, padding so counter+packet+pad is a multiple of
+       16, AES-CBC under tcp_key, SHA256(header+data) appended. */
+    static unsigned char wire[4096], data[4096];
+    int pad = (16 - ((len + 2) & 15)) & 15;
+    int data_len = 2 + len + pad;
+    int size = len + pad + 32;
+    if (6 + data_len + 32 > (int)sizeof(wire)) return -1;
+    wire[0] = 0x83; wire[1] = 0x70;
+    wire[2] = (unsigned char)(size >> 8);
+    wire[3] = (unsigned char)(size & 0xFF);
+    wire[4] = 0x20;
+    wire[5] = (unsigned char)((pad << 4) | 6);
+    data[0] = (unsigned char)(L->counter >> 8);
+    data[1] = (unsigned char)(L->counter & 0xFF);
+    L->counter++;
+    memcpy(data + 2, packet, len);
+    if (pad) {
+        unsigned char rnd[16];
+        if (sceKernelGetRandomNumber(rnd, pad) < 0)
+            memset(rnd, 0, pad);
+        memcpy(data + 2 + len, rnd, pad);
+    }
+    unsigned char sign[32];
+    const mbedtls_md_info_t *md =
+        mbedtls_md_info_from_type(MBEDTLS_MD_SHA256);
+    mbedtls_md_context_t ctx;
+    mbedtls_md_init(&ctx);
+    if (md && mbedtls_md_setup(&ctx, md, 0) == 0 &&
+        mbedtls_md_starts(&ctx) == 0) {
+        mbedtls_md_update(&ctx, wire, 6);
+        mbedtls_md_update(&ctx, data, data_len);
+        mbedtls_md_finish(&ctx, sign);
+    }
+    mbedtls_md_free(&ctx);
+    if (midea_aes(L->tcp_key, L->tcp_key_len * 8, NULL, 1, 1,
+                  data, wire + 6, data_len) != 0)
+        return -1;
+    memcpy(wire + 6 + data_len, sign, 32);
+    return send_all(L->sock, wire, 6 + data_len + 32);
+}
+/* Read one AA command from the stream (bounded, deadline).
+   Returns AA length, -1 timeout, -2 hard error. Notify /
+   heartbeat frames are skipped, at most 8 frames per call. */
+static int midea_read_aa(MideaLocal *L, unsigned char *aa, int cap,
+                         long long deadline) {
+    static unsigned char frame[4096], inner[4096], plain[4096];
+    for (int frames = 0; frames < 8; frames++) {
+        int total = -1;
+        while (total < 0) {
+            if (L->proto >= 3) {
+                if (L->rlen >= 2 &&
+                    (L->rbuf[0] != 0x83 || L->rbuf[1] != 0x70)) {
+                    memmove(L->rbuf, L->rbuf + 1, --L->rlen);
+                    continue;
+                }
+                if (L->rlen >= 6) {
+                    int size = (L->rbuf[2] << 8) | L->rbuf[3];
+                    total = size + 8;
+                    if (size < 0 || total > (int)sizeof(frame))
+                        return -2;
+                }
+            } else {
+                if (L->rlen >= 2 &&
+                    (L->rbuf[0] != 0x5A || L->rbuf[1] != 0x5A)) {
+                    memmove(L->rbuf, L->rbuf + 1, --L->rlen);
+                    continue;
+                }
+                if (L->rlen >= 6) {
+                    total = L->rbuf[4] | (L->rbuf[5] << 8);
+                    if (total < 56 || total > (int)sizeof(frame))
+                        return -2;
+                }
+            }
+            if (total >= 0 && L->rlen >= total) break;
+            if (now_ms() >= deadline) return -1;
+            if (L->rlen >= (int)sizeof(L->rbuf)) return -2;
+            set_timeouts(L->sock, 700);
+            int r = sceNetRecv(L->sock, L->rbuf + L->rlen,
+                               (int)sizeof(L->rbuf) - L->rlen, 0);
+            if (r > 0) { L->rlen += r; continue; }
+            int e = net_errno();
+            if (r == 0) return -2;
+            if (e == SCE_NET_EAGAIN || e == SCE_NET_EWOULDBLOCK)
+                continue;
+            return -2;
+        }
+        memcpy(frame, L->rbuf, total);
+        L->rlen -= total;
+        if (L->rlen > 0) memmove(L->rbuf, L->rbuf + total, L->rlen);
+        int inner_len;
+        if (L->proto >= 3) {
+            int type = frame[5] & 0x0F;
+            int pad = frame[5] >> 4;
+            if (type == 3 || type == 6) {
+                int enc_len = total - 6 - 32;
+                if (enc_len <= 0 || (enc_len & 15)) continue;
+                if (midea_aes(L->tcp_key, L->tcp_key_len * 8, NULL,
+                              1, 0, frame + 6, plain, enc_len) != 0)
+                    continue;
+                unsigned char sign[32];
+                const mbedtls_md_info_t *md =
+                    mbedtls_md_info_from_type(MBEDTLS_MD_SHA256);
+                mbedtls_md_context_t ctx;
+                mbedtls_md_init(&ctx);
+                if (md && mbedtls_md_setup(&ctx, md, 0) == 0 &&
+                    mbedtls_md_starts(&ctx) == 0) {
+                    mbedtls_md_update(&ctx, frame, 6);
+                    mbedtls_md_update(&ctx, plain, enc_len);
+                    mbedtls_md_finish(&ctx, sign);
+                }
+                mbedtls_md_free(&ctx);
+                if (memcmp(sign, frame + total - 32, 32)) {
+                    boot_log("midea local sign mismatch, skipping");
+                    continue;
+                }
+                inner_len = enc_len - 2 - pad;
+                if (inner_len < 0) continue;
+                memcpy(inner, plain + 2, inner_len);
+            } else if (type == 1) {
+                continue; /* stray handshake reply */
+            } else {
+                inner_len = total - 8;
+                if (inner_len < 0) continue;
+                memcpy(inner, frame + 8, inner_len);
+            }
+        } else {
+            inner_len = total;
+            memcpy(inner, frame, inner_len);
+        }
+        if (inner_len >= 5 && !memcmp(inner, "ERROR", 5))
+            return -2;
+        if (inner_len < 56) continue;
+        int mtype16 = inner[2] | (inner[3] << 8);
+        if (mtype16 == 0x1001 || mtype16 == 0x0001)
+            continue; /* heartbeat */
+        int crypto_len = inner_len - 40 - 16;
+        if (crypto_len <= 0 || (crypto_len & 15)) continue;
+        if (midea_aes(MIDEA_DISC_KEY, 128, NULL, 0, 0,
+                      inner + 40, plain, crypto_len) != 0)
+            continue;
+        int plen = crypto_len;
+        int pad = plain[plen - 1];
+        if (pad >= 1 && pad <= 16 && pad <= plen) plen -= pad;
+        if (plen < 11 || plain[0] != 0xAA) continue;
+        int aa_len = plain[1] + 1;
+        if (aa_len > plen) aa_len = plen;
+        if (aa_len > cap) aa_len = cap;
+        memcpy(aa, plain, aa_len);
+        return aa_len;
+    }
+    return -1;
+}
+static int midea_parse_state(const GhDev *d,
+                             const unsigned char *aa, int aa_len,
+                             MideaState *st) {
+    if (aa_len < 10 + 18) return -1;
+    const unsigned char *b = aa + 10;
+    int blen = aa_len - 10;
+    memset(st, 0, sizeof(*st));
+    st->body_type = b[0];
+    st->power = b[1] & 1;
+    st->fan = b[3] & 0x7F;
+    st->target = b[7];
+    st->tank = b[10];
+    st->cur_hum = b[16];
+    st->temp2 = (int)b[17] - 50;
+    if (d->mtype == 0xA1) {
+        st->mode = b[2] & 0x0F;
+    } else {
+        st->screen = b[9] & 7;
+        st->mode = b[0] == 0xC8 ? (b[8] & 0x70) >> 4
+                 : b[0] == 0xA0 ? b[10] & 7 : 0;
+        if (b[0] == 0xA0) st->tank = 0;
+    }
+    (void)blen;
+    boot_log("midea state body=%02x power=%d fan=%d target=%d "
+             "cur=%d temp2=%d mode=%d tank=%d",
+             st->body_type, st->power, st->fan, st->target,
+             st->cur_hum, st->temp2, st->mode, st->tank);
+    return 0;
+}
+static int midea_send_cmd(MideaLocal *L, const GhDev *d,
+                          int msg_type, int body_type,
+                          const unsigned char *fields, int flen,
+                          MideaState *st, int timeout_ms) {
+    static unsigned char packet[256], aa[256];
+    int plen = midea_build_packet(d, msg_type, body_type, fields,
+                                  flen, packet, sizeof(packet));
+    if (plen < 0) return -2;
+    if (midea_local_send(L, packet, plen) < 0) return -2;
+    int n = midea_read_aa(L, aa, sizeof(aa),
+                          now_ms() + timeout_ms);
+    if (n < 0) return n;
+    return midea_parse_state(d, aa, n, st) == 0 ? 0 : -2;
+}
+static int midea_query(MideaLocal *L, const GhDev *d,
+                       MideaState *st) {
+    unsigned char fields[19];
+    memset(fields, 0, sizeof(fields));
+    fields[0] = 0x81; fields[2] = 0xFF;
+    if (d->mtype == 0xFD) {
+        fields[3] = 0x03; fields[6] = 0x02;
+    }
+    int rc = midea_send_cmd(L, d, 3, 0x41, fields, 19, st, 4000);
+    if (rc == -1) /* one retry on a silent first query */
+        rc = midea_send_cmd(L, d, 3, 0x41, fields, 19, st, 4000);
+    return rc;
+}
+/* Open a local session. V3: 8370 handshake with token/key. */
+static int midea_local_open(const GhDev *d, const char *token_hex,
+                            const char *key_hex) {
+    MideaLocal *L = &g_mlocal;
+    memset(L, 0, sizeof(*L));
+    L->sock = -1;
+    L->proto = d->proto;
+    int port = d->port >= 1 && d->port <= 65535 ? d->port : 6444;
+    L->sock = tcp_connect(d->ip, port, 3500);
+    if (L->sock < 0) {
+        snprintf(g_midea_err, sizeof(g_midea_err),
+                 "No LAN reply from %s:%d - same Wi-Fi?",
+                 d->ip, port);
+        return -1;
+    }
+    set_timeouts(L->sock, 2500);
+    if (d->proto < 3) return 0; /* V2/V1 plain PacketBuilder */
+    unsigned char token[64], key[32];
+    int tlen = midea_hex_decode(token_hex, token, sizeof(token));
+    int klen = midea_hex_decode(key_hex, key, sizeof(key));
+    if (tlen <= 0 || (klen != 16 && klen != 24 && klen != 32)) {
+        snprintf(g_midea_err, sizeof(g_midea_err),
+                 "Saved Midea token/key look invalid - sign in "
+                 "again to refresh them");
+        sceNetSocketClose(L->sock);
+        L->sock = -1;
+        return -1;
+    }
+    static unsigned char frame[128];
+    frame[0] = 0x83; frame[1] = 0x70;
+    frame[2] = (unsigned char)(tlen >> 8);
+    frame[3] = (unsigned char)(tlen & 0xFF);
+    frame[4] = 0x20; frame[5] = 0x00; /* type 0 handshake */
+    frame[6] = 0; frame[7] = 0;       /* counter 0 */
+    memcpy(frame + 8, token, tlen);
+    L->counter = 1;
+    if (send_all(L->sock, frame, 8 + tlen) < 0) {
+        snprintf(g_midea_err, sizeof(g_midea_err),
+                 "Midea handshake send failed");
+        sceNetSocketClose(L->sock);
+        L->sock = -1;
+        return -1;
+    }
+    /* reply: header(6) + counter(2) + 64 payload */
+    int got = 0;
+    long long deadline = now_ms() + 5000;
+    while (got < 72 && now_ms() < deadline) {
+        set_timeouts(L->sock, 700);
+        int r = sceNetRecv(L->sock, frame + got,
+                           (int)sizeof(frame) - got, 0);
+        if (r > 0) { got += r; continue; }
+        int e = net_errno();
+        if (r < 0 && (e == SCE_NET_EAGAIN ||
+                      e == SCE_NET_EWOULDBLOCK))
+            continue;
+        break;
+    }
+    if (got < 72 || frame[0] != 0x83 || frame[1] != 0x70 ||
+        (frame[5] & 0x0F) != 1) {
+        snprintf(g_midea_err, sizeof(g_midea_err),
+                 "Midea local auth failed - token may be stale, "
+                 "sign in again");
+        boot_log("midea handshake bad reply got=%d type=%d",
+                 got, got >= 6 ? frame[5] & 0x0F : -1);
+        sceNetSocketClose(L->sock);
+        L->sock = -1;
+        return -1;
+    }
+    if (got > 72) { /* keep any pipelined bytes */
+        int extra = got - 72;
+        if (extra > (int)sizeof(L->rbuf))
+            extra = (int)sizeof(L->rbuf);
+        memcpy(L->rbuf, frame + 72, extra);
+        L->rlen = extra;
+    }
+    unsigned char plain[32], dig[32];
+    if (midea_aes(key, klen * 8, NULL, 1, 0,
+                  frame + 8, plain, 32) != 0) {
+        snprintf(g_midea_err, sizeof(g_midea_err),
+                 "Midea local auth decrypt failed");
+        sceNetSocketClose(L->sock);
+        L->sock = -1;
+        return -1;
+    }
+    midea_sha256(plain, 32, dig);
+    if (memcmp(dig, frame + 40, 32)) {
+        snprintf(g_midea_err, sizeof(g_midea_err),
+                 "Midea local auth rejected - token/key do not "
+                 "match this device, sign in again");
+        boot_log("midea handshake sha mismatch");
+        sceNetSocketClose(L->sock);
+        L->sock = -1;
+        return -1;
+    }
+    L->tcp_key_len = klen;
+    for (int i = 0; i < klen; i++)
+        L->tcp_key[i] = plain[i] ^ key[i];
+    boot_log("midea local auth ok proto=%d keylen=%d",
+             d->proto, klen);
+    return 0;
+}
+static void midea_local_close(void) {
+    if (g_mlocal.sock >= 0) sceNetSocketClose(g_mlocal.sock);
+    g_mlocal.sock = -1;
+    memset(g_mlocal.tcp_key, 0, sizeof(g_mlocal.tcp_key));
+}
+static void midea_state_line(const GhDev *d, const MideaState *st,
+                             char *out, int cap) {
+    char temp[24] = "";
+    if (st->temp2 > -40 && st->temp2 < 110)
+        snprintf(temp, sizeof(temp), ", %dF",
+                 (st->temp2 * 9 + 320 + 5) / 10);
+    snprintf(out, cap, "%s - %d%% humidity, target %d%%, fan %d%s%s",
+             st->power ? "On" : "Off", st->cur_hum, st->target,
+             st->fan, temp,
+             st->tank ? (d->mtype == 0xA1 ? " - tank full"
+                                          : " - tank warning")
+                      : "");
+}
+enum MideaAction { MIDEA_ACT_STATUS, MIDEA_ACT_POWER,
+                   MIDEA_ACT_HUM_DOWN, MIDEA_ACT_HUM_UP,
+                   MIDEA_ACT_FAN };
+/* One local session: query first (preserve state), then set if
+   asked, state always from the appliance reply. 0 ok. */
+static int midea_local_action(int idx, int action,
+                              const char *token_hex,
+                              const char *key_hex,
+                              MideaState *st_out) {
+    GhDev *d = &g_gh[idx];
+    g_midea_err[0] = 0;
+    if (midea_local_open(d, token_hex, key_hex) < 0) return -1;
+    MideaState st;
+    int rc = midea_query(&g_mlocal, d, &st);
+    if (rc != 0) {
+        snprintf(g_midea_err, sizeof(g_midea_err),
+                 rc == -1 ? "Humidifier did not answer on LAN - "
+                            "same Wi-Fi, still powered?"
+                          : "Humidifier LAN reply not understood");
+        midea_local_close();
+        return -1;
+    }
+    if (action != MIDEA_ACT_STATUS) {
+        MideaState want = st;
+        if (action == MIDEA_ACT_POWER) {
+            want.power = !st.power;
+            if (want.power && !want.fan) want.fan = 60;
+            if (want.power &&
+                (want.target < 30 || want.target > 80))
+                want.target = 50;
+        } else if (action == MIDEA_ACT_HUM_DOWN ||
+                   action == MIDEA_ACT_HUM_UP) {
+            int base = (st.target >= 30 && st.target <= 80)
+                           ? st.target : 50;
+            want.target = clampi(base + (action == MIDEA_ACT_HUM_UP
+                                             ? 5 : -5), 30, 80);
+        } else if (action == MIDEA_ACT_FAN) {
+            static const int fd_steps[4] = { 40, 60, 80, 102 };
+            static const int a1_steps[3] = { 40, 60, 80 };
+            const int *steps = d->mtype == 0xFD ? fd_steps
+                                                : a1_steps;
+            int nsteps = d->mtype == 0xFD ? 4 : 3;
+            want.fan = steps[0];
+            for (int i = 0; i < nsteps; i++)
+                if (st.fan < steps[i]) { want.fan = steps[i]; break; }
+        }
+        unsigned char fields[21];
+        memset(fields, 0, sizeof(fields));
+        int flen;
+        if (d->mtype == 0xFD) {
+            flen = 21;
+            fields[0] = (unsigned char)((want.power & 1) | 0x42);
+            fields[2] = (unsigned char)want.fan;
+            fields[6] = (unsigned char)want.target;
+            fields[8] = (unsigned char)want.screen;
+            fields[9] = (unsigned char)want.mode;
+        } else {
+            flen = 20;
+            fields[0] = (unsigned char)((want.power & 1) | 0x42);
+            fields[1] = (unsigned char)want.mode;
+            fields[2] = (unsigned char)want.fan;
+            fields[6] = (unsigned char)want.target;
+            fields[12] = 50;
+        }
+        MideaState after;
+        rc = midea_send_cmd(&g_mlocal, d, 2, 0x48, fields, flen,
+                            &after, 4000);
+        if (rc == 0) st = after;
+        else if (midea_query(&g_mlocal, d, &after) == 0)
+            st = after; /* set ack missed; confirm by query */
+        else {
+            snprintf(g_midea_err, sizeof(g_midea_err),
+                     "Command sent but no confirmation reply - "
+                     "tap Status to check");
+            midea_local_close();
+            return -1;
+        }
+    }
+    midea_local_close();
+    if (st_out) *st_out = st;
+    char line[160];
+    midea_state_line(d, &st, line, sizeof(line));
+    copy_str(d->status, sizeof(d->status), line);
+    return 0;
+}
+/* After login: match this LAN card to a cloud appliance, fetch
+   token/key, prove them with a local auth+query, then store. */
+static int midea_link_card(int idx, const char *account) {
+    GhDev *d = &g_gh[idx];
+    int napps = midea_list_appliances(account);
+    if (napps < 0) return -1;
+    int order[16], norder = 0;
+    for (int pass = 0; pass < 2; pass++)
+        for (int i = 0; i < napps; i++) {
+            if (g_midea_apps[i].type != d->mtype) continue;
+            int sn_match = d->sn[0] && g_midea_apps[i].sn[0] &&
+                           !strcasecmp(d->sn, g_midea_apps[i].sn);
+            if ((pass == 0) == (sn_match != 0))
+                order[norder++] = i;
+        }
+    if (!norder) {
+        snprintf(g_midea_err, sizeof(g_midea_err),
+            "Signed in, but no %s on this MSmartHome account - "
+            "add it in the SmartHome app (Google Home link alone "
+            "is not enough)",
+            d->mtype == 0xA1 ? "dehumidifier" : "humidifier");
+        boot_log("midea link: no type %02x appliance of %d",
+                 d->mtype, napps);
+        return -1;
+    }
+    int tries = norder > 4 ? 4 : norder;
+    char last_err[192] = "";
+    for (int t = 0; t < tries; t++) {
+        MideaAppliance *a = &g_midea_apps[order[t]];
+        char devid_s[24];
+        snprintf(devid_s, sizeof(devid_s), "%llu", d->devid);
+        const char *codes[2] = { a->id, devid_s };
+        for (int c = 0; c < 2; c++) {
+            if (c == 1 && !strcmp(codes[0], codes[1])) continue;
+            for (int method = 1; method <= 2; method++) {
+                char udpid[33], token[160], key[80];
+                midea_udpid(d->devid, method, udpid);
+                set_status("Fetching Midea token (%d/%d)...",
+                           t + 1, tries);
+                draw_screen();
+                if (midea_get_token(account, codes[c], udpid,
+                                    token, sizeof(token),
+                                    key, sizeof(key)) < 0) {
+                    copy_str(last_err, sizeof(last_err),
+                             g_midea_err);
+                    continue;
+                }
+                MideaState st;
+                if (midea_local_action(idx, MIDEA_ACT_STATUS,
+                                       token, key, &st) == 0) {
+                    midea_cred_store(d->devid, token, key);
+                    boot_log("midea link ok cand=%d code=%d "
+                             "method=%d", t, c, method);
+                    return 0;
+                }
+                copy_str(last_err, sizeof(last_err), g_midea_err);
+                boot_log("midea link cand=%d code=%d method=%d "
+                         "local failed", t, c, method);
+            }
+        }
+    }
+    if (last_err[0])
+        copy_str(g_midea_err, sizeof(g_midea_err), last_err);
+    else
+        snprintf(g_midea_err, sizeof(g_midea_err),
+                 "Could not link this %s - see boot.log",
+                 d->mtype == 0xA1 ? "dehumidifier" : "humidifier");
+    return -1;
+}
+/* IME chain lands here with email+password (password buffer is
+   wiped by the caller right after). idx = card or -1. */
+static void midea_signin_do(const char *email, const char *password,
+                            int idx) {
+    char account[128];
+    copy_str(account, sizeof(account), email);
+    char *e = account + strlen(account);
+    while (e > account && (e[-1] == ' ' || e[-1] == '\t')) *--e = 0;
+    if (!strchr(account, '@') || !password[0]) {
+        set_status("Enter the MSmartHome email and password");
+        return;
+    }
+    set_status("Signing in to MSmartHome...");
+    draw_screen();
+    if (midea_login(account, password) < 0) {
+        set_status("%s", g_midea_err);
+        return;
+    }
+    copy_str(g_midea_email, sizeof(g_midea_email), account);
+    save_config();
+    if (idx >= 0 && idx < g_ngh &&
+        (g_gh[idx].mtype == 0xFD || g_gh[idx].mtype == 0xA1)) {
+        set_status("Signed in - linking %s...", g_gh[idx].name);
+        draw_screen();
+        if (midea_link_card(idx, account) == 0)
+            set_status("MSmartHome linked - %s",
+                       g_gh[idx].status);
+        else
+            set_status("%s", g_midea_err);
+        return;
+    }
+    int napps = midea_list_appliances(account);
+    int nhum = 0;
+    if (napps > 0)
+        for (int i = 0; i < napps; i++)
+            if (g_midea_apps[i].type == 0xFD ||
+                g_midea_apps[i].type == 0xA1)
+                nhum++;
+    if (nhum > 0)
+        set_status("Signed in (%d humidifier/dehumidifier on "
+                   "account) - Scan, then tap Power to link", nhum);
+    else
+        set_status("Signed in - Scan to find the humidifier on "
+                   "LAN, then tap Power to link");
+}
+static void midea_sign_out(void) {
+    g_midea_email[0] = 0;
+    g_midea_ncred = 0;
+    memset(g_midea_creds, 0, sizeof(g_midea_creds));
+    memset(&g_msess, 0, sizeof(g_msess));
+    save_config();
+    for (int i = 0; i < g_ngh; i++)
+        if (g_gh[i].mtype == 0xFD || g_gh[i].mtype == 0xA1)
+            copy_str(g_gh[i].status, sizeof(g_gh[i].status),
+                     "Sign in to MSmartHome to unlock "
+                     "local control");
+    boot_log("midea signed out, creds cleared");
+    set_status("Signed out of MSmartHome - saved token removed");
+}
+static void midea_begin_signin(int idx); /* defined with IME */
+/* Card button actions (b: 1 power/sign-in, 2 status, 3 hum-,
+   4 hum+, 5 fan, 6 sign out/why; b=0 card tap). */
+static void midea_card_action(int idx, int b) {
+    GhDev *d = &g_gh[idx];
+    if (!d->devid) {
+        set_status("This reply had no device id (old V1 module) "
+                   "- rescan; if it stays, use SmartHome app");
+        return;
+    }
+    int linked = midea_linked(d);
+    if (b == 6) {
+        if (linked) { midea_sign_out(); return; }
+        set_status("Sign in with the MSmartHome account that owns "
+                   "it in the SmartHome app; Google link alone "
+                   "is not enough. Control then stays on LAN");
+        return;
+    }
+    if (!linked) {
+        if (b == 0)
+            set_status("Tap Sign in: MSmartHome account that "
+                       "owns this %s",
+                       d->mtype == 0xA1 ? "dehumidifier"
+                                        : "humidifier");
+        midea_begin_signin(idx);
+        return;
+    }
+    static const int acts[6] = {
+        MIDEA_ACT_STATUS, MIDEA_ACT_POWER, MIDEA_ACT_STATUS,
+        MIDEA_ACT_HUM_DOWN, MIDEA_ACT_HUM_UP, MIDEA_ACT_FAN
+    };
+    if (b < 0 || b > 5) return;
+    MideaCred *cred = midea_cred_find(d->devid);
+    set_status("Asking %s...", d->name);
+    draw_screen(); /* loading frame before blocking LAN */
+    MideaState st;
+    if (midea_local_action(idx, acts[b], cred->token, cred->key,
+                           &st) == 0)
+        set_status("%s", d->status);
+    else
+        set_status("%s", g_midea_err);
+}
+
 /* Broadcast a Govee LAN payload to subnet + global broadcast.
    Fallback when the stored IP is host-down (stale DHCP) but the
    light is alive on this LAN at a new address. */
@@ -9210,6 +10621,28 @@ static void save_config_now(void) {
             memcpy(out + len, line, n); len += n;
         }
     }
+    /* Midea MSmartHome email + LAN token/key per device (v01.74).
+       Password is never stored. */
+    if (g_midea_email[0]) {
+        sanitize_field(g_midea_email);
+        n = snprintf(line, sizeof(line), "midea_email\t%s\n",
+                     g_midea_email);
+        if (n > (int)sizeof(line)) n = sizeof(line);
+        if (n > 0 && len + n < (int)sizeof(out)) {
+            memcpy(out + len, line, n); len += n;
+        }
+    }
+    for (int i = 0; i < g_midea_ncred; i++) {
+        n = snprintf(line, sizeof(line),
+                     "midea_cred\t%llu\t%s\t%s\n",
+                     g_midea_creds[i].devid,
+                     g_midea_creds[i].token,
+                     g_midea_creds[i].key);
+        if (n > (int)sizeof(line)) n = sizeof(line);
+        if (n > 0 && len + n < (int)sizeof(out)) {
+            memcpy(out + len, line, n); len += n;
+        }
+    }
     for (int i = 0; i < g_ndevs; i++) {
         Device *d = &g_devs[i];
         if (d->platform < 0 || d->platform >= PL_COUNT) continue;
@@ -9277,6 +10710,23 @@ static void load_config(void) {
             if (nf >= 8) g_last_update_check = atoll(f[7]);
         } else if (nf >= 2 && !strcmp(f[0], "govee_key")) {
             copy_str(g_govee_key, sizeof(g_govee_key), f[1]);
+        } else if (nf >= 2 && !strcmp(f[0], "midea_email")) {
+            copy_str(g_midea_email, sizeof(g_midea_email), f[1]);
+        } else if (nf >= 4 && !strcmp(f[0], "midea_cred") &&
+                   g_midea_ncred < MIDEA_MAX_CRED) {
+            unsigned long long devid = strtoull(f[1], NULL, 10);
+            int hex_ok = devid && f[2][0] && f[3][0] &&
+                         !(strlen(f[2]) & 1) && !(strlen(f[3]) & 1);
+            for (const char *q = f[2]; hex_ok && *q; q++)
+                if (!isxdigit((unsigned char)*q)) hex_ok = 0;
+            for (const char *q = f[3]; hex_ok && *q; q++)
+                if (!isxdigit((unsigned char)*q)) hex_ok = 0;
+            if (hex_ok) {
+                MideaCred *c = &g_midea_creds[g_midea_ncred++];
+                c->devid = devid;
+                copy_str(c->token, sizeof(c->token), f[2]);
+                copy_str(c->key, sizeof(c->key), f[3]);
+            }
         } else if (nf >= 8 && !strcmp(f[0], "device") && g_ndevs < MAX_DEVICES) {
             int p = platform_from_key(f[1]);
             if (p < 0) continue;
@@ -10052,7 +11502,8 @@ static void update_dialog_input(Input *in) {
 /* ---------------- on-screen keyboard ---------------- */
 enum KbPurpose {
     KB_MANUAL_IP, KB_MANUAL_NAME, KB_RENAME, KB_ROOM, KB_MAC,
-    KB_SEARCH, KB_TYPE, KB_EXTRA, KB_TOKEN, KB_GOVEE_KEY
+    KB_SEARCH, KB_TYPE, KB_EXTRA, KB_TOKEN, KB_GOVEE_KEY,
+    KB_MIDEA_EMAIL, KB_MIDEA_PASS
 };
 static int g_kb_purpose = KB_MANUAL_IP;
 static char g_kb_buf[160] = "";
@@ -10141,6 +11592,8 @@ static int ime_max_len(int purpose) {
     case KB_MANUAL_NAME: case KB_RENAME: case KB_EXTRA: return 63;
     case KB_ROOM: return 31;
     case KB_MAC: return 23;
+    case KB_MIDEA_EMAIL: return 96;
+    case KB_MIDEA_PASS: return 64;
     default: return 159; /* KB_TOKEN / KB_SEARCH / KB_TYPE */
     }
 }
@@ -10165,12 +11618,16 @@ static int ime_try_open(void) {
     param.languagesForced = SCE_FALSE;
     param.type = g_kb_numeric ? SCE_IME_TYPE_EXTENDED_NUMBER
                : (g_kb_purpose == KB_MAC || g_kb_purpose == KB_TOKEN ||
-                  g_kb_purpose == KB_EXTRA || g_kb_purpose == KB_GOVEE_KEY)
+                  g_kb_purpose == KB_EXTRA || g_kb_purpose == KB_GOVEE_KEY ||
+                  g_kb_purpose == KB_MIDEA_EMAIL ||
+                  g_kb_purpose == KB_MIDEA_PASS)
                      ? SCE_IME_TYPE_BASIC_LATIN
                      : SCE_IME_TYPE_DEFAULT;
     param.option = (g_kb_numeric || g_kb_purpose == KB_MAC ||
                     g_kb_purpose == KB_TOKEN || g_kb_purpose == KB_EXTRA ||
-                    g_kb_purpose == KB_GOVEE_KEY)
+                    g_kb_purpose == KB_GOVEE_KEY ||
+                    g_kb_purpose == KB_MIDEA_EMAIL ||
+                    g_kb_purpose == KB_MIDEA_PASS)
                        ? (SCE_IME_OPTION_NO_AUTO_CAPITALIZATION |
                           SCE_IME_OPTION_NO_ASSISTANCE)
                        : 0;
@@ -10297,8 +11754,49 @@ static void kb_done(void) {
         }
         g_screen = SCR_SETTINGS; g_focus = 4; return;
     }
+    case KB_MIDEA_EMAIL: {
+        /* Chain to password; email kept only in pending buffer
+           until sign-in succeeds. */
+        char *e = b + strlen(b);
+        while (e > b && (e[-1] == ' ' || e[-1] == '\t')) *--e = 0;
+        if (!strchr(b, '@')) {
+            set_status("Enter the MSmartHome account email");
+            g_screen = SCR_GHOME; g_focus = 501; return;
+        }
+        copy_str(g_midea_pending_email,
+                 sizeof(g_midea_pending_email), b);
+        kb_open(KB_MIDEA_PASS, "MSmartHome password", "", 0,
+                SCR_GHOME);
+        return;
+    }
+    case KB_MIDEA_PASS: {
+        int idx = g_midea_pending_idx;
+        g_screen = SCR_GHOME;
+        g_focus = idx >= 0 ? 601 + idx * 10 : 501;
+        /* Blocking sign-in + link (seconds, status shown); the
+           password buffer is wiped immediately after. */
+        midea_signin_do(g_midea_pending_email, b, idx);
+        memset(g_kb_buf, 0, sizeof(g_kb_buf));
+        g_midea_pending_idx = -1;
+        g_midea_pending_email[0] = 0;
+        return;
+    }
     }
     g_screen = g_kb_return;
+}
+/* Start MSmartHome sign-in from a humidifier card (idx) or the
+   tab header (-1: link the first FD/A1 card found, if any). */
+static void midea_begin_signin(int idx) {
+    if (idx < 0)
+        for (int i = 0; i < g_ngh; i++)
+            if ((g_gh[i].mtype == 0xFD || g_gh[i].mtype == 0xA1) &&
+                g_gh[i].devid) {
+                idx = i;
+                break;
+            }
+    g_midea_pending_idx = idx;
+    kb_open(KB_MIDEA_EMAIL, "MSmartHome email",
+            g_midea_email, 0, SCR_GHOME);
 }
 
 /* ---------------- screens ---------------- */
@@ -10581,8 +12079,11 @@ static int gh_group(const GhDev *d) {
    returns to Scan, Left/Right walk the card's own buttons. */
 static int gh_max_col(int idx) {
     if (idx < 0 || idx >= g_ngh) return 0;
-    return g_gh[idx].kind == GH_CAST ? 6
-           : g_gh[idx].kind == GH_HUMID ? 1 : 0;
+    if (g_gh[idx].kind == GH_CAST) return 6;
+    if (g_gh[idx].kind == GH_HUMID)
+        return (g_gh[idx].mtype == 0xFD ||
+                g_gh[idx].mtype == 0xA1) ? 6 : 1;
+    return 0;
 }
 static void gh_scroll_follow(void) {
     if (g_focus < 600 || g_ngh == 0) return;
@@ -10595,13 +12096,15 @@ static void gh_scroll_follow(void) {
     if (g_gh_scroll < 0) g_gh_scroll = 0;
 }
 static void gh_focus_move(int dx, int dy) {
-    if (g_ngh == 0) {
-        g_gh_shown = 0; g_focus = 500; return; }
-    if (g_focus == 500) {
-        if (dy > 0 || dx > 0)
+    if (g_focus == 500 || g_focus == 501) {
+        if (dx) g_focus = g_focus == 500 ? 501 : 500;
+        else if (dy > 0 && g_ngh > 0)
             g_focus = 600 + g_gh_scroll * 10;
+        if (g_ngh == 0) g_gh_shown = 0;
         return;
     }
+    if (g_ngh == 0) {
+        g_gh_shown = 0; g_focus = 500; return; }
     if (g_focus < 600) { g_focus = 500; return; }
     int idx = (g_focus - 600) / 10, col = (g_focus - 600) % 10;
     if (idx < 0) idx = 0;
@@ -10624,10 +12127,22 @@ static void draw_ghome(void) {
     draw_header("Google Home",
                 "Cast + Matter + humidifiers on this Wi-Fi - local");
     ui_button(32, 98, 250, 42, 500, "Scan this Wi-Fi", 1);
-    text_at(300, 116, p.sub, 0.92f,
-            "Cast controllable here. Humidifiers/Matter view-only");
-    text_at(300, 136, p.sub, 0.92f,
-            "(Midea V3 needs SmartHome token/key - tap a card)");
+    {
+        char label[96];
+        if (g_midea_email[0]) {
+            char clean[64];
+            gh_sanitize(clean, sizeof(clean), g_midea_email);
+            snprintf(label, sizeof(label), "MSmartHome: %.15s",
+                     clean);
+        } else
+            copy_str(label, sizeof(label),
+                     "Sign in to MSmartHome");
+        ui_button(294, 98, 250, 42, 501, label, 0);
+    }
+    text_at(560, 116, p.sub, 0.92f,
+            "Cast + Midea humidifiers controllable");
+    text_at(560, 136, p.sub, 0.92f,
+            "here. Matter view-only.");
     if (g_gh_note[0])
         text_at(32, 162, accent(), 0.92f, g_gh_note);
     if (g_ngh == 0) {
@@ -10636,7 +12151,7 @@ static void draw_ghome(void) {
         text_center(SCR_W / 2, 308, p.sub, 1.0f,
                     "Same Wi-Fi as your devices, then Scan "
                     "(Midea LAN included)");
-        draw_footer("Cross Scan   Circle Back");
+        draw_footer("Cross Select   Circle Back");
         return;
     }
     int max_rows = 3, card_h = 92, gap = 6, y = 170, shown = 0;
@@ -10691,13 +12206,37 @@ static void draw_ghome(void) {
                 ui_button(bx + b * (bw + 8), cy + card_h - bh - 6,
                           bw, bh, 601 + idx * 10 + b, labels[b],
                           b == 1 && d->cat == GH_CAT_TV);
+        } else if (d->kind == GH_HUMID &&
+                   (d->mtype == 0xFD || d->mtype == 0xA1)) {
+            int linked = midea_linked(d);
+            const char *line2 = linked
+                ? "Local LAN control via MSmartHome token"
+                : "Tap Sign in: MSmartHome account that owns it";
+            text_at(cx + cw - 16 - text_w(0.85f, line2), cy + 24,
+                    p.sub, 0.85f, line2);
+            text_at(cx + 88, cy + 60, accent(), 0.92f,
+                    d->status[0] ? d->status
+                                 : linked
+                                       ? "MSmartHome linked - "
+                                         "local control ready"
+                                       : "Sign in to MSmartHome "
+                                         "to unlock local control");
+            const char *labels[6] = {
+                linked ? "Power" : "Sign in", "Status", "Hum -",
+                "Hum +", "Fan", linked ? "Sign out" : "Why"
+            };
+            int bw = 124, bh = 28, bx = cx + 88;
+            for (int b = 0; b < 6; b++)
+                ui_button(bx + b * (bw + 8), cy + card_h - bh - 6,
+                          bw, bh, 601 + idx * 10 + b, labels[b],
+                          b == 0 && !linked);
         } else if (d->kind == GH_HUMID) {
             text_at(cx + 88, cy + 60, accent(), 0.92f,
                     d->status[0] ? d->status
                                  : "Found on this Wi-Fi - view-only");
             text_at(cx + 88, cy + 78, p.sub, 0.88f,
                     "Control in Google Home / SmartHome on your "
-                    "phone (Vita can't sign in)");
+                    "phone");
             ui_button(cx + cw - 196, cy + 52, 180, 32,
                       601 + idx * 10, "Why no controls?", 0);
         } else {
@@ -10732,26 +12271,27 @@ static void ghome_activate(int id) {
         g_gh_scan_pending = 1; /* after next draw, see v01.67 */
         return;
     }
+    if (id == 501) {
+        midea_begin_signin(-1);
+        return;
+    }
     if (id >= 600) {
         int idx = (id - 600) / 10;
         int b = (id - 600) % 10;
         if (idx < 0 || idx >= g_ngh) return;
-        if (b == 0 || (b == 1 && g_gh[idx].kind == GH_HUMID)) {
+        GhDev *d = &g_gh[idx];
+        if (d->kind == GH_HUMID &&
+            (d->mtype == 0xFD || d->mtype == 0xA1)) {
+            midea_card_action(idx, b);
+            return;
+        }
+        if (b == 0 || (b == 1 && d->kind == GH_HUMID)) {
             /* card tap: status for Cast, honest why for the rest */
-            GhDev *d = &g_gh[idx];
             if (d->kind == GH_CAST)
                 gh_cast_command(idx, GH_ACT_STATUS);
-            else if (d->kind == GH_HUMID && d->proto >= 3)
-                set_status("Midea V3: LAN control needs the "
-                           "token/key from your SmartHome account "
-                           "- use Google Home/SmartHome on phone");
-            else if (d->kind == GH_HUMID && d->proto > 0)
-                set_status("Midea V%d found; its control variant "
-                           "isn't verified here yet - use Google "
-                           "Home/SmartHome on phone", d->proto);
             else if (d->kind == GH_HUMID)
                 set_status("View-only here - control in Google "
-                           "Home (Vita can't sign in)");
+                           "Home / SmartHome on your phone");
             else
                 set_status("Matter is view-only here - "
                            "control in Google Home");
@@ -10761,7 +12301,8 @@ static void ghome_activate(int id) {
             GH_ACT_STATUS, GH_ACT_PLAYPAUSE, GH_ACT_VOLDOWN,
             GH_ACT_MUTE, GH_ACT_VOLUP, GH_ACT_STOP
         };
-        if (b >= 1 && b <= 6) gh_cast_command(idx, acts[b - 1]);
+        if (b >= 1 && b <= 6 && d->kind == GH_CAST)
+            gh_cast_command(idx, acts[b - 1]);
     }
 }
 
@@ -12143,7 +13684,14 @@ static void draw_keyboard(void) {
     draw_header(g_kb_title, g_kb_numeric ? "D-pad + Cross, or touch" : "D-pad + Cross, or touch");
     rrect(120, 104, 720, 60, 14, p.card);
     char shown[180];
-    snprintf(shown, sizeof(shown), "%s_", g_kb_buf);
+    if (g_kb_purpose == KB_MIDEA_PASS) {
+        int n = (int)strlen(g_kb_buf);
+        if (n > 40) n = 40;
+        memset(shown, '*', n);
+        shown[n] = '_';
+        shown[n + 1] = 0;
+    } else
+        snprintf(shown, sizeof(shown), "%s_", g_kb_buf);
     text_at(144, 144, p.ink, 1.35f, shown);
     if (g_kb_numeric) {
         const char *keys = "123456789.0";
