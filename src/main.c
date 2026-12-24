@@ -1,6 +1,6 @@
 #define _GNU_SOURCE
 /*
- * Couch Commander for PS Vita — v01.28
+ * Couch Commander for PS Vita — v01.30
  * Network universal remote: Smart TVs + smart lights over Wi-Fi.
  * (Vita has no IR blaster; this is the no-blaster half of the Android app,
  *  reusing its design, icon, colors, device model and protocol logic.)
@@ -68,9 +68,9 @@
  * (param.sfo APP_VER, "01.19" form). Numeric components are what
  * the update checker compares against the GitHub release tag, so
  * v01.20 / v1.20 / v02.00 all read as newer than 01.19. */
-#define CC_VERSION_STR "01.28"
+#define CC_VERSION_STR "01.30"
 #define CC_VERSION_MAJOR 1
-#define CC_VERSION_MINOR 28
+#define CC_VERSION_MINOR 30
 #define CC_USER_AGENT "CouchCommander-Vita/" CC_VERSION_STR
 /* GitHub repo the update checker polls (releases?per_page=2, so
  * the panel can show the latest AND previous release notes).
@@ -3911,23 +3911,91 @@ static int vpk_extract(const char *vpk, const char *dest) {
     if (!rc && (!have_eboot || !have_sfo)) rc = -116;
     return rc;
 }
+static int copy_file_simple(const char *src, const char *dst) {
+    SceUID in = sceIoOpen(src, SCE_O_RDONLY, 0);
+    if (in < 0) return in;
+    mkdirs_for(dst);
+    SceUID out = sceIoOpen(dst, SCE_O_WRONLY | SCE_O_CREAT | SCE_O_TRUNC, 0666);
+    if (out < 0) { sceIoClose(in); return out; }
+    unsigned char buf[16384]; int n, rc = 0;
+    while ((n = sceIoRead(in, buf, sizeof(buf))) > 0)
+        if (sceIoWrite(out, buf, n) != n) { rc = -1; break; }
+    if (n < 0) rc = n;
+    sceIoClose(in); sceIoClose(out);
+    return rc;
+}
 static int update_install_worker(SceSize args, void *argp) {
     (void)args; (void)argp;
+    /* v01.30: PromoteImport on ux0:/temp/game failed 0x80010002
+       (ENOENT) on hardware -- homebrew VPKs have no
+       sce_sys/package/head.bin, which the promoter requires.
+       VitaShell's real path: extract to ux0:ptmp/pkg, generate
+       head.bin, load ScePaf + promoter module, PromotePkg,
+       poll GetState/GetResult. We reuse our own installed
+       head.bin (same title/content id) instead of generating. */
+    const char *pkg = "ux0:ptmp/pkg";
     boot_log("update install start from %s", UPDATE_VPK_PATH);
-    int r = vpk_extract(UPDATE_VPK_PATH, "ux0:/temp/game");
+    upd_stage("extract VPK");
+    sceIoMkdir("ux0:ptmp", 0777);
+    int r = vpk_extract(UPDATE_VPK_PATH, pkg);
     if (r == 0) {
-        r = scePromoterUtilityInit();
-        boot_log("update install promoter init 0x%08x", r);
+        upd_stage("package head.bin");
+        char head[256];
+        snprintf(head, sizeof(head), "%s/sce_sys/package/head.bin", pkg);
+        SceIoStat st;
+        if (sceIoGetstat(head, &st) < 0) {
+            r = copy_file_simple("app0:sce_sys/package/head.bin", head);
+            boot_log("update install head.bin from app0: 0x%08x", r);
+            if (r < 0) {
+                r = copy_file_simple(
+                    "ux0:app/CCMD00001/sce_sys/package/head.bin", head);
+                boot_log("update install head.bin from ux0:app: 0x%08x", r);
+            }
+        }
+    }
+    if (r == 0) {
+        upd_stage("load promoter");
+        /* ScePaf first (VitaShell loadScePaf), then promoter util */
+        static uint32_t paf_ptr[0x100];
+        memset(paf_ptr, 0, sizeof(paf_ptr));
+        paf_ptr[1] = (uint32_t)&paf_ptr[0];
+        uint32_t paf_arg[] = { 0x400000, 0xEA60, 0x40000, 0, 0 };
+        int pr = sceSysmoduleLoadModuleInternalWithArg(
+            0x80000008, sizeof(paf_arg), paf_arg,
+            (const SceSysmoduleOpt *)paf_ptr);
+        boot_log("update install ScePaf load 0x%08x", pr);
+        r = sceSysmoduleLoadModuleInternal(
+            SCE_SYSMODULE_INTERNAL_PROMOTER_UTIL);
+        boot_log("update install promoter module load 0x%08x", r);
         if (r >= 0) {
-            ScePromoterUtilityImportParams prm;
-            memset(&prm, 0, sizeof(prm));
-            copy_str(prm.path, sizeof(prm.path), "ux0:/temp/game");
-            copy_str(prm.titleid, sizeof(prm.titleid), "CCMD00001");
-            prm.type = SCE_PKG_TYPE_VITA;
-            prm.attribute = 0;
-            r = scePromoterUtilityPromoteImport(&prm);
-            boot_log("update install PromoteImport 0x%08x", r);
+            r = scePromoterUtilityInit();
+            boot_log("update install promoter init 0x%08x", r);
+        }
+        if (r >= 0) {
+            upd_stage("promote package");
+            r = scePromoterUtilityPromotePkg(pkg, 0);
+            boot_log("update install PromotePkg 0x%08x", r);
+            if (r >= 0) {
+                int state = 1, waited = 0;
+                while (state && waited < 120000) {
+                    r = scePromoterUtilityGetState(&state);
+                    if (r < 0) break;
+                    sceKernelDelayThread(100 * 1000);
+                    waited += 100;
+                }
+                boot_log("update install promoter state=%d waited=%dms r=0x%08x",
+                         state, waited, r);
+                if (r >= 0 && !state) {
+                    int result = 0;
+                    r = scePromoterUtilityGetResult(&result);
+                    boot_log("update install promoter result=%d (0x%08x) r=0x%08x",
+                             result, result, r);
+                    if (r >= 0) r = (result == (int)0x80870005) ? 0 : result;
+                } else if (r >= 0) r = -200; /* timed out */
+            }
             scePromoterUtilityExit();
+            sceSysmoduleUnloadModuleInternal(
+                SCE_SYSMODULE_INTERNAL_PROMOTER_UTIL);
         }
     }
     if (r < 0) {
@@ -4074,8 +4142,10 @@ static void update_pump(void) {
             break;
         case UPD_RES_INSTALL_ERROR:
             if (g_upd_dialog_open) update_dialog_open(UPD_DLG_DONE);
-            set_status("Auto-install failed err %d - install %s in "
-                       "VitaShell", g_upd_err, UPDATE_VPK_PATH);
+            set_status("Auto-install failed at %s err 0x%08x - "
+                       "install %s in VitaShell",
+                       g_upd_stage[0] ? g_upd_stage : "install",
+                       g_upd_err, UPDATE_VPK_PATH);
             break;
         case UPD_RES_DL_ERROR:
             if (g_upd_dialog_open)
