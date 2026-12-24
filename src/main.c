@@ -1738,6 +1738,28 @@ static int adb_connect_once(int idx, int attempt) {
    Returns 1 = connected (socket live), 0 = IP adopted, retry full
    connect, -1 = nothing found. Probe calls throttled to 60s/device
    so the 30s home sweep cannot scan-storm; pad opens force it. */
+/* Aggressive FireOS wake probe (v01.46): 3 parallel SYNs to
+   :5555 staggered 150ms. adbd after sleep drops first SYN;
+   parallel probes nudge it awake before sig handshake. */
+static void adb_parallel_wake_probe(const char *ip) {
+    int socks[3] = {-1,-1,-1};
+    for (int i = 0; i < 3; i++) {
+        int sk = sceNetSocket("cc-adb-wake", SCE_NET_AF_INET,
+                              SCE_NET_SOCK_STREAM, SCE_NET_IPPROTO_TCP);
+        if (sk < 0) continue;
+        int one = 1;
+        sceNetSetsockopt(sk, SCE_NET_SOL_SOCKET, SCE_NET_SO_NBIO,
+                         &one, sizeof(one));
+        SceNetSockaddrIn a; fill_addr(&a, ip, ADB_PORT);
+        sceNetConnect(sk, (SceNetSockaddr *)&a, sizeof(a));
+        socks[i] = sk;
+        sceKernelDelayThread(150 * 1000);
+    }
+    sceKernelDelayThread(500 * 1000);
+    for (int i = 0; i < 3; i++)
+        if (socks[i] >= 0) sceNetSocketClose(socks[i]);
+    boot_log("adb parallel wake probe x3 -> %s:5555", ip);
+}
 static long long g_adb_rediscover_ms[MAX_DEVICES];
 static int adb_rediscover(int idx, int force) {
     Device *d = &g_devs[idx];
@@ -1751,10 +1773,10 @@ static int adb_rediscover(int idx, int force) {
     char cand[8][48]; int ncand = 0;
     boot_log("adb rediscover %s old_ip=%s scan %s.0/24:5555",
              d->name, d->ip, prefix);
-    for (int base = 1; base <= 254 && ncand < 8; base += 64) {
-        int socks[64]; char ips[64][48]; int ns = 0;
+    for (int base = 1; base <= 254 && ncand < 8; base += 128) {
+        int socks[128]; char ips[128][48]; int ns = 0;
         int eid = sceNetEpollCreate("cc-adb-scan", 0);
-        for (int i = 0; i < 64 && base + i <= 254; i++) {
+        for (int i = 0; i < 128 && base + i <= 254; i++) {
             snprintf(ips[ns], sizeof(ips[ns]), "%s.%d", prefix, base + i);
             if (!strcmp(ips[ns], g_local_ip)) continue;
             int sk = sceNetSocket("cc-adb-scan", SCE_NET_AF_INET,
@@ -1774,11 +1796,11 @@ static int adb_rediscover(int idx, int force) {
             }
             socks[ns++] = sk;
         }
-        int done[64] = {0};
+        int done[128] = {0};
         long long deadline = now_ms() + 900;
         while (now_ms() < deadline && eid >= 0) {
-            SceNetEpollEvent evs[64];
-            int n = sceNetEpollWait(eid, evs, 64, 100);
+            SceNetEpollEvent evs[128];
+            int n = sceNetEpollWait(eid, evs, 128, 100);
             for (int i = 0; i < n; i++) {
                 for (int j = 0; j < ns; j++) {
                     if (done[j] || evs[i].data.fd != socks[j]) continue;
@@ -1865,12 +1887,19 @@ static int adb_connect(int idx) {
            one 2.2s attempt settled amber prematurely. Try saved
            IP twice (3.5s TCP / 6s handshake each), then
            rediscovery self-heal, then one more saved-IP try. */
+        if (g_devs[idx].mac[0]) wol_send(g_devs[idx].mac);
+        adb_parallel_wake_probe(g_devs[idx].ip);
         if (adb_connect_once(idx, 1) == 0) return 0;
         sceKernelDelayThread(800 * 1000);
+        adb_parallel_wake_probe(g_devs[idx].ip);
         if (adb_connect_once(idx, 2) == 0) return 0;
+        if (g_devs[idx].mac[0]) wol_send(g_devs[idx].mac);
         if (adb_rediscover(idx, 0) == 1) return 0;
         sceKernelDelayThread(800 * 1000);
-        return adb_connect_once(idx, 3) == 0 ? 0 : -1;
+        adb_parallel_wake_probe(g_devs[idx].ip);
+        if (adb_connect_once(idx, 3) == 0) return 0;
+        sceKernelDelayThread(1200 * 1000);
+        return adb_connect_once(idx, 4) == 0 ? 0 : -1;
     }
     for (int attempt = 1; attempt <= 3; attempt++) {
         if (adb_connect_once(idx, attempt) == 0) return 0;
@@ -5518,9 +5547,9 @@ static void pwr_finish(int idx, int known, int on, const char *diag) {
         return;
     }
     /* retry with backoff, then amber No reply. Fire/Android
-       (ADB) gets up to 5 tries over ~15s: adbd wake latency
+       (ADB) gets up to 8 tries, Checking until verified: adbd wake latency
        made it settle No reply on home open while TV was on. */
-    int max_retries = platform_is_adb(d->platform) ? 5 : 2;
+    int max_retries = platform_is_adb(d->platform) ? 8 : 2;
     if (d->power_retries < max_retries) {
         d->power_retries++;
         d->power_next_try_ms = now_ms() +
