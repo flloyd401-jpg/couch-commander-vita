@@ -1,6 +1,6 @@
 #define _GNU_SOURCE
 /*
- * Couch Commander for PS Vita — v01.39
+ * Couch Commander for PS Vita — v01.40
  * Network universal remote: Smart TVs + smart lights over Wi-Fi.
  * (Vita has no IR blaster; this is the no-blaster half of the Android app,
  *  reusing its design, icon, colors, device model and protocol logic.)
@@ -70,9 +70,9 @@
  * (param.sfo APP_VER, "01.19" form). Numeric components are what
  * the update checker compares against the GitHub release tag, so
  * v01.20 / v1.20 / v02.00 all read as newer than 01.19. */
-#define CC_VERSION_STR "01.39"
+#define CC_VERSION_STR "01.40"
 #define CC_VERSION_MAJOR 1
-#define CC_VERSION_MINOR 39
+#define CC_VERSION_MINOR 40
 #define CC_USER_AGENT "CouchCommander-Vita/" CC_VERSION_STR
 /* GitHub repo the update checker polls (releases?per_page=2, so
  * the panel can show the latest AND previous release notes).
@@ -4199,19 +4199,26 @@ static int update_install_worker(SceSize args, void *argp) {
     if (fd >= 0) { sceIoWrite(fd, "1\n", 2); sceIoClose(fd); }
     upd_stage("launch helper");
     save_config_now();
-    int lr = sceAppMgrLaunchAppByUri(
-        0x20000, "psgm:play?titleid=" HELPER_TITLEID);
-    boot_log("helper launch rc=0x%08x - exiting for install", lr);
+    /* Fully automatic handoff (v01.40, hardware v01.38->v01.39
+       worked but Justin had to click Close at each reopen):
+       launching by URI with flags 0x20000 while this app is still
+       running makes SceShell ask to close it first. Launch by
+       name with the usual 0x60000 flags (LiveArea-off + exit-to)
+       and exit immediately, so no close prompt / LiveArea gate
+       appears. URI launch stays as fallback only. */
+    int lr = sceAppMgrLaunchAppByName(0x60000, HELPER_TITLEID, NULL);
+    boot_log("helper launch by-name rc=0x%08x - exiting", lr);
     if (lr < 0) {
-        lr = sceAppMgrLaunchAppByName(0x20000, HELPER_TITLEID, NULL);
-        boot_log("helper launch by-name rc=0x%08x", lr);
+        lr = sceAppMgrLaunchAppByUri(
+            0x20000, "psgm:play?titleid=" HELPER_TITLEID);
+        boot_log("helper launch by-uri rc=0x%08x", lr);
     }
     if (lr < 0) {
         g_upd_err = lr;
         update_finish(UPD_RES_INSTALL_ERROR);
         return sceKernelExitDeleteThread(0);
     }
-    sceKernelDelayThread(500 * 1000);
+    sceKernelDelayThread(100 * 1000);
     sceKernelExitProcess(0); /* helper installs + relaunches us */
     return sceKernelExitDeleteThread(0);
 }
@@ -4247,6 +4254,12 @@ static int update_cleanup_worker(SceSize args, void *argp) {
 static void update_cleanup_start(void) {
     SceIoStat st;
     if (sceIoGetstat(DATA_DIR "/update_result.txt", &st) < 0) return;
+    /* Just updated (v01.40): skip this launch's 40s auto-check.
+       We already know the version is current, and on hardware
+       v01.39 the app closed right after that post-update
+       auto-check. Next normal launch auto-checks as usual. */
+    g_upd_auto_done = 1;
+    boot_log("post-update boot: auto-check skipped this launch");
     SceUID thid = sceKernelCreateThread(
         "cc-upd-clean", update_cleanup_worker, 0x10000100,
         256 * 1024, 0, SCE_KERNEL_CPU_MASK_USER_ALL, NULL);
@@ -9351,7 +9364,7 @@ static void draw_update_dialog(void) {
     } else { /* UPD_DLG_DONE */
         const char *steps[] = {
             "Install now updates Couch Commander in place.",
-            "Then close and relaunch the app.",
+            "It exits, installs, and reopens itself.",
             "",
             "Your devices and settings are kept",
             "(they live in ux0:data/couchcommander).",

@@ -461,7 +461,7 @@ static int try_promote(int op, const char **stage_out) {
 }
 int main(int argc, char *argv[]) {
     (void)argc; (void)argv;
-    boot_log("updater helper boot v01.39");
+    boot_log("updater helper boot v01.40");
     vita2d_init_advanced(1024 * 1024);
     sceSysmoduleLoadModule(SCE_SYSMODULE_PGF);
     g_font = vita2d_load_default_pgf();
@@ -524,15 +524,20 @@ int main(int argc, char *argv[]) {
     write_result(r >= 0, stage, r);
     draw_msg(r >= 0 ? "Update installed - reopening..."
                     : "Update failed - reopening...");
-    sceKernelDelayThread(800 * 1000);
-    int lr = sceAppMgrLaunchAppByUri(
-        0x20000, "psgm:play?titleid=CCMD00001");
-    boot_log("updater relaunch main rc=0x%08x", lr);
+    /* Fully automatic reopen (v01.40): launch by name with the
+       usual 0x60000 flags (LiveArea-off + exit-to) and exit
+       immediately. URI launch at 0x20000 while the helper was
+       still running made SceShell ask Justin to click Close
+       before Couch Commander would reopen (hardware v01.39). */
+    sceKernelDelayThread(300 * 1000);
+    int lr = sceAppMgrLaunchAppByName(0x60000, "CCMD00001", NULL);
+    boot_log("updater relaunch main by-name rc=0x%08x", lr);
     if (lr < 0) {
-        lr = sceAppMgrLaunchAppByName(0x20000, "CCMD00001", NULL);
-        boot_log("updater relaunch main by-name rc=0x%08x", lr);
+        lr = sceAppMgrLaunchAppByUri(
+            0x20000, "psgm:play?titleid=CCMD00001");
+        boot_log("updater relaunch main by-uri rc=0x%08x", lr);
     }
-    sceKernelDelayThread(500 * 1000);
+    sceKernelDelayThread(100 * 1000);
     sceKernelExitProcess(0);
     return 0;
 }
