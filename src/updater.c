@@ -598,7 +598,7 @@ int main(int argc, char *argv[]) {
        as the helper bubble, app0: is our own dir instead. */
     int from_main = argc > 1 && argv[1] &&
                     !strcmp(argv[1], "from-main");
-    boot_log("updater helper boot v01.56 argc=%d argv1=%s", argc,
+    boot_log("updater helper boot v01.57 argc=%d argv1=%s", argc,
              argc > 1 && argv[1] ? argv[1] : "(none)");
     vita2d_init_advanced(1024 * 1024);
     sceSysmoduleLoadModule(SCE_SYSMODULE_PGF);
