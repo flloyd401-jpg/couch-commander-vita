@@ -27,6 +27,18 @@
  * humidifiers / A1 dehumidifiers: power, status, humidity, fan.
  * Token/key + email persist in config.txt; state is only ever
  * what the appliance itself replies.
+ * v01.75: Midea 40002 "user token not exist" recovery. SmartHome
+ * is single-session: our login kicks the phone app, and if it
+ * re-logins before device list / getToken, our accessToken dies
+ * (Android v7.50 hardware, Dec 24, 2026; credentials were fine).
+ * Post-login 40002 now re-logins fresh (new loginId + login,
+ * password only in the caller's wiped-after buffer) and retries,
+ * 3 total attempts, short backoff; list + getToken run
+ * immediately after login with nothing in between. Final 40002
+ * message is honest + stage-labeled (session replaced, one
+ * sign-in at a time, leave SmartHome app closed/alone), never
+ * email/password blame. masUrl query params are preserved with
+ * alias set/replaced as the last param (v01.74 stripped them).
  * identity, signature-first AUTH -- see README Insignia lessons),
  * Govee LAN + cloud (API key in Settings: dynamic/DIY scenes,
  * segmented color), WiZ, Philips Hue, Yeelight, Nanoleaf, LIFX.
@@ -92,9 +104,9 @@
  * (param.sfo APP_VER, "01.19" form). Numeric components are what
  * the update checker compares against the GitHub release tag, so
  * v01.20 / v1.20 / v02.00 all read as newer than 01.19. */
-#define CC_VERSION_STR "01.74"
+#define CC_VERSION_STR "01.75"
 #define CC_VERSION_MAJOR 1
-#define CC_VERSION_MINOR 74
+#define CC_VERSION_MINOR 75
 #define CC_USER_AGENT "CouchCommander-Vita/" CC_VERSION_STR
 /* GitHub repo the update checker polls (releases?per_page=2, so
  * the panel can show the latest AND previous release notes).
@@ -9136,7 +9148,8 @@ done:
 }
 
 
-/* ---- Midea MSmartHome sign-in + local control (v01.74) ----
+/* ---- Midea MSmartHome sign-in + local control (v01.74,
+ * 40002 session recovery v01.75) ----
  * Justin Dec 24, 2026: the humidifier is in Google Home, so use
  * "whatever API token whatever app would need to use the sign in
  * to it to be able to utilize local LAN connection". That app is
@@ -9160,6 +9173,8 @@ done:
     "https://mp-prod.appsmb.com/mas/v5/app/proxy?alias="
 static char g_midea_base[256] = MIDEA_CLOUD_BASE;
 static char g_midea_err[192] = "";
+static int g_midea_last_code = 0; /* last cloud code (40002 check) */
+static char g_midea_fail_stage[24] = ""; /* stage of a 40002 */
 static struct {
     char uid[64], access[256];
     char aes_key[32], aes_iv[32]; /* SN decrypt, ascii */
@@ -9290,9 +9305,23 @@ static int midea_resp_code(const char *resp, char *msg, int cap) {
             copy_str(msg, cap, clean);
         }
     }
-    if (!midea_json_scalar(resp, "code", code_s, sizeof(code_s)))
+    if (!midea_json_scalar(resp, "code", code_s, sizeof(code_s))) {
+        g_midea_last_code = -999;
         return -999;
-    return atoi(code_s);
+    }
+    g_midea_last_code = atoi(code_s);
+    return g_midea_last_code;
+}
+/* 40002 "user token not exist" after a good login means the
+   single SmartHome session was replaced (phone app re-login),
+   NOT bad credentials. Say that, with the stage that hit it.
+   The cloud msg is deliberately not echoed. */
+static void midea_40002_err(const char *stage) {
+    copy_str(g_midea_fail_stage, sizeof(g_midea_fail_stage), stage);
+    snprintf(g_midea_err, sizeof(g_midea_err),
+             "MSmartHome session replaced at %s (40002) - one "
+             "sign-in at a time: leave SmartHome app closed/"
+             "alone, then retry", stage);
 }
 static void midea_stamp(char *out, int cap) {
     time_t t = time(NULL);
@@ -9346,6 +9375,7 @@ static int midea_cloud_post(const char *endpoint, const char *json,
                             int *http_out) {
     if (http_out) *http_out = 0;
     g_midea_resp[0] = 0;
+    g_midea_last_code = 0;
     if (govee_cloud_init() < 0) {
         snprintf(g_midea_err, sizeof(g_midea_err),
                  "Vita HTTPS stack failed err 0x%08x",
@@ -9475,6 +9505,56 @@ static int midea_cloud_post(const char *endpoint, const char *json,
     sceHttpDeleteTemplate(tmpl);
     return total;
 }
+/* masUrl -> cloud base. Reference (midea-local) keeps masUrl
+   as-is and sets the alias query param; our POST appends the
+   endpoint to the base, so alias must be the last param with an
+   empty value. Preserve other query params (v01.74 stripped the
+   whole query), drop a stale alias wherever it sat, reject
+   anything that is not a clean bounded https URL. 1 if set. */
+static int midea_set_base_from_mas(const char *mas) {
+    static char buf[256], kept[192];
+    if (strncmp(mas, "https://", 8) != 0 ||
+        strlen(mas) >= sizeof(buf))
+        return 0;
+    copy_str(buf, sizeof(buf), mas);
+    for (char *p = buf; *p; p++) {
+        unsigned char c = (unsigned char)*p;
+        if (c == '#') { *p = 0; break; }
+        if (c <= ' ' || c >= 0x7f || c == '"' || c == '<' ||
+            c == '>' || c == '\\')
+            return 0;
+    }
+    char *q = strchr(buf, '?');
+    kept[0] = 0;
+    if (q) {
+        *q = 0;
+        char *p = q + 1;
+        while (*p) {
+            char *amp = strchr(p, '&');
+            int plen = amp ? (int)(amp - p) : (int)strlen(p);
+            int is_alias = (plen == 5 &&
+                            !strncmp(p, "alias", 5)) ||
+                           (plen >= 6 &&
+                            !strncmp(p, "alias=", 6));
+            if (plen > 0 && !is_alias) {
+                int klen = (int)strlen(kept);
+                if (klen + plen + 2 >= (int)sizeof(kept))
+                    return 0;
+                if (klen) kept[klen++] = '&';
+                memcpy(kept + klen, p, plen);
+                kept[klen + plen] = 0;
+            }
+            if (!amp) break;
+            p = amp + 1;
+        }
+    }
+    if ((int)strlen(buf) + (int)strlen(kept) + 10 >=
+        (int)sizeof(g_midea_base))
+        return 0;
+    snprintf(g_midea_base, sizeof(g_midea_base), "%s?%s%salias=",
+             buf, kept, kept[0] ? "&" : "");
+    return 1;
+}
 /* Best-effort regional reroute; failure keeps the default base. */
 static void midea_reroute(const char *account) {
     copy_str(g_midea_base, sizeof(g_midea_base), MIDEA_CLOUD_BASE);
@@ -9517,15 +9597,10 @@ static void midea_reroute(const char *account) {
         if (n < 0 || http >= 400) continue;
         char msg[96];
         int code = midea_resp_code(g_midea_resp, msg, sizeof(msg));
-        char mas[256] = "";
+        char mas[320] = "";
         if (code == 0 &&
             json_str(g_midea_resp, "masUrl", mas, sizeof(mas)) &&
-            !strncmp(mas, "https://", 8) && !strchr(mas, ' ') &&
-            !strchr(mas, '"')) {
-            char *q = strchr(mas, '?');
-            if (q) *q = 0;
-            snprintf(g_midea_base, sizeof(g_midea_base),
-                     "%s?alias=", mas);
+            midea_set_base_from_mas(mas)) {
             boot_log("midea reroute attempt=%d ok", attempt);
             return;
         }
@@ -9534,11 +9609,16 @@ static void midea_reroute(const char *account) {
     }
 }
 /* Sign in to SmartHome. 0 ok (session set), -1 with g_midea_err.
-   The password only feeds the login hashes below. */
-static int midea_login(const char *account, const char *password) {
+   The password only feeds the login hashes below. reroute=0 on
+   40002 recovery attempts: the base that just logged in is
+   proven, and skipping reroute speeds the fresh login. */
+static int midea_login(const char *account, const char *password,
+                       int reroute) {
     memset(&g_msess, 0, sizeof(g_msess));
     g_midea_err[0] = 0;
-    midea_reroute(account);
+    g_midea_last_code = 0;
+    g_midea_fail_stage[0] = 0;
+    if (reroute) midea_reroute(account);
     char esc[256], extra[384];
     json_esc(account, esc, sizeof(esc));
     snprintf(extra, sizeof(extra), ",\"loginAccount\":\"%s\"", esc);
@@ -9553,7 +9633,8 @@ static int midea_login(const char *account, const char *password) {
     if (http >= 400 || code != 0 ||
         !midea_json_scalar(g_midea_resp, "loginId", login_id,
                            sizeof(login_id))) {
-        snprintf(g_midea_err, sizeof(g_midea_err),
+        if (code == 40002) midea_40002_err("sign-in");
+        else snprintf(g_midea_err, sizeof(g_midea_err),
                  "MSmartHome sign-in failed (code %d%s%s) - "
                  "check email/password", code,
                  msg[0] ? ": " : "", msg);
@@ -9611,7 +9692,8 @@ static int midea_login(const char *account, const char *password) {
              sizeof(random_data));
     if (http >= 400 || code != 0 || !g_msess.uid[0] ||
         !g_msess.access[0]) {
-        snprintf(g_midea_err, sizeof(g_midea_err),
+        if (code == 40002) midea_40002_err("sign-in");
+        else snprintf(g_midea_err, sizeof(g_midea_err),
                  "MSmartHome sign-in failed (code %d%s%s) - "
                  "check email/password", code,
                  msg[0] ? ": " : "", msg);
@@ -9662,7 +9744,8 @@ static int midea_list_appliances(const char *account) {
     char msg[128];
     int code = midea_resp_code(g_midea_resp, msg, sizeof(msg));
     if (http >= 400 || code != 0) {
-        snprintf(g_midea_err, sizeof(g_midea_err),
+        if (code == 40002) midea_40002_err("device list");
+        else snprintf(g_midea_err, sizeof(g_midea_err),
                  "MSmartHome device list failed (code %d%s%s)",
                  code, msg[0] ? ": " : "", msg);
         boot_log("midea list failed code=%d http=%d", code, http);
@@ -9737,7 +9820,9 @@ static int midea_get_token(const char *account, const char *code_s,
             continue;
         }
         if (http >= 400 || code != 0) {
-            if (code == 3201)
+            if (code == 40002)
+                midea_40002_err("token fetch");
+            else if (code == 3201)
                 snprintf(g_midea_err, sizeof(g_midea_err),
                     "MSmartHome says no permission (3201) - the "
                     "account must own it in the SmartHome app; "
@@ -10347,12 +10432,17 @@ static int midea_link_card(int idx, const char *account) {
             for (int method = 1; method <= 2; method++) {
                 char udpid[33], token[160], key[80];
                 midea_udpid(d->devid, method, udpid);
+                /* No draw/delay here: getToken must follow the
+                   login as fast as possible (40002 race). */
                 set_status("Fetching Midea token (%d/%d)...",
                            t + 1, tries);
-                draw_screen();
                 if (midea_get_token(account, codes[c], udpid,
                                     token, sizeof(token),
                                     key, sizeof(key)) < 0) {
+                    /* 40002: session is dead. Stop burning
+                       candidates on it; the caller re-logins
+                       fresh and retries the whole link. */
+                    if (g_midea_last_code == 40002) return -1;
                     copy_str(last_err, sizeof(last_err),
                              g_midea_err);
                     continue;
@@ -10391,38 +10481,86 @@ static void midea_signin_do(const char *email, const char *password,
         set_status("Enter the MSmartHome email and password");
         return;
     }
-    set_status("Signing in to MSmartHome...");
-    draw_screen();
-    if (midea_login(account, password) < 0) {
-        set_status("%s", g_midea_err);
-        return;
-    }
-    copy_str(g_midea_email, sizeof(g_midea_email), account);
-    save_config();
-    if (idx >= 0 && idx < g_ngh &&
-        (g_gh[idx].mtype == 0xFD || g_gh[idx].mtype == 0xA1)) {
-        set_status("Signed in - linking %s...", g_gh[idx].name);
-        draw_screen();
-        if (midea_link_card(idx, account) == 0)
-            set_status("MSmartHome linked - %s",
-                       g_gh[idx].status);
-        else
+    int card = idx >= 0 && idx < g_ngh &&
+               (g_gh[idx].mtype == 0xFD || g_gh[idx].mtype == 0xA1);
+    /* SmartHome is single-session (Android v7.50 hardware,
+       Dec 24, 2026: our login kicked the phone app, its
+       re-login then invalidated our accessToken -> 40002
+       "user token not exist" at device list / token fetch;
+       credentials were fine). Recover transparently: fresh
+       loginId + login, then retry the failed stage, 3 total
+       attempts, short backoff. The password stays only in the
+       caller's buffer for this call (wiped right after); it is
+       never copied to storage or logged. List + getToken run
+       immediately after each login -- no config save, draw or
+       delay in between -- to shrink the race window. */
+    for (int attempt = 0; attempt < 3; attempt++) {
+        if (attempt > 0) {
+            boot_log("midea 40002 at %s, re-login attempt %d/3",
+                     g_midea_fail_stage[0] ? g_midea_fail_stage
+                                           : "cloud",
+                     attempt + 1);
+            set_status("SmartHome session replaced - signing "
+                       "in again (%d/3); leave SmartHome app "
+                       "closed", attempt + 1);
+            draw_screen();
+            sceKernelDelayThread(attempt * 400 * 1000);
+        } else {
+            set_status("Signing in to MSmartHome...");
+            draw_screen();
+        }
+        if (midea_login(account, password, attempt == 0) < 0) {
+            if (g_midea_last_code == 40002 && attempt < 2)
+                continue;
             set_status("%s", g_midea_err);
-        return;
-    }
-    int napps = midea_list_appliances(account);
-    int nhum = 0;
-    if (napps > 0)
+            return;
+        }
+        copy_str(g_midea_email, sizeof(g_midea_email), account);
+        if (card) {
+            if (midea_link_card(idx, account) == 0) {
+                save_config();
+                set_status("MSmartHome linked - %s",
+                           g_gh[idx].status);
+                return;
+            }
+            if (g_midea_last_code == 40002 && attempt < 2)
+                continue;
+            save_config();
+            set_status("%s", g_midea_err);
+            return;
+        }
+        int napps = midea_list_appliances(account);
+        if (napps < 0 && g_midea_last_code == 40002 &&
+            attempt < 2)
+            continue;
+        save_config();
+        if (napps < 0) {
+            set_status("%s", g_midea_err);
+            return;
+        }
+        int nhum = 0;
         for (int i = 0; i < napps; i++)
             if (g_midea_apps[i].type == 0xFD ||
                 g_midea_apps[i].type == 0xA1)
                 nhum++;
-    if (nhum > 0)
-        set_status("Signed in (%d humidifier/dehumidifier on "
-                   "account) - Scan, then tap Power to link", nhum);
-    else
-        set_status("Signed in - Scan to find the humidifier on "
-                   "LAN, then tap Power to link");
+        if (nhum > 0)
+            set_status("Signed in (%d humidifier/dehumidifier on "
+                       "account) - Scan, then tap Power to link",
+                       nhum);
+        else
+            set_status("Signed in - Scan to find the humidifier "
+                       "on LAN, then tap Power to link");
+        return;
+    }
+    /* All 3 attempts hit 40002: plain, stage-labeled, and no
+       email/password blame. */
+    snprintf(g_midea_err, sizeof(g_midea_err),
+             "MSmartHome session replaced at %s (40002) after "
+             "3 tries - one sign-in at a time: leave SmartHome "
+             "app closed/alone, then retry",
+             g_midea_fail_stage[0] ? g_midea_fail_stage : "cloud");
+    save_config();
+    set_status("%s", g_midea_err);
 }
 static void midea_sign_out(void) {
     g_midea_email[0] = 0;
