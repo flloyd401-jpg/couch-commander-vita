@@ -5,7 +5,7 @@ The Vita has no IR blaster, so this controls **Smart TVs and smart lights
 over Wi-Fi** — same design, couch-buddy icon, colors, device model and
 protocol logic as the Android app. Native 960×544 layout.
 
-Title ID: `CCMD00001` · Version 01.24 · Config: `ux0:data/couchcommander/config.txt`
+Title ID: `CCMD00001` · Version 01.25 · Config: `ux0:data/couchcommander/config.txt`
 
 ## Install
 
@@ -21,6 +21,12 @@ Works on Vita 1000 (OLED) and 2000 (LCD) / PSTV. Default theme is OLED
 true black; switch to **LCD dark** in Settings on a 2000, or Light.
 
 ## What works in v1
+
+**IR <-> network fallback (v01.25)** — Android v7.14 falls back
+across transports both ways on linked TVs. The Vita has no IR
+blaster, so there is no IR path to fall back to or from here:
+commands are network-only, and a network failure is reported in
+the status line / Power diagnostics instead of blasting IR.
 
 **Roku wake keeps your input (v01.24)** — wake is Home + PowerOn
 only, never a launch/input switch, matching Android v7.13 (which

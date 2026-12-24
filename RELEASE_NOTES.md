@@ -1,6 +1,8 @@
-# Couch Commander Vita v01.24
+# Couch Commander Vita v01.25
 
 The network half of Couch Commander as PS Vita homebrew: Smart TVs (Roku, LG webOS, Samsung, Fire TV, Android/Google TV via ADB) and 7 smart-light brands over Wi-Fi, Govee cloud scenes + API key, 14 animated segment themes (Cross play, Circle back keeps playing, Triangle stop/freeze), rooms, OLED/LCD/light themes, animations, system keyboard, peeking-buddy LiveArea, power-state fetch, D-pad power focus. Vita 1000/2000/PSTV, native 960x544. No IR (Vita has no blaster).
+
+New in 01.25: parity note for Android v7.14's IR <-> network command fallback. The Vita has no IR blaster, so no IR fallback is possible on this platform -- commands stay network-only and failures are reported in the status line / Settings > Power diagnostics. No behavior change beyond the version bump.
 
 New in 01.24: Roku wake matches Android v7.13 -- Home + PowerOn only, never a launch/input switch, so waking a Roku TV over the network no longer jumps it to HDMI 1. (Vita never sent launch/tvinput.hdmi1; the redundant second Home keypress is dropped.) Wake confirmation remains the power probe: power-mode=PowerOn plus /query/active-app reporting a real non-screensaver app.
 
