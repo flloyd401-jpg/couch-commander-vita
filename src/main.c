@@ -1,6 +1,6 @@
 #define _GNU_SOURCE
 /*
- * Couch Commander for PS Vita — v01.43
+ * Couch Commander for PS Vita — v01.44
  * Network universal remote: Smart TVs + smart lights over Wi-Fi.
  * (Vita has no IR blaster; this is the no-blaster half of the Android app,
  *  reusing its design, icon, colors, device model and protocol logic.)
@@ -70,9 +70,9 @@
  * (param.sfo APP_VER, "01.19" form). Numeric components are what
  * the update checker compares against the GitHub release tag, so
  * v01.20 / v1.20 / v02.00 all read as newer than 01.19. */
-#define CC_VERSION_STR "01.43"
+#define CC_VERSION_STR "01.44"
 #define CC_VERSION_MAJOR 1
-#define CC_VERSION_MINOR 43
+#define CC_VERSION_MINOR 44
 #define CC_USER_AGENT "CouchCommander-Vita/" CC_VERSION_STR
 /* GitHub repo the update checker polls (releases?per_page=2, so
  * the panel can show the latest AND previous release notes).
@@ -245,6 +245,30 @@ static void copy_str(char *dst, int cap, const char *src) {
     if (!src) src = "";
     snprintf(dst, cap, "%s", src);
 }
+/* Decode XML/HTML entities in device names (Roku reports e.g.
+   &quot;Bedroom&quot; TV). Handles named + numeric, in place. */
+static void xml_entity_decode(char *s) {
+    char *r = s, *w = s;
+    while (*r) {
+        if (*r == '&') {
+            const char *semi = strchr(r, ';');
+            if (semi && semi - r <= 10) {
+                char ent[12]; int n = (int)(semi - r - 1);
+                memcpy(ent, r + 1, n); ent[n] = 0;
+                int c = -1;
+                if (!strcmp(ent, "quot")) c = '"';
+                else if (!strcmp(ent, "amp")) c = '&';
+                else if (!strcmp(ent, "apos")) c = '\'';
+                else if (!strcmp(ent, "lt")) c = '<';
+                else if (!strcmp(ent, "gt")) c = '>';
+                else if (ent[0] == '#') c = atoi(ent + 1);
+                if (c > 0 && c < 128) { *w++ = (char)c; r = (char *)semi + 1; continue; }
+            }
+        }
+        *w++ = *r++;
+    }
+    *w = 0;
+}
 /* sscanf("%N[...]") replacement for the six discovery field scans:
    mode 0 = [0-9.] (Yeelight IP), 1 = to end of line after blanks
    (Yeelight headers), 2 = to '<' (Roku XML names). Dropping the
@@ -260,6 +284,7 @@ static void scan_field(char *dst, int cap, const char *src, int mode) {
         dst[i] = src[i]; i++;
     }
     dst[i] = 0;
+    if (mode == 2) xml_entity_decode(dst);
 }
 /* extract "key":"value" from JSON-ish text; returns 1 if found */
 static int json_str(const char *json, const char *key, char *out, int cap) {
@@ -6647,6 +6672,7 @@ static void mdns_handle(int want_platform, const unsigned char *buf, int len,
     }
 }
 static void draw_scanning(const char *label, float frac, int found);
+static int scan_cancel_poll(void); /* fwd: defined with subnet scan */
 /* Short nonblocking HTTP identity probe (Android httpProbe timeouts). */
 static int http_probe_nb(const char *ip, int port, const char *path,
                          char *buf, int cap, int timeout_ms) {
@@ -6672,7 +6698,7 @@ static int http_probe_nb(const char *ip, int port, const char *path,
         ev.data.fd = s;
         sceNetEpollControl(eid, SCE_NET_EPOLL_CTL_ADD, s, &ev);
     }
-    while (cr < 0 && now_ms() < deadline) {
+    while (cr < 0 && now_ms() < deadline && !scan_cancel_poll()) {
         if (eid >= 0) {
             SceNetEpollEvent ev;
             if (sceNetEpollWait(eid, &ev, 1, 50) > 0) break;
@@ -6691,7 +6717,7 @@ static int http_probe_nb(const char *ip, int port, const char *path,
     char req[512];
     int rn = snprintf(req, sizeof(req), "GET %s HTTP/1.0\r\nHost: %s\r\n\r\n", path, ip);
     int sent = 0, total = 0;
-    while (now_ms() < deadline && total < cap - 1) {
+    while (now_ms() < deadline && total < cap - 1 && !scan_cancel_poll()) {
         if (sent < rn) {
             int r = sceNetSend(s, req + sent, rn - sent, SCE_NET_MSG_DONTWAIT);
             if (r > 0) sent += r;
@@ -6710,6 +6736,102 @@ static int http_probe_nb(const char *ip, int port, const char *path,
     sceNetSocketClose(s);
     return total;
 }
+/* Discovery cancel: Circle OR front touch tap, polled in every
+   phase (UDP window, subnet batches, name enrichment). Edge-based
+   so the press that opened discovery cannot cancel it. v01.44:
+   enrichment previously never polled, so with 32 false finds the
+   search appeared to ignore Circle for ~30s. */
+static int g_scan_cancelled = 0, g_scan_circle_was = 0, g_scan_touch_was = 0;
+static void scan_cancel_reset(void) {
+    SceCtrlData pad; memset(&pad, 0, sizeof(pad));
+    sceCtrlPeekBufferPositive(0, &pad, 1);
+    SceTouchData t; memset(&t, 0, sizeof(t));
+    sceTouchPeek(SCE_TOUCH_PORT_FRONT, &t, 1);
+    g_scan_circle_was = (pad.buttons & SCE_CTRL_CIRCLE) != 0;
+    g_scan_touch_was = t.reportNum > 0;
+    g_scan_cancelled = 0;
+}
+static int scan_cancel_poll(void) {
+    if (g_scan_cancelled) return 1;
+    SceCtrlData pad; memset(&pad, 0, sizeof(pad));
+    sceCtrlPeekBufferPositive(0, &pad, 1);
+    SceTouchData t; memset(&t, 0, sizeof(t));
+    sceTouchPeek(SCE_TOUCH_PORT_FRONT, &t, 1);
+    int c = (pad.buttons & SCE_CTRL_CIRCLE) != 0;
+    int td = t.reportNum > 0;
+    if ((c && !g_scan_circle_was) || (td && !g_scan_touch_was))
+        g_scan_cancelled = 1;
+    g_scan_circle_was = c; g_scan_touch_was = td;
+    return g_scan_cancelled;
+}
+/* ADB identity verify for subnet candidates: send CNXN banner and
+   require an AUTH or CNXN packet back. We never answer AUTH (no
+   signature, no public key), so no Allow prompt can appear on an
+   unknown TV; disconnecting after the header is harmless. */
+static int adb_identity_verify(const char *ip) {
+    int s = sceNetSocket("cc-adbid", SCE_NET_AF_INET, SCE_NET_SOCK_STREAM, SCE_NET_IPPROTO_TCP);
+    if (s < 0) return 0;
+    int one = 1;
+    sceNetSetsockopt(s, SCE_NET_SOL_SOCKET, SCE_NET_SO_NBIO, &one, sizeof(one));
+    SceNetSockaddrIn a;
+    if (fill_addr(&a, ip, ADB_PORT) < 0) { sceNetSocketClose(s); return 0; }
+    sceNetConnect(s, (SceNetSockaddr *)&a, sizeof(a));
+    int eid = sceNetEpollCreate("cc-adbid", 0);
+    if (eid >= 0) {
+        SceNetEpollEvent ev; memset(&ev, 0, sizeof(ev));
+        ev.events = SCE_NET_EPOLLOUT | SCE_NET_EPOLLIN | SCE_NET_EPOLLERR | SCE_NET_EPOLLHUP;
+        ev.data.fd = s;
+        sceNetEpollControl(eid, SCE_NET_EPOLL_CTL_ADD, s, &ev);
+    }
+    long long deadline = now_ms() + 900;
+    int connected = 0;
+    while (now_ms() < deadline && !scan_cancel_poll()) {
+        if (eid >= 0) { SceNetEpollEvent ev; sceNetEpollWait(eid, &ev, 1, 50); }
+        else sceKernelDelayThread(10 * 1000);
+        int err = 0; unsigned int el = sizeof(err);
+        if (sceNetGetsockopt(s, SCE_NET_SOL_SOCKET, SCE_NET_SO_ERROR, &err, &el) >= 0) {
+            if (err) break;
+            /* Writable + no error alone is not proof (pending connects
+               report err=0 on Vita); require peer name. */
+            SceNetSockaddrIn peer; unsigned int pl = sizeof(peer);
+            if (sceNetGetpeername(s, (SceNetSockaddr *)&peer, &pl) >= 0) { connected = 1; break; }
+        }
+    }
+    int ok = 0;
+    if (connected) {
+        static const char banner[] = "host::couchcommander-discovery";
+        unsigned char pkt[24 + sizeof(banner)];
+        unsigned int sum = 0;
+        for (size_t i = 0; i < sizeof(banner); i++) sum += (unsigned char)banner[i];
+        put_le32(pkt, ADB_CMD_CNXN); put_le32(pkt + 4, 0x01000000u);
+        put_le32(pkt + 8, 4096); put_le32(pkt + 12, sizeof(banner));
+        put_le32(pkt + 16, sum); put_le32(pkt + 20, ADB_CMD_CNXN ^ 0xFFFFFFFFu);
+        memcpy(pkt + 24, banner, sizeof(banner));
+        int sent = 0, total = (int)sizeof(pkt);
+        while (sent < total && now_ms() < deadline) {
+            int r = sceNetSend(s, pkt + sent, total - sent, SCE_NET_MSG_DONTWAIT);
+            if (r > 0) sent += r;
+            else sceKernelDelayThread(10 * 1000);
+        }
+        unsigned char hdr[24]; int got = 0;
+        while (sent == total && got < 24 && now_ms() < deadline && !scan_cancel_poll()) {
+            int r = sceNetRecv(s, hdr + got, 24 - got, SCE_NET_MSG_DONTWAIT);
+            if (r > 0) { got += r; continue; }
+            if (r == 0) break;
+            if (eid >= 0) { SceNetEpollEvent ev; sceNetEpollWait(eid, &ev, 1, 50); }
+            else sceKernelDelayThread(10 * 1000);
+        }
+        if (got == 24) {
+            unsigned int cmd = get_le32(hdr);
+            ok = (cmd == ADB_CMD_AUTH || cmd == ADB_CMD_CNXN) &&
+                 get_le32(hdr + 20) == (cmd ^ 0xFFFFFFFFu);
+        }
+    }
+    if (eid >= 0) sceNetEpollDestroy(eid);
+    sceNetSocketClose(s);
+    boot_log("discovery adb identity %s -> %s", ip, ok ? "verified" : "rejected");
+    return ok;
+}
 /* Android discoverSubnet() fallback, Vita-sized: batches of nonblocking
    TCP connects (250ms, as Android portOpen) to the preferred TV port,
    then the same HTTP identity probes. Only runs if UDP found nothing,
@@ -6724,11 +6846,8 @@ static int subnet_scan_tv(int platform, int *cancelled) {
                platform == PL_SAMSUNG ? 8001 :
                platform_is_adb(platform) ? ADB_PORT : 3000;
     boot_log("discovery subnet scan %s.0/24 port=%d", prefix, port);
-    SceCtrlData pad0; memset(&pad0, 0, sizeof(pad0));
-    sceCtrlPeekBufferPositive(0, &pad0, 1);
-    int circle_was_down = (pad0.buttons & SCE_CTRL_CIRCLE) != 0;
     for (int base = 1; base <= 254 && !*cancelled; base += 32) {
-        int socks[32]; char ips[32][48]; int ns = 0;
+        int socks[32]; char ips[32][48]; int ns = 0; int completed[32] = {0};
         int eid = sceNetEpollCreate("cc-subnet", 0);
         for (int i = 0; i < 32 && base + i <= 254; i++) {
             snprintf(ips[ns], sizeof(ips[ns]), "%s.%d", prefix, base + i);
@@ -6750,25 +6869,33 @@ static int subnet_scan_tv(int platform, int *cancelled) {
         }
         long long deadline = now_ms() + 250;
         while (now_ms() < deadline) {
-            SceCtrlData pad; memset(&pad, 0, sizeof(pad));
-            sceCtrlPeekBufferPositive(0, &pad, 1);
-            int down = (pad.buttons & SCE_CTRL_CIRCLE) != 0;
-            if (down && !circle_was_down) { *cancelled = 1; break; }
-            circle_was_down = down;
+            if (scan_cancel_poll()) { *cancelled = 1; break; }
             char label[96];
             snprintf(label, sizeof(label), "Checking TV ports on %s.0/24...", prefix);
             theme_anim_pump();
             draw_scanning(label, (base - 1) / 254.0f, g_nfound);
             if (eid >= 0) {
                 SceNetEpollEvent evs[32];
-                sceNetEpollWait(eid, evs, 32, 50);
+                int nev = sceNetEpollWait(eid, evs, 32, 50);
+                for (int e = 0; e < nev; e++)
+                    for (int i = 0; i < ns; i++)
+                        if (evs[e].data.fd == socks[i] &&
+                            (evs[e].events & (SCE_NET_EPOLLOUT | SCE_NET_EPOLLERR | SCE_NET_EPOLLHUP)))
+                            completed[i] = 1;
             } else sceKernelDelayThread(20 * 1000);
         }
         for (int i = 0; i < ns; i++) {
             int err = 1; unsigned int elen = sizeof(err);
             sceNetGetsockopt(socks[i], SCE_NET_SOL_SOCKET, SCE_NET_SO_ERROR, &err, &elen);
+            /* v01.44 false positives: pending nonblocking connects
+               report SO_ERROR=0 on Vita, so every IP in the first
+               batch counted as found (32 Fire TVs 192.168.1.1-4...).
+               Require epoll completion AND a peer name. */
+            SceNetSockaddrIn peer; unsigned int plen = sizeof(peer);
+            int has_peer = sceNetGetpeername(socks[i], (SceNetSockaddr *)&peer, &plen) >= 0;
             sceNetSocketClose(socks[i]);
-            if (*cancelled || err != 0) continue;
+            if (scan_cancel_poll()) *cancelled = 1;
+            if (*cancelled || err != 0 || !completed[i] || !has_peer) continue;
             char body[8192];
             if (platform == PL_ROKU) {
                 int n = http_probe_nb(ips[i], 8060, "/query/device-info",
@@ -6801,14 +6928,14 @@ static int subnet_scan_tv(int platform, int *cancelled) {
                     boot_log("discovery subnet hit %s %s", ips[i], label);
                 }
             } else if (platform_is_adb(platform)) {
-                /* Open 5555 = Fire/Android with ADB debugging on.
-                   No identity probe: connecting would start AUTH and
-                   could pop the Allow prompt during a mere scan.
-                   Platform is a guess -- prefer what the user picked. */
+                /* Open 5555 alone is not a TV. Verify ADB identity
+                   (CNXN banner -> AUTH/CNXN reply; never answer AUTH,
+                   so no Allow prompt) before counting it. */
+                if (!adb_identity_verify(ips[i])) continue;
                 const char *label = platform == PL_FIRE
                     ? "Fire TV (ADB)" : "Android / Fire TV (ADB)";
                 found_merge_tv(label, ips[i], platform);
-                boot_log("discovery subnet hit %s %s", ips[i], label);
+                boot_log("discovery subnet hit %s %s (adb verified)", ips[i], label);
             } else if (platform == PL_LG) {
                 int n = http_probe_nb(ips[i], 3000, "/", body, sizeof(body), 700);
                 char low[8192]; snprintf(low, sizeof(low), "%s", body);
@@ -6840,6 +6967,7 @@ static int xml_tag_text(const char *body, const char *tag, char *out, int cap) {
     out[i] = 0;
     while (i > 0 && (out[i-1] == ' ' || out[i-1] == '\r' || out[i-1] == '\n'))
         out[--i] = 0;
+    xml_entity_decode(out);
     return out[0] != 0;
 }
 static void found_set_name(Found *f, const char *name, const char *detail) {
@@ -6919,7 +7047,7 @@ static void found_enrich_one(Found *f) {
     }
     boot_log("discovery enrich %s -> '%s' detail='%s'", f->ip, f->name, f->detail);
 }
-static void found_enrich_and_filter(int want_platform) {
+static void found_enrich_and_filter(int want_platform, int *cancelled) {
     int any_govee = 0;
     for (int i = 0; i < g_nfound; i++)
         if (g_found[i].platform == PL_GOVEE) any_govee = 1;
@@ -6947,8 +7075,10 @@ static void found_enrich_and_filter(int want_platform) {
         }
     }
     for (int i = 0; i < g_nfound; i++) {
+        if (scan_cancel_poll()) { *cancelled = 1; break; }
         draw_scanning("Getting device names...", (float)(i + 1) / (float)g_nfound, g_nfound);
         found_enrich_one(&g_found[i]);
+        if (scan_cancel_poll()) { *cancelled = 1; break; }
     }
     int w = 0;
     for (int i = 0; i < g_nfound; i++) {
@@ -7009,9 +7139,7 @@ static int discover(int platform) {
     int sends = 0;
     long long next_send = start;
     int cancelled = 0, replies = 0;
-    SceCtrlData pad0; memset(&pad0, 0, sizeof(pad0));
-    sceCtrlPeekBufferPositive(0, &pad0, 1);
-    int circle_was_down = (pad0.buttons & SCE_CTRL_CIRCLE) != 0;
+    scan_cancel_reset();
     char label[96];
     snprintf(label, sizeof(label), "Searching for %s...", PLATFORM_NAMES[platform]);
     while (now_ms() < deadline && !cancelled) {
@@ -7088,11 +7216,7 @@ static int discover(int platform) {
         }
         theme_anim_pump();
         draw_scanning(label, (float)(now - start) / (float)(deadline - start), g_nfound);
-        SceCtrlData pad; memset(&pad, 0, sizeof(pad));
-        sceCtrlPeekBufferPositive(0, &pad, 1);
-        int down = (pad.buttons & SCE_CTRL_CIRCLE) != 0;
-        if (down && !circle_was_down) { cancelled = 1; break; }
-        circle_was_down = down;
+        if (scan_cancel_poll()) { cancelled = 1; break; }
         if (eid >= 0) {
             SceNetEpollEvent evs[4];
             int er = sceNetEpollWait(eid, evs, 4, 50);
@@ -7178,7 +7302,7 @@ static int discover(int platform) {
         if (!have_want)
             subnet_scan_tv(platform, &cancelled);
     }
-    if (!cancelled && g_nfound > 0) found_enrich_and_filter(platform);
+    if (!cancelled && g_nfound > 0) found_enrich_and_filter(platform, &cancelled);
     boot_log("discovery done platform=%s found=%d cancelled=%d",
              PLATFORM_NAMES[platform], g_nfound, cancelled);
     if (cancelled) set_status("Search cancelled - %d found", g_nfound);
@@ -7893,7 +8017,7 @@ static void draw_scanning(const char *label, float frac, int found) {
         text_center(SCR_W / 2, 342 + i * 34, p.ink, 1.0f, line);
     }
     text_center(SCR_W / 2, 486, p.sub, 1.0f,
-                "Same Wi-Fi, device on  -  Circle cancels");
+                "Same Wi-Fi, device on  -  Circle or tap cancels");
     vita2d_end_drawing();
     vita2d_swap_buffers();
 }
