@@ -70,9 +70,9 @@
  * (param.sfo APP_VER, "01.19" form). Numeric components are what
  * the update checker compares against the GitHub release tag, so
  * v01.20 / v1.20 / v02.00 all read as newer than 01.19. */
-#define CC_VERSION_STR "01.47"
+#define CC_VERSION_STR "01.48"
 #define CC_VERSION_MAJOR 1
-#define CC_VERSION_MINOR 46
+#define CC_VERSION_MINOR 48
 #define CC_USER_AGENT "CouchCommander-Vita/" CC_VERSION_STR
 /* GitHub repo the update checker polls (releases?per_page=2, so
  * the panel can show the latest AND previous release notes).
@@ -4411,41 +4411,40 @@ static int update_install_worker(SceSize args, void *argp) {
     if (fd >= 0) { sceIoWrite(fd, "1\n", 2); sceIoClose(fd); }
     upd_stage("launch helper");
     save_config_now();
-    /* Fully automatic handoff (v01.46): hardware Dec 24, the
-       helper->main reopen is now hands-off, but main->helper
-       still showed SceShell's "following application will
-       close / Cancel / OK" dialog. Both used identical by-name
-       0x60000, so the difference is timing/registration: the
-       helper was promoted a split-second earlier and may not
-       be launchable by name yet, so the single attempt failed
-       and the URI fallback (0x20000) produced the close dialog.
-       The helper, by contrast, relaunches a long-registered
-       title. Fix: settle 1s after promote, retry by-name for
-       up to ~10s, flags 0x70000 = LIVEAREA_OFF (0x10000) +
-       DEBUG_CALLBACK (0x20000) + EXIT_TO (0x40000) per current
-       vita-headers SceAppMgrLaunchFlag (0x60000 never included
-       LIVEAREA_OFF). URI stays last-resort only, after all
-       by-name retries, so the dialog path is not taken while
-       registration is merely lagging. */
+    /* Fully automatic handoff (v01.48): hardware v01.46->47
+       STILL showed SceShell "following application will
+       close" on main->helper despite settle + by-name retry
+       0x70000, while helper->main is hands-off. Deeper:
+       (1) both titles were CATEGORY=gd (game); Vita runs
+       one game at a time, so launching helper is a game
+       switch and shell asks. Helper is now CATEGORY=gdc
+       (non-game application, CMake mksfoex) so it can open
+       alongside main, which then exits itself.
+       (2) Launch via URI first, updater-style (PSVitaAlive
+       PSVAUPDT1 / launchers): LaunchAppByUri is an async
+       shell request; we ExitProcess immediately after it
+       returns instead of staying alive through a by-name
+       switch. By-name retry stays fallback if URI errors.
+       Note v01.47->48 transition still runs v01.47 code +
+       gd helper, so prompt may appear once more; 48->next
+       is the real test. */
     sceKernelDelayThread(1000 * 1000);
-    int lr = -1;
-    for (int i = 0; i < 20 && lr < 0; i++) {
-        lr = sceAppMgrLaunchAppByName(0x70000, HELPER_TITLEID, NULL);
-        boot_log("helper launch by-name try %d rc=0x%08x", i, lr);
-        if (lr < 0) sceKernelDelayThread(500 * 1000);
-    }
+    int lr = sceAppMgrLaunchAppByUri(
+        0x20000, "psgm:play?titleid=" HELPER_TITLEID);
+    boot_log("helper launch by-uri rc=0x%08x", lr);
     if (lr < 0) {
-        lr = sceAppMgrLaunchAppByUri(
-            0x20000, "psgm:play?titleid=" HELPER_TITLEID);
-        boot_log("helper launch by-uri rc=0x%08x", lr);
+        for (int i = 0; i < 20 && lr < 0; i++) {
+            lr = sceAppMgrLaunchAppByName(0x70000, HELPER_TITLEID, NULL);
+            boot_log("helper launch by-name try %d rc=0x%08x", i, lr);
+            if (lr < 0) sceKernelDelayThread(500 * 1000);
+        }
     }
     if (lr < 0) {
         g_upd_err = lr;
         update_finish(UPD_RES_INSTALL_ERROR);
         return sceKernelExitDeleteThread(0);
     }
-    sceKernelDelayThread(100 * 1000);
-    sceKernelExitProcess(0); /* helper installs + relaunches us */
+    sceKernelExitProcess(0); /* exit now: helper installs + relaunches us */
     return sceKernelExitDeleteThread(0);
 }
 /* Post-update boot cleanup (v01.41 reopen fix). Hardware
@@ -5775,27 +5774,38 @@ static void pwr_parse(int idx) {
             if (v) { const char *gt = strchr(v, '>');
                 if (gt) snprintf(ss, sizeof(ss), "%.48s", gt + 1);
                 char *e = strchr(ss, '<'); if (e) *e = 0; }
-            /* v01.46 Justin rule: any network reply = On.
-               Screensaver / Ready / blank active-app still
-               means TV is awake on network, display On (diag
-               notes screensaver). Toggle path still uses
-               roku_probe_sync dark-panel verdict to wake. */
-            int blank = !app[0] || ss[0] ||
-                strcasestr(app, "screensaver") ||
+            /* v01.48 Justin rule (video Dec 24): Livingroom
+               screen off showed false On under v01.46 any-reply,
+               Bedroom screensaver visible is On. So: PowerOn +
+               screensaver element/name = On (visible), PowerOn +
+               real app/Home = On, PowerOn + blank/power-saver
+               active-app = Off (dark panel). Ready/DisplayOff
+               never reach here (handled below as Off). */
+            int saver = ss[0] || strcasestr(app, "screensaver");
+            int blank = !saver && (!app[0] ||
                 strcasestr(app, "power saver") ||
-                strcasestr(app, "blank");
-            known = 1; on = 1;
+                strcasestr(app, "blank"));
+            known = 1; on = !blank;
             snprintf(diag, sizeof(diag),
                      "Roku %s power-mode=%s active-app=%s%s%s%s",
                      d->ip, s->roku_pm[0] ? s->roku_pm : "PowerOn",
                      app[0] ? app : "(none)",
                      ss[0] ? " screensaver=" : "", ss,
-                     blank ? " (reply = On, screensaver)" : "");
+                     blank ? " (dark panel = Off)" : saver ? " (screensaver visible = On)" : "");
             break;
         }
-        /* Any device-info reply = On (PowerOn/Ready/Standby
-           all mean network awake; Justin Dec 24). */
-        if (strstr(b, "<power-mode>")) { known = 1; on = 1; }
+        /* power-mode values (Roku ECP): PowerOn = panel on,
+           Ready = standby/fast-start (still answers TCP),
+           DisplayOff = panel off, Headless/PowerOff = off.
+           Only PowerOn can be On; every other mode is Off
+           even though the TV replies (Livingroom false-On
+           Dec 24 was this). PowerOn then verifies active-app
+           for blank/dark vs screensaver/real app. */
+        char pmode[32] = "";
+        const char *pp = strstr(b, "<power-mode>");
+        if (pp) { snprintf(pmode, sizeof(pmode), "%.24s", pp + 12);
+                  char *e2 = strchr(pmode, '<'); if (e2) *e2 = 0; }
+        if (pmode[0]) { known = 1; on = !strcmp(pmode, "PowerOn"); }
         if (known) {
             char pm[48] = "";
             const char *p = strstr(b, "<power-mode>");
@@ -6083,10 +6093,14 @@ static int roku_probe_sync(int idx, char *pm, int pm_cap,
         if (gt) snprintf(outs[i], app_cap, "%.40s", gt + 1);
         e = strchr(outs[i], '<'); if (e) *e = 0;
     }
-    int blank = !app[0] || ss[0] ||
-        strcasestr(app, "screensaver") ||
+    /* Same v01.48 mapping as display: screensaver visible
+       = On (so power tap sends PowerOff), blank/power-saver
+       = Off/dark (power tap wakes). Non-PowerOn modes
+       returned 0 above. */
+    int saver = ss[0] || strcasestr(app, "screensaver");
+    int blank = !saver && (!app[0] ||
         strcasestr(app, "power saver") ||
-        strcasestr(app, "blank");
+        strcasestr(app, "blank"));
     return blank ? 0 : 1;
 }
 static void roku_off_send(int idx) {
@@ -8005,10 +8019,10 @@ static void draw_header(const char *title, const char *subtitle) {
             /* Edition badge beside the home title, clear of the
                subtitle pill below and the screen's right edge. */
             int bx = 96 + title_w + 14;
-            int bw = text_w(0.92f, "Vita edition - update test") + 24;
+            int bw = text_w(0.92f, "Vita edition") + 24;
             rrect(bx, 17, bw, 27, 13, p.card);
             rrect_outline(bx, 17, bw, 27, 13, 1, accent(), p.card);
-            text_at(bx + 12, 37, accent(), 0.92f, "Vita edition - update test");
+            text_at(bx + 12, 37, accent(), 0.92f, "Vita edition");
         }
     } else {
         text_at(96, 46, p.ink, 1.7f, title);
@@ -8702,7 +8716,7 @@ static void draw_home(void) {
            accent(), so with a blue accent an active Roku showed a
            confusing blue power button.) */
         unsigned int power_c = d->power_state == PWR_ON ? RGBA8(0x35,0xD6,0x5A,0xFF)
-            : d->power_state == PWR_OFF ? p.red
+            : d->power_state == PWR_OFF ? RGBA8(0xFF,0x2D,0x2D,0xFF)
             : d->power_state == PWR_NO_REPLY ? RGBA8(0xFF,0xB0,0x2E,0xFF)
             : RGBA8(0x8A,0x8F,0x98,0xFF);
         float pdip = press_dip(300 + idx);
@@ -9782,7 +9796,7 @@ static void draw_settings(void) {
     Palette p = pal();
     char subtitle[96];
     snprintf(subtitle, sizeof(subtitle),
-             "Couch Commander for PS Vita v%s - update test", CC_VERSION_STR);
+             "Couch Commander for PS Vita v%s", CC_VERSION_STR);
     draw_header("Settings", subtitle);
     const char *themes[3] = { "OLED true black (Vita 1000)", "LCD dark (Vita 2000)", "Light" };
     char label[192];
@@ -9860,7 +9874,7 @@ static void draw_diag(void) {
     for (int i = 0; i < g_ndevs && y < SCR_H - 70; i++) {
         Device *d = &g_devs[i];
         unsigned int c = d->power_state == PWR_ON ? RGBA8(0x35,0xD6,0x5A,0xFF)
-            : d->power_state == PWR_OFF ? p.red
+            : d->power_state == PWR_OFF ? RGBA8(0xFF,0x2D,0x2D,0xFF)
             : d->power_state == PWR_NO_REPLY ? RGBA8(0xFF,0xB0,0x2E,0xFF)
             : p.sub;
         char line[256];
