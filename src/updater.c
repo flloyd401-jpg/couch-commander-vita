@@ -47,7 +47,7 @@ static void draw_stage(void) {
     vita2d_start_drawing();
     vita2d_clear_screen();
     vita2d_pgf_draw_text(g_font, 40, 44, RGBA8(255,255,255,255), 1.4f,
-                         "Couch Commander - CC Updater v01.61");
+                         "Couch Commander - CC Updater v01.62");
     int first = g_stage_n > STAGE_LINES ? g_stage_n - STAGE_LINES : 0;
     for (int i = first; i < g_stage_n; i++) {
         unsigned int col = (i == g_stage_n - 1)
@@ -691,7 +691,7 @@ int main(int argc, char *argv[]) {
     vita2d_init_advanced(1024 * 1024);
     sceSysmoduleLoadModule(SCE_SYSMODULE_PGF);
     g_font = vita2d_load_default_pgf();
-    boot_log("CC Updater v01.61 boot argc=%d argv1=%s%s", argc,
+    boot_log("CC Updater v01.62 boot argc=%d argv1=%s%s", argc,
              argc > 1 && argv[1] ? argv[1] : "(none)",
              from_main ? " (main slot!)" : " (bubble)");
     if (from_main) {
