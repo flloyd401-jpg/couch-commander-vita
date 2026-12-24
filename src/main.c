@@ -1,6 +1,6 @@
 #define _GNU_SOURCE
 /*
- * Couch Commander for PS Vita — v01.31
+ * Couch Commander for PS Vita — v01.32
  * Network universal remote: Smart TVs + smart lights over Wi-Fi.
  * (Vita has no IR blaster; this is the no-blaster half of the Android app,
  *  reusing its design, icon, colors, device model and protocol logic.)
@@ -68,9 +68,9 @@
  * (param.sfo APP_VER, "01.19" form). Numeric components are what
  * the update checker compares against the GitHub release tag, so
  * v01.20 / v1.20 / v02.00 all read as newer than 01.19. */
-#define CC_VERSION_STR "01.31"
+#define CC_VERSION_STR "01.32"
 #define CC_VERSION_MAJOR 1
-#define CC_VERSION_MINOR 30
+#define CC_VERSION_MINOR 32
 #define CC_USER_AGENT "CouchCommander-Vita/" CC_VERSION_STR
 /* GitHub repo the update checker polls (releases?per_page=2, so
  * the panel can show the latest AND previous release notes).
@@ -3772,10 +3772,32 @@ static int update_download_worker(SceSize args, void *argp) {
  * eboot.bin + sce_sys/param.sfo must be present, and any failure
  * leaves the staged update.vpk for manual VitaShell install. */
 static int mkdirs_for(const char *path) {
+    /* Create every parent dir of path (path itself if it ends /).
+       Vita paths are "ux0:ptmp/pkg/..." -- the first '/' is after
+       the device, so components are ux0:ptmp, ux0:ptmp/pkg, ...
+       Returns the last mkdir error that is not "already exists"
+       so callers can log why extraction cannot proceed. */
     char tmp[512];
     copy_str(tmp, sizeof(tmp), path);
+    int rc = 0;
     for (char *p = tmp + 1; *p; p++) {
-        if (*p == '/') { *p = 0; sceIoMkdir(tmp, 0777); *p = '/'; }
+        if (*p == '/') {
+            *p = 0;
+            int r = sceIoMkdir(tmp, 0777);
+            if (r < 0 && r != (int)0x80010011) rc = r; /* EEXIST ok */
+            *p = '/';
+        }
+    }
+    return rc;
+}
+static int ensure_dir(const char *path) {
+    char tmp[512];
+    snprintf(tmp, sizeof(tmp), "%s/", path);
+    int rc = mkdirs_for(tmp);
+    SceIoStat st;
+    if (sceIoGetstat(path, &st) < 0) {
+        boot_log("update install mkdir %s failed rc=0x%08x", path, rc);
+        return rc < 0 ? rc : (int)0x80010002;
     }
     return 0;
 }
@@ -3822,8 +3844,14 @@ static int vpk_extract(const char *vpk, const char *dest) {
     unsigned int cd_off = rd32le(tail + eocd + 16);
     free(tail);
     remove_tree(dest);
-    sceIoMkdir("ux0:/temp", 0777);
-    sceIoMkdir(dest, 0777);
+    /* v01.31 hardware: extract failed 0x80010002 immediately.
+       dest ux0:ptmp/pkg: parent ux0:ptmp may not exist and a
+       sandboxed self cannot create it; old code mkdir'd the
+       unrelated ux0:/temp and never checked dest creation, so
+       the first file open died ENOENT. Create the full chain,
+       verify it, and fail here with the real code logged. */
+    int drc = ensure_dir(dest);
+    if (drc < 0) { sceIoClose(fd); return drc; }
     int have_eboot = 0, have_sfo = 0, rc = 0;
     long long cd = cd_off;
     for (int i = 0; i < nent && rc == 0; i++) {
@@ -3843,6 +3871,10 @@ static int vpk_extract(const char *vpk, const char *dest) {
         if (sceIoRead(fd, name, nlen) != nlen) { rc = -105; break; }
         name[nlen] = 0;
         cd += 46 + nlen + elen + clen2;
+        for (char *q = name; *q; q++) if (*q == '\\') *q = '/';
+        char *nm = name;
+        while (nm[0] == '.' && nm[1] == '/') nm += 2;
+        if (nm != name) memmove(name, nm, strlen(nm) + 1);
         if (name[0] == '/' || strstr(name, "..")) { rc = -106; break; }
         int is_dir = nlen > 0 && name[nlen - 1] == '/';
         char out[512];
@@ -3861,7 +3893,11 @@ static int vpk_extract(const char *vpk, const char *dest) {
         mkdirs_for(out);
         SceUID of = sceIoOpen(out, SCE_O_WRONLY | SCE_O_CREAT |
                               SCE_O_TRUNC, 0666);
-        if (of < 0) { rc = of; break; }
+        if (of < 0) {
+            boot_log("update install extract open %s failed 0x%08x",
+                     out, of);
+            rc = of; break;
+        }
         sceIoLseek(fd, data_off, SCE_SEEK_SET);
         if (method == 0) {
             unsigned int left = csize;
@@ -3936,8 +3972,16 @@ static int update_install_worker(SceSize args, void *argp) {
     const char *pkg = "ux0:ptmp/pkg";
     boot_log("update install start from %s", UPDATE_VPK_PATH);
     upd_stage("extract VPK");
-    sceIoMkdir("ux0:ptmp", 0777);
     int r = vpk_extract(UPDATE_VPK_PATH, pkg);
+    if (r < 0) {
+        /* Fallback: extract under our own data dir (always
+           writable) and promote from there. */
+        boot_log("update install extract to %s failed 0x%08x, "
+                 "retrying in data dir", pkg, r);
+        pkg = DATA_DIR "/update_pkg";
+        r = vpk_extract(UPDATE_VPK_PATH, pkg);
+        boot_log("update install extract fallback rc=0x%08x", r);
+    }
     if (r == 0) {
         upd_stage("package head.bin");
         char head[256];

@@ -13,7 +13,7 @@ include("${VITASDK}/share/vita.cmake" REQUIRED)
 
 set(VITA_APP_NAME "Couch Commander")
 set(VITA_TITLEID "CCMD00001")
-set(VITA_VERSION "01.31")
+set(VITA_VERSION "01.32")
 
 set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -Wall -Os -ffunction-sections -fdata-sections")
 # Release would append -O3 AFTER -Os, bloating .text past a page boundary
@@ -48,7 +48,10 @@ target_link_libraries(${PROJECT_NAME}
   m
 )
 
-vita_create_self(${PROJECT_NAME}.self ${PROJECT_NAME})
+# UNSAFE: in-app update extracts to ux0:ptmp/pkg and reads the
+# installed head.bin from ux0:app -- a safe (sandboxed) self gets
+# ENOENT 0x80010002 creating ux0:ptmp on hardware (v01.31).
+vita_create_self(${PROJECT_NAME}.self ${PROJECT_NAME} UNSAFE)
 
 vita_create_vpk(${PROJECT_NAME}.vpk ${VITA_TITLEID} ${PROJECT_NAME}.self
   VERSION ${VITA_VERSION}
