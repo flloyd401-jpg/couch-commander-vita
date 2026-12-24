@@ -60,6 +60,7 @@
 #include <psp2/appmgr.h>
 #include <zlib.h>
 #include "ca_roots.h"
+#include "qr.h" /* v01.70 report-an-issue QR (ECC M, byte mode) */
 
 #define SCR_W 960
 #define SCR_H 544
@@ -72,9 +73,9 @@
  * (param.sfo APP_VER, "01.19" form). Numeric components are what
  * the update checker compares against the GitHub release tag, so
  * v01.20 / v1.20 / v02.00 all read as newer than 01.19. */
-#define CC_VERSION_STR "01.69"
+#define CC_VERSION_STR "01.70"
 #define CC_VERSION_MAJOR 1
-#define CC_VERSION_MINOR 69
+#define CC_VERSION_MINOR 70
 #define CC_USER_AGENT "CouchCommander-Vita/" CC_VERSION_STR
 /* GitHub repo the update checker polls (releases?per_page=2, so
  * the panel can show the latest AND previous release notes).
@@ -9043,7 +9044,7 @@ static vita2d_pgf *g_font = NULL;
 enum Screen {
     SCR_HOME, SCR_ADD_PLATFORM, SCR_ADD_METHOD, SCR_FOUND,
     SCR_PAD, SCR_LIGHT, SCR_SETTINGS, SCR_EDIT, SCR_KEYBOARD, SCR_ABOUT,
-    SCR_THEMES, SCR_SCENES, SCR_DIAG, SCR_GHOME
+    SCR_THEMES, SCR_SCENES, SCR_DIAG, SCR_GHOME, SCR_REPORT
 };
 static int g_screen = SCR_HOME;
 static int g_focus = 0;          /* focused button id within screen list */
@@ -11313,6 +11314,249 @@ static void draw_update_dialog(void) {
     g_local_dx = save_lx; g_local_dy = save_ly; g_local_alpha = save_a;
 }
 
+/* ---- v01.70 Report an issue (GitHub) ----
+ * Justin: "have it upload any of the issues that it has to the
+ * GitHub as well too if you can like within the app ... Just in
+ * case other people won't do it". Creating a GitHub issue needs a
+ * login token, and a token baked into a public VPK can be pulled
+ * out and abused by anyone - so NO token is embedded, ever. The
+ * slick honest route: this screen shows a QR code of a PREFILLED
+ * GitHub issue (title + body with version + device/power
+ * diagnostics auto-attached); the user scans it with a phone and
+ * taps Submit on GitHub. Square saves the full untruncated
+ * report to ux0:data/couchcommander/report.txt for VitaShell/FTP.
+ * Diagnostics deliberately exclude pairing tokens, the Govee API
+ * key, device extras (SKU/serial) and MACs; names/IPs/power-diag
+ * lines are included and the screen says so. */
+#define REPORT_PATH DATA_DIR "/report.txt"
+static char g_report_url[440] = "";
+static unsigned char g_report_qr[QR_MAX_SIZE * QR_MAX_SIZE];
+static int g_report_qr_size = 0, g_report_qr_ver = 0;
+static char g_report_full[8192] = "";
+static int g_report_saved = 0;
+
+/* Append src URL-encoded to dst (cap incl NUL); returns new length.
+ * Space -> '+', unreserved kept, everything else %XX. */
+static int report_url_append(char *dst, int cap, int len, const char *src) {
+    static const char hex[] = "0123456789ABCDEF";
+    for (const unsigned char *p = (const unsigned char *)src; *p; p++) {
+        char enc[4]; int n;
+        if ((*p >= 'A' && *p <= 'Z') || (*p >= 'a' && *p <= 'z') ||
+            (*p >= '0' && *p <= '9') || *p == '-' || *p == '_' ||
+            *p == '.' || *p == '~') {
+            enc[0] = (char)*p; n = 1;
+        } else if (*p == ' ') {
+            enc[0] = '+'; n = 1;
+        } else {
+            enc[0] = '%'; enc[1] = hex[*p >> 4]; enc[2] = hex[*p & 15];
+            n = 3;
+        }
+        if (len + n >= cap) break;
+        memcpy(dst + len, enc, n); len += n; dst[len] = 0;
+    }
+    return len;
+}
+/* Sanitized, truncated copy for the QR body: keeps the encoded
+ * URL short (punctuation costs 3 chars each) and readable. */
+static void report_sanitize(char *dst, int cap, const char *src, int max) {
+    int o = 0;
+    for (const char *p = src; *p && o < max && o < cap - 1; p++) {
+        char c = *p;
+        if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+              (c >= '0' && c <= '9') || c == '.' || c == '-' ||
+              c == '_' || c == ' '))
+            c = ' ';
+        if (c == ' ' && (o == 0 || dst[o - 1] == ' ')) continue;
+        dst[o++] = c;
+    }
+    while (o > 0 && dst[o - 1] == ' ') o--;
+    dst[o] = 0;
+}
+
+static void report_build(void) {
+    /* Prefilled-issue URL. Target <= ~400 chars so the QR stays
+     * at version <= 15, ECC M, with big scannable modules. */
+    int len = snprintf(g_report_url, sizeof(g_report_url),
+        "https://github.com/" CC_GITHUB_REPO "/issues/new?title=");
+    char title[64];
+    snprintf(title, sizeof(title), "[Vita v%s] Issue report",
+             CC_VERSION_STR);
+    len = report_url_append(g_report_url, sizeof(g_report_url), len, title);
+    len += snprintf(g_report_url + len, sizeof(g_report_url) - len,
+                    "&body=");
+    char head[128];
+    snprintf(head, sizeof(head),
+             "What happened:\n\n\nDiagnostics (auto) v%s:\n",
+             CC_VERSION_STR);
+    len = report_url_append(g_report_url, sizeof(g_report_url), len, head);
+    /* Problem devices first (No reply, Off, Checking, On) so the
+     * QR truncation drops healthy devices, not the broken one. */
+    static const char *short_platform[PL_COUNT] = {
+        "Roku", "LG", "Samsung", "FireTV", "AndroidTV",
+        "Govee", "WiZ", "Hue", "Yeelight", "Nanoleaf", "LIFX"
+    };
+    int order[MAX_DEVICES];
+    for (int i = 0; i < g_ndevs; i++) order[i] = i;
+    for (int i = 1; i < g_ndevs; i++) {
+        int v = order[i], j = i - 1;
+        int pv = g_devs[v].power_state == PWR_NO_REPLY ? 0 :
+                 g_devs[v].power_state == PWR_OFF ? 1 :
+                 g_devs[v].power_state == PWR_CHECKING ? 2 : 3;
+        while (j >= 0) {
+            int pj = g_devs[order[j]].power_state == PWR_NO_REPLY ? 0 :
+                     g_devs[order[j]].power_state == PWR_OFF ? 1 :
+                     g_devs[order[j]].power_state == PWR_CHECKING ? 2 : 3;
+            if (pj <= pv) break;
+            order[j + 1] = order[j]; j--;
+        }
+        order[j + 1] = v;
+    }
+    int diag_cap = g_ndevs <= 2 ? 48 : g_ndevs <= 3 ? 36 :
+                   g_ndevs <= 6 ? 24 : 16;
+    int shown = 0;
+    for (int oi = 0; oi < g_ndevs; oi++) {
+        Device *d = &g_devs[order[oi]];
+        char name[28], diag[64], line[224];
+        report_sanitize(name, sizeof(name), d->name, 20);
+        report_sanitize(diag, sizeof(diag),
+                        d->power_diag[0] ? d->power_diag
+                                         : "not checked yet", diag_cap);
+        snprintf(line, sizeof(line), "- %s %s %s %s %s\n",
+                 name[0] ? name : "(unnamed)",
+                 short_platform[d->platform], d->ip,
+                 power_state_name(d->power_state), diag);
+        /* reserve room for the truncation note if more remain */
+        char probe[440];
+        int plen = report_url_append(probe, sizeof(probe), 0, line);
+        int reserve = (oi + 1 < g_ndevs) ? 32 : 0;
+        if (len + plen + reserve > 400 && shown > 0) break;
+        len = report_url_append(g_report_url, sizeof(g_report_url),
+                                len, line);
+        shown++;
+    }
+    if (shown < g_ndevs) {
+        char note[96];
+        snprintf(note, sizeof(note),
+                 "...and %d more in report.txt\n", g_ndevs - shown);
+        len = report_url_append(g_report_url, sizeof(g_report_url),
+                                len, note);
+    }
+    g_report_qr_size = g_report_qr_ver = 0;
+    if (qr_encode_m(g_report_url, g_report_qr,
+                    &g_report_qr_size, &g_report_qr_ver) != 0)
+        boot_log("report: QR encode failed url_len=%d", len);
+
+    /* Full untruncated report for report.txt (Square). */
+    int o = snprintf(g_report_full, sizeof(g_report_full),
+        "Couch Commander Vita v%s - issue report\n"
+        "What happened: (describe here)\n\n"
+        "Diagnostics (auto-attached; pairing tokens, Govee API key, "
+        "SKUs/serials and MACs are never included):\n"
+        "Devices: %d\n", CC_VERSION_STR, g_ndevs);
+    for (int i = 0; i < g_ndevs && o < (int)sizeof(g_report_full) - 320;
+         i++) {
+        Device *d = &g_devs[i];
+        o += snprintf(g_report_full + o, sizeof(g_report_full) - o,
+                      "- %s | %s | %s | %s | %s\n", d->name,
+                      PLATFORM_NAMES[d->platform], d->ip,
+                      power_state_name(d->power_state),
+                      d->power_diag[0] ? d->power_diag
+                                       : "not checked yet");
+    }
+    if (o < (int)sizeof(g_report_full) - 480)
+        snprintf(g_report_full + o, sizeof(g_report_full) - o,
+                 "\nPrefilled GitHub issue URL:\n%s\n"
+                 "Open it, type what happened, tap Submit.\n",
+                 g_report_url);
+    g_report_saved = 0;
+    boot_log("report built: devices=%d shown=%d url_len=%d qr_v=%d",
+             g_ndevs, shown, len, g_report_qr_ver);
+}
+static void report_open(void) {
+    report_build();
+    g_screen = SCR_REPORT;
+    g_focus = 0;
+}
+static void report_save(void) {
+    sceIoMkdir("ux0:data", 0777);
+    sceIoMkdir(DATA_DIR, 0777);
+    SceUID fd = sceIoOpen(REPORT_PATH,
+                          SCE_O_WRONLY | SCE_O_CREAT | SCE_O_TRUNC, 0666);
+    if (fd < 0) {
+        set_status("Could not save report.txt (0x%08x)", fd);
+        boot_log("report save open failed 0x%08x", fd);
+        return;
+    }
+    int n = (int)strlen(g_report_full);
+    int w = sceIoWrite(fd, g_report_full, n);
+    sceIoClose(fd);
+    if (w == n) {
+        g_report_saved = 1;
+        set_status("Saved ux0:data/couchcommander/report.txt");
+        boot_log("report saved %d bytes", n);
+    } else {
+        set_status("report.txt write failed");
+        boot_log("report save write %d/%d", w, n);
+    }
+}
+static void draw_report(void) {
+    Palette p = pal();
+    draw_header("Report an issue", "GitHub - scan with your phone");
+    if (g_report_qr_size > 0) {
+        int modules = g_report_qr_size + 8; /* + quiet zone */
+        int scale = 344 / modules;
+        if (scale < 3) scale = 3;
+        int dim = modules * scale;
+        int qx = 32 + (360 - dim) / 2, qy = 102;
+        drect(qx, qy, dim, dim, RGBA8(0xFF, 0xFF, 0xFF, 0xFF));
+        for (int y = 0; y < g_report_qr_size; y++) {
+            int x = 0;
+            while (x < g_report_qr_size) {
+                if (!g_report_qr[y * g_report_qr_size + x]) { x++; continue; }
+                int x0 = x;
+                while (x < g_report_qr_size &&
+                       g_report_qr[y * g_report_qr_size + x]) x++;
+                drect(qx + (x0 + 4) * scale, qy + (y + 4) * scale,
+                      (x - x0) * scale, scale,
+                      RGBA8(0x00, 0x00, 0x00, 0xFF));
+            }
+        }
+        text_center(qx + dim / 2, qy + dim + 24, p.ink, 1.0f,
+                    "Scan, then tap Submit on GitHub");
+    } else {
+        text_center(212, 270, p.ink, 1.1f, "QR unavailable -");
+        text_center(212, 300, p.ink, 1.1f, "use Square / URL right");
+    }
+    static const char *lines[] = {
+        "1. Scan the QR with your phone camera.",
+        "2. It opens a prefilled GitHub issue with",
+        "   version + diagnostics attached.",
+        "3. Type what happened, tap Submit on GitHub.",
+        "   That tap is the upload.",
+        "",
+        "Why not upload from the Vita itself? GitHub",
+        "needs a login token to create issues, and",
+        "a token baked into the app could be stolen",
+        "by anyone who unpacks it. So the QR hands",
+        "it to your phone, signed in as you.",
+        "",
+        "Diagnostics: device names, IPs, power-diag",
+        "lines - never tokens/keys. Edit them out",
+        "on the phone before Submit if you want.",
+    };
+    int y = 114;
+    for (unsigned i = 0; i < sizeof(lines) / sizeof(lines[0]); i++) {
+        if (lines[i][0]) text_at(424, y, p.ink, 0.98f, lines[i]);
+        y += 20;
+    }
+    ui_button(424, y + 4, 496, 40, 0,
+              g_report_saved ? "Saved report.txt - Square saves again"
+                             : "Save full report.txt (Square)", 0);
+    text_at(424, y + 68, p.sub, 0.9f,
+            "No camera? github.com/" CC_GITHUB_REPO "/issues");
+    draw_footer("Square Save report.txt   Circle Back");
+}
+
 /* Settings / edit / about */
 static void draw_settings(void) {
     Palette p = pal();
@@ -11322,7 +11566,7 @@ static void draw_settings(void) {
     draw_header("Settings", subtitle);
     const char *themes[3] = { "OLED true black (Vita 1000)", "LCD dark (Vita 2000)", "Light" };
     char label[192];
-    int y = 88, bh = 28, gap = 1;
+    int y = 88, bh = 27, gap = 1; /* 13 rows fit above footer */
     snprintf(label, sizeof(label), "Theme: %s", themes[clampi(g_theme, 0, 2)]);
     ui_button(180, y, 600, bh, 0, label, 0); y += bh + gap;
     snprintf(label, sizeof(label), "Accent: %s", ACCENT_NAMES[clampi(g_accent, 0, N_ACCENTS - 1)]);
@@ -11381,6 +11625,7 @@ static void draw_settings(void) {
              g_auto_update ? "On (40s after launch)" : "Off");
     ui_button(180, y, 600, bh, 10, label, 0); y += bh + gap;
     ui_button(180, y, 600, bh, 11, "Power diagnostics", 0); y += bh + gap;
+    ui_button(180, y, 600, bh, 12, "Report an issue (GitHub)", 0); y += bh + gap;
     ui_button(180, y, 600, bh, 6, "Exit app", 0);
     text_center(SCR_W / 2, y + bh + 20, p.sub, 0.9f,
                 "Updates: github.com/" CC_GITHUB_REPO " releases");
@@ -11851,6 +12096,7 @@ static void handle_input(Input *in) {
                 : "Auto-check off - manual check still works");
         }
         else if (activate == 11) { g_screen = SCR_DIAG; g_focus = 0; }
+        else if (activate == 12) report_open();
         else if (activate == 6) {
             /* Two-step: scrolling to the bottom of Settings lands
                on Exit app; one stray Cross must not quit (the
@@ -11870,6 +12116,11 @@ static void handle_input(Input *in) {
             power_refresh_all();
             set_status("Refreshing power states...");
         }
+        break;
+    case SCR_REPORT:
+        if (back) { g_screen = SCR_SETTINGS; g_focus = 12; }
+        else if ((in->pressed & SCE_CTRL_SQUARE) || activate == 0)
+            report_save();
         break;
     case SCR_THEMES:
         if (back) { g_screen = SCR_LIGHT; g_focus = 30; } /* keeps playing */
@@ -11965,6 +12216,7 @@ static void draw_screen(void) {
     case SCR_KEYBOARD: draw_keyboard(); break;
     case SCR_ABOUT: draw_about(); break;
     case SCR_GHOME: draw_ghome(); break;
+    case SCR_REPORT: draw_report(); break;
     default: draw_home(); break;
     }
     if (g_upd_dialog_open) draw_update_dialog();
