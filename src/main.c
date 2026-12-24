@@ -1,6 +1,6 @@
 #define _GNU_SOURCE
 /*
- * Couch Commander for PS Vita — v01.19
+ * Couch Commander for PS Vita — v01.20
  * Network universal remote: Smart TVs + smart lights over Wi-Fi.
  * (Vita has no IR blaster; this is the no-blaster half of the Android app,
  *  reusing its design, icon, colors, device model and protocol logic.)
@@ -59,9 +59,9 @@
  * (param.sfo APP_VER, "01.19" form). Numeric components are what
  * the update checker compares against the GitHub release tag, so
  * v01.20 / v1.20 / v02.00 all read as newer than 01.19. */
-#define CC_VERSION_STR "01.19"
+#define CC_VERSION_STR "01.20"
 #define CC_VERSION_MAJOR 1
-#define CC_VERSION_MINOR 19
+#define CC_VERSION_MINOR 20
 #define CC_USER_AGENT "CouchCommander-Vita/" CC_VERSION_STR
 /* GitHub repo the update checker polls (releases?per_page=2, so
  * the panel can show the latest AND previous release notes).
@@ -138,6 +138,12 @@ static const char *PLATFORM_KEYS[PL_COUNT] = {
 };
 static int platform_is_tv(int p) { return p <= PL_ANDROID; }
 static int platform_is_adb(int p) { return p == PL_FIRE || p == PL_ANDROID; }
+enum PowerState { PWR_CHECKING = 0, PWR_ON = 1, PWR_OFF = 2, PWR_NO_REPLY = 3 };
+static void wake_start(int idx);
+static const char *power_state_name(int st) {
+    return st == PWR_ON ? "On" : st == PWR_OFF ? "Off" :
+           st == PWR_NO_REPLY ? "No reply" : "Checking";
+}
 
 typedef struct {
     int kind;            /* KIND_TV / KIND_LIGHT */
@@ -149,7 +155,11 @@ typedef struct {
     char token[160];     /* lg client-key / samsung token / hue user / nanoleaf token */
     char mac[24];        /* for Wake-on-LAN */
     int assumed_on;
-    int power_known;     /* 0 = not fetched yet / unreachable: grey */
+    int power_known;     /* 1 only on a definite network answer */
+    int power_state;     /* PWR_CHECKING/ON/OFF/NO_REPLY (v01.20) */
+    int power_retries;
+    long long power_next_try_ms;
+    char power_diag[112]; /* last probe/wake stage, Settings diag */
     long long power_checked_ms;
     int brightness;      /* lights: last set 1..100 */
     int r, g, b;         /* lights: last set color */
@@ -616,12 +626,15 @@ static void wol_send(const char *mac) {
     unsigned char pkt[102];
     memset(pkt, 0xFF, 6);
     for (int i = 0; i < 16; i++) memcpy(pkt + 6 + i * 6, m, 6);
-    udp_send("255.255.255.255", 9, pkt, sizeof(pkt), 1);
-    /* subnet broadcast too, some routers drop limited broadcast */
-    if (g_local_ip[0]) {
-        char b[48]; copy_str(b, sizeof(b), g_local_ip);
-        char *dot = strrchr(b, '.');
-        if (dot) { strcpy(dot + 1, "255"); udp_send(b, 9, pkt, sizeof(pkt), 1); }
+    for (int port_i = 0; port_i < 2; port_i++) {
+        int port = port_i ? 7 : 9;
+        udp_send("255.255.255.255", port, pkt, sizeof(pkt), 1);
+        /* subnet broadcast too, some routers drop limited broadcast */
+        if (g_local_ip[0]) {
+            char b[48]; copy_str(b, sizeof(b), g_local_ip);
+            char *dot = strrchr(b, '.');
+            if (dot) { strcpy(dot + 1, "255"); udp_send(b, port, pkt, sizeof(pkt), 1); }
+        }
     }
 }
 
@@ -1019,6 +1032,10 @@ static void session_pump(void) {
                 int on = strstr(msg, "Active") || strstr(msg, "\"On\"") ||
                          strstr(msg, "Screen On");
                 d->assumed_on = on ? 1 : 0; d->power_known = 1;
+                d->power_state = on ? PWR_ON : PWR_OFF;
+                d->power_retries = 0; d->power_next_try_ms = 0;
+                copy_str(d->power_diag, sizeof(d->power_diag),
+                         "LG getPowerState reply");
                 d->power_checked_ms = now_ms();
                 boot_log("power %s (LG) = %s", d->name, on ? "ON" : "OFF");
             } else if (strstr(msg, "\"error\"")) {
@@ -1461,6 +1478,7 @@ static int adb_socket_alive(void) {
     }
     return 1;
 }
+static int g_adb_sig_only = 0; /* probe: never send pubkey/prompt */
 static int adb_connect_once(int idx, int attempt) {
     Device *d = &g_devs[idx];
     if (g_adb_dev == idx && g_adb_sock >= 0) {
@@ -1476,7 +1494,7 @@ static int adb_connect_once(int idx, int attempt) {
              g_adb_fingerprint);
     set_status("Connecting to %s (ADB)...", d->name);
     draw_screen();
-    int s = tcp_connect_once(d->ip, ADB_PORT, 3000); /* wrapper retries whole handshake */
+    int s = tcp_connect_once(d->ip, ADB_PORT, g_adb_sig_only ? 1500 : 3000); /* wrapper retries whole handshake */
     if (s < 0) {
         boot_log("adb tcp failed stage=%d err=0x%08x",
                  g_net_last_stage, g_net_last_err);
@@ -1500,7 +1518,7 @@ static int adb_connect_once(int idx, int attempt) {
         return -1;
     }
     boot_log("adb CNXN sent");
-    long long deadline = now_ms() + 60000; /* human Allow prompt */
+    long long deadline = now_ms() + (g_adb_sig_only ? 3500 : 60000);
     int auth_rounds = 0, sent_pubkey = 0, sent_sig = 0;
     const char *path = "no-auth";
     while (now_ms() < deadline) {
@@ -1580,6 +1598,12 @@ static int adb_connect_once(int idx, int attempt) {
                 sent_sig = 1;
                 path = "signature (no prompt)";
                 boot_log("adb signature sent (%d bytes)", slen);
+            } else if (g_adb_sig_only) {
+                free(payload);
+                boot_log("adb sig-only probe: signature not accepted, aborting (no prompt)");
+                adb_close();
+                set_status("%s not authorized for ADB probe", d->name);
+                return -1;
             } else if (!sent_pubkey) {
                 /* Second token: signature not recognized -> public
                    key, TV shows Allow prompt. */
@@ -1645,6 +1669,7 @@ static int adb_connect_once(int idx, int attempt) {
 static int adb_connect(int idx) {
     if (g_adb_dev == idx && g_adb_sock >= 0 && adb_socket_alive())
         return 0;
+    if (g_adb_sig_only) return adb_connect_once(idx, 1);
     for (int attempt = 1; attempt <= 3; attempt++) {
         if (adb_connect_once(idx, attempt) == 0) return 0;
         /* Pairing-cancel / auth-loop statuses are user-actionable
@@ -1971,30 +1996,19 @@ static int tv_key(int idx, const char *action) {
 }
 static void tv_power_toggle(int idx) {
     Device *d = &g_devs[idx];
-    if (d->assumed_on) {
-        if (tv_key(idx, "poweroff") == 0 || d->platform == PL_ROKU) {
-            /* Roku PowerOff may not exist on old models; fall back to Power */
-            d->assumed_on = 0; d->power_known = 1;
-            set_status("%s power off sent", d->name);
-        }
+    /* Network-only truth: only a definite On toggles off; Off /
+       No reply / Checking all run the aggressive wake sequence. */
+    if (d->power_state == PWR_ON) {
+        tv_key(idx, "poweroff");
+        d->power_state = PWR_CHECKING; d->power_known = 0;
+        copy_str(d->power_diag, sizeof(d->power_diag),
+                 "power off sent, verifying");
+        set_status("%s power off sent", d->name);
+        /* verify shortly via sweep retries */
+        d->power_next_try_ms = now_ms() + 1500;
+        d->power_retries = 0;
     } else {
-        if (d->mac[0]) wol_send(d->mac);
-        if (d->platform == PL_LG) {
-            set_status(d->mac[0] ? "Wake-on-LAN sent to %s (LG has no network power-on)"
-                                 : "LG needs MAC for Wake-on-LAN (Triangle > Edit)", d->name);
-        } else if (platform_is_adb(d->platform)) {
-            if (tv_key(idx, "poweron") == 0)
-                set_status("%s wake sent", d->name);
-            else
-                set_status("%s didn't wake - deep sleep kills ADB%s",
-                           d->name,
-                           d->mac[0] ? " (WoL sent)" :
-                                       " (add MAC in Edit for WoL)");
-        } else {
-            tv_key(idx, "poweron");
-            set_status("%s power on sent", d->name);
-        }
-        d->assumed_on = 1; d->power_known = 1;
+        wake_start(idx);
     }
     save_config();
 }
@@ -3917,134 +3931,158 @@ static void theme_anim_pump(void) {
 static void light_power_toggle(int idx) {
     if (g_anim_dev == idx) theme_stop(0);
     Device *d = &g_devs[idx];
-    d->assumed_on = !d->assumed_on; d->power_known = 1;
+    d->assumed_on = !d->assumed_on;
     light_apply(idx, 0);
+    d->power_state = PWR_CHECKING; d->power_known = 0;
+    d->power_retries = 0; d->power_next_try_ms = now_ms() + 800;
+    copy_str(d->power_diag, sizeof(d->power_diag),
+             "toggle sent, verifying over network");
     set_status("%s %s", d->name, d->assumed_on ? "on" : "off");
     save_config();
 }
 
 
-/* ---------------- real power-state fetch (async) ----------------
- * On launch / entering Home / every 30s on Home / Select on Home,
- * probe each device's REAL power state, one at a time, fully
- * nonblocking (epoll slices in the main loop -- UI never waits).
- * Until a probe answers, power_known=0 and the button is grey
- * (unknown), never a stale red/green guess from config.
- *   Roku:    GET :8060/query/device-info <power-mode>
- *   Samsung: GET :8001/api/v2/ device.PowerState
- *   LG:      only via an already-open registered session
- *            (ssap tvpower getPowerState); otherwise TCP :3000
- *            reachability alone can't tell standby from on, so
- *            it stays unknown rather than guessing. Never pairs
- *            just to check status.
- *   Fire/Android: only over an already-authenticated ADB
- *            connection (dumpsys power mWakefulness); otherwise
- *            TCP :5555 reachability = unknown. Never triggers
- *            the Allow prompt just to check status.
- *   Govee:   LAN devStatus UDP :4003   WiZ: getPilot UDP :38899
- *   LIFX:    Light GetPower(101) UDP :56700
- *   Yeelight:TCP :55443 get_prop power/bright
- *   Hue:     GET :80/api/<user>/lights/<id> state.on/bri
- *   Nanoleaf:GET :16021/api/v1/<token>/state/on
- * Unreachable/timeout keeps the last known state if we have one,
- * else stays grey. Brightness/color refresh where reported. */
+/* ---------------- real power-state fetch (v01.20) ----------------
+ * Android parity: fetch IMMEDIATELY on open / Home / resume,
+ * ALL devices in PARALLEL (one nonblocking probe slot each),
+ * network-only truth: Checking (grey) -> On (green) / Off (red)
+ * from the device's actual reply, or No reply (amber) after
+ * retries. Stored state is never shown as fact.
+ *   Roku device-info power-mode | Samsung /api/v2/ PowerState
+ *   LG getPowerState over live session (else No reply)
+ *   Fire/Android signature-only ADB connect (never Allow prompt)
+ *     + dumpsys mWakefulness
+ *   Govee devStatus | WiZ getPilot | LIFX GetPower | Yeelight
+ *   get_prop | Hue state.on | Nanoleaf state/on
+ * Aggressive wake (below): rediscover, repeated WoL, Roku
+ * PowerOn+Home, Fire ADB wake, 15s probe loop, stage diagnostics
+ * in Settings > Power diagnostics + boot.log. */
 static int g_screen; /* fwd: defined with UI state; SCR_HOME=0 */
-static int g_pwr_idx = -1;        /* device being probed, -1 idle */
-static int g_pwr_sock = -1;
-static int g_pwr_epoll = -1;
-static int g_pwr_stage = 0;       /* 0 connect 1 send 2 recv */
-static int g_pwr_udp = 0;
-static long long g_pwr_deadline = 0;
-static char g_pwr_req[1024];
-static int g_pwr_req_len = 0, g_pwr_sent = 0;
-static unsigned char g_pwr_buf[8192];
-static int g_pwr_len = 0;
+static int udp_listen_socket(int port, int broadcast); /* discovery, below */
+static void wake_start(int idx);
+typedef struct {
+    int active, sock, epoll, stage, udp;
+    long long deadline;
+    char req[1024]; int req_len, sent;
+    unsigned char buf[8192]; int len;
+} PwrSlot;
+static PwrSlot g_pwr[MAX_DEVICES];
 static long long g_pwr_last_sweep = 0;
-static int g_pwr_sweep_next = 0;  /* next device index to probe */
 static int g_pwr_sweeping = 0;
-
-static void pwr_close_sock(void) {
-    if (g_pwr_epoll >= 0) sceNetEpollDestroy(g_pwr_epoll);
-    if (g_pwr_sock >= 0) sceNetSocketClose(g_pwr_sock);
-    g_pwr_epoll = g_pwr_sock = -1;
-    g_pwr_idx = -1; g_pwr_len = 0; g_pwr_sent = 0;
+static void power_refresh_all(void);
+static void pwr_set_state(int idx, int state, const char *diag) {
+    if (idx < 0 || idx >= g_ndevs) return;
+    Device *d = &g_devs[idx];
+    d->power_state = state;
+    d->power_known = (state == PWR_ON || state == PWR_OFF);
+    if (state == PWR_ON) d->assumed_on = 1;
+    if (state == PWR_OFF) d->assumed_on = 0;
+    if (diag) copy_str(d->power_diag, sizeof(d->power_diag), diag);
+    d->power_checked_ms = now_ms();
 }
-static void pwr_finish(int known, int on) {
-    if (g_pwr_idx >= 0 && g_pwr_idx < g_ndevs) {
-        Device *d = &g_devs[g_pwr_idx];
-        d->power_checked_ms = now_ms();
-        if (known) {
-            if (!d->power_known || d->assumed_on != on)
-                boot_log("power %s (%s) = %s", d->name,
-                         PLATFORM_NAMES[d->platform], on ? "ON" : "OFF");
-            d->assumed_on = on; d->power_known = 1;
-        } else if (!d->power_known) {
-            boot_log("power %s (%s) = unknown (no answer)",
-                     d->name, PLATFORM_NAMES[d->platform]);
-        }
+static void pwr_slot_close(int idx) {
+    PwrSlot *s = &g_pwr[idx];
+    if (s->epoll >= 0) sceNetEpollDestroy(s->epoll);
+    if (s->sock >= 0) sceNetSocketClose(s->sock);
+    memset(s, 0, sizeof(*s)); s->sock = s->epoll = -1;
+}
+static void pwr_finish(int idx, int known, int on, const char *diag) {
+    pwr_slot_close(idx);
+    if (idx < 0 || idx >= g_ndevs) return;
+    Device *d = &g_devs[idx];
+    if (known) {
+        d->power_retries = 0;
+        pwr_set_state(idx, on ? PWR_ON : PWR_OFF, diag);
+        boot_log("power %s (%s) = %s [%s]", d->name,
+                 PLATFORM_NAMES[d->platform], on ? "ON" : "OFF",
+                 diag ? diag : "");
+        return;
     }
-    pwr_close_sock();
+    /* retry twice with backoff, then amber No reply */
+    if (d->power_retries < 2) {
+        d->power_retries++;
+        d->power_next_try_ms = now_ms() + (d->power_retries == 1 ? 600 : 1200);
+        pwr_set_state(idx, PWR_CHECKING, diag);
+        boot_log("power %s no answer, retry %d [%s]", d->name,
+                 d->power_retries, diag ? diag : "");
+    } else {
+        pwr_set_state(idx, PWR_NO_REPLY, diag);
+        boot_log("power %s (%s) = NO REPLY [%s]", d->name,
+                 PLATFORM_NAMES[d->platform], diag ? diag : "");
+    }
 }
 static void power_refresh_all(void) {
-    if (!g_net_ready || g_ndevs == 0) return;
-    g_pwr_sweeping = 1; g_pwr_sweep_next = 0;
+    if (g_ndevs == 0) return;
+    g_pwr_sweeping = 1;
     g_pwr_last_sweep = now_ms();
+    for (int i = 0; i < g_ndevs; i++) {
+        if (g_pwr[i].active) continue;
+        g_devs[i].power_retries = 0;
+        g_devs[i].power_next_try_ms = 0;
+        pwr_set_state(i, PWR_CHECKING, "checking (network fetch)");
+    }
+    boot_log("power sweep: %d devices, parallel, immediate", g_ndevs);
 }
-/* Build probe for device; returns 1 TCP, 2 UDP, 0 = handled inline
-   (LG/ADB session state or nothing safe to ask). */
-static int pwr_build(Device *d) {
-    g_pwr_len = 0; g_pwr_sent = 0; g_pwr_stage = 0;
+static void power_refresh_one(int idx) {
+    if (idx < 0 || idx >= g_ndevs || g_pwr[idx].active) return;
+    g_pwr_sweeping = 1;
+    g_devs[idx].power_retries = 0;
+    g_devs[idx].power_next_try_ms = 0;
+    pwr_set_state(idx, PWR_CHECKING, "checking (network fetch)");
+}
+static int pwr_build(int idx, PwrSlot *s) {
+    Device *d = &g_devs[idx];
+    s->len = 0; s->sent = 0; s->stage = 0;
     switch (d->platform) {
     case PL_ROKU:
-        g_pwr_req_len = snprintf(g_pwr_req, sizeof(g_pwr_req),
+        s->req_len = snprintf(s->req, sizeof(s->req),
             "GET /query/device-info HTTP/1.0\r\nHost: %s:8060\r\n"
             "Connection: close\r\n\r\n", d->ip);
         return 1;
     case PL_SAMSUNG:
-        g_pwr_req_len = snprintf(g_pwr_req, sizeof(g_pwr_req),
+        s->req_len = snprintf(s->req, sizeof(s->req),
             "GET /api/v2/ HTTP/1.0\r\nHost: %s:8001\r\n"
             "Connection: close\r\n\r\n", d->ip);
         return 1;
     case PL_HUE: {
         if (!d->token[0]) return 0;
         const char *lid = d->extra[0] ? d->extra : "1";
-        g_pwr_req_len = snprintf(g_pwr_req, sizeof(g_pwr_req),
+        s->req_len = snprintf(s->req, sizeof(s->req),
             "GET /api/%s/lights/%s HTTP/1.0\r\nHost: %s:80\r\n"
             "Connection: close\r\n\r\n", d->token, lid, d->ip);
         return 1;
     }
     case PL_NANOLEAF:
         if (!d->token[0]) return 0;
-        g_pwr_req_len = snprintf(g_pwr_req, sizeof(g_pwr_req),
+        s->req_len = snprintf(s->req, sizeof(s->req),
             "GET /api/v1/%s/state HTTP/1.0\r\nHost: %s:16021\r\n"
             "Connection: close\r\n\r\n", d->token, d->ip);
         return 1;
     case PL_YEELIGHT:
-        g_pwr_req_len = snprintf(g_pwr_req, sizeof(g_pwr_req),
+        s->req_len = snprintf(s->req, sizeof(s->req),
             "{\"id\":9,\"method\":\"get_prop\",\"params\":"
             "[\"power\",\"bright\"]}\r\n");
         return 1;
     case PL_GOVEE: {
         const char *m = "{\"msg\":{\"cmd\":\"devStatus\",\"data\":{}}}";
-        g_pwr_req_len = (int)strlen(m);
-        memcpy(g_pwr_req, m, g_pwr_req_len);
+        s->req_len = (int)strlen(m);
+        memcpy(s->req, m, s->req_len);
         return 2;
     }
     case PL_WIZ: {
         const char *m = "{\"id\":9,\"method\":\"getPilot\",\"params\":{}}";
-        g_pwr_req_len = (int)strlen(m);
-        memcpy(g_pwr_req, m, g_pwr_req_len);
+        s->req_len = (int)strlen(m);
+        memcpy(s->req, m, s->req_len);
         return 2;
     }
     case PL_LIFX: {
         unsigned char target[6];
         int have = hex_bytes(d->extra, target, 6) == 6;
-        g_pwr_req_len = lifx_packet((unsigned char *)g_pwr_req, 101,
-                                    have ? target : NULL, NULL, 0, 1);
+        s->req_len = lifx_packet((unsigned char *)s->req, 101,
+                                 have ? target : NULL, NULL, 0, 1);
         return 2;
     }
-    default:
-        return 0; /* LG / Fire / Android handled inline */
+    default: return 0;
     }
 }
 static int pwr_port(Device *d) {
@@ -4060,108 +4098,133 @@ static int pwr_port(Device *d) {
     default: return 0;
     }
 }
+/* Fire/Android signature-only probe: connects with signature only
+ * (aborts before public key, so Allow can NEVER appear), then
+ * dumpsys. Socket kept for reuse. Never over a live shell/queue. */
+static void pwr_probe_adb(int idx) {
+    Device *d = &g_devs[idx];
+    if (g_adb_dev == idx && g_adb_sock >= 0 &&
+        (g_adb_shell_remote || g_adb_keyq_n > 0)) {
+        pwr_finish(idx, 0, 0, "ADB busy (keys queued)");
+        return;
+    }
+    g_adb_sig_only = 1;
+    int ok = adb_connect(idx);
+    g_adb_sig_only = 0;
+    if (ok < 0) {
+        char diag[112];
+        snprintf(diag, sizeof(diag), "ADB sig-only connect failed: %.60s",
+                 g_status);
+        pwr_finish(idx, 0, 0, diag);
+        return;
+    }
+    char out[2048];
+    if (adb_shell_once(idx, "dumpsys power | grep mWakefulness",
+                       out, sizeof(out)) == 0) {
+        if (strstr(out, "Awake"))
+            pwr_finish(idx, 1, 1, "ADB dumpsys mWakefulness=Awake");
+        else if (strstr(out, "Asleep") || strstr(out, "Dozing"))
+            pwr_finish(idx, 1, 0, "ADB dumpsys mWakefulness=Asleep");
+        else pwr_finish(idx, 0, 0, "ADB dumpsys: no mWakefulness");
+    } else pwr_finish(idx, 0, 0, "ADB dumpsys failed");
+    (void)d;
+}
 static int pwr_start(int idx) {
     Device *d = &g_devs[idx];
-    g_pwr_idx = idx;
-    if (!d->ip[0]) { pwr_finish(0, 0); return 0; }
-    /* LG: ask over the live registered session if we have one;
-       the reply lands in session_pump (id "pwr"). No session =
-       unknown (standby still answers TCP, can't distinguish). */
+    PwrSlot *s = &g_pwr[idx];
+    if (s->active) return 1;
+    if (!g_net_ready) { pwr_finish(idx, 0, 0, "Wi-Fi not ready"); return 0; }
+    if (!d->ip[0]) { pwr_finish(idx, 0, 0, "no IP saved"); return 0; }
     if (d->platform == PL_LG) {
-        if (g_session_dev == idx && g_ws.sock >= 0 && g_session_ready)
+        if (g_session_dev == idx && g_ws.sock >= 0 && g_session_ready) {
             ws_send_text(&g_ws,
                 "{\"type\":\"request\",\"id\":\"pwr\",\"uri\":"
                 "\"ssap://com.webos.service.tvpower/power/getPowerState\"}");
-        else d->power_checked_ms = now_ms();
-        g_pwr_idx = -1;
+            /* reply in session_pump sets state; timeout via retries:
+               mark next try so a silent LG ends No reply, not stuck */
+            d->power_next_try_ms = now_ms() + 2000;
+            copy_str(d->power_diag, sizeof(d->power_diag),
+                     "LG getPowerState sent, awaiting reply");
+        } else pwr_finish(idx, 0, 0, "LG: no live session (open pad once)");
         return 0;
     }
-    /* Fire/Android: only over an already-authenticated ADB link;
-       never pop the Allow prompt for a status check. dumpsys is
-       a one-shot shell (fast, local) -- only when connected. */
-    if (platform_is_adb(d->platform)) {
-        /* Never probe over a live persistent shell / queued keys:
-           a one-shot dumpsys there consumed shell-channel packets
-           and, on failure, adb_shell() closed + reconnected --
-           surfacing as a CNXN handshake failure on the pad.
-           Keep the last known state instead. And use shell_once:
-           a status check must never trigger a reconnect. */
-        if (g_adb_dev == idx && g_adb_sock >= 0 &&
-            !g_adb_shell_remote && g_adb_keyq_n == 0 &&
-            adb_socket_alive()) {
-            char out[2048];
-            if (adb_shell_once(idx,
-                               "dumpsys power | grep mWakefulness",
-                               out, sizeof(out)) == 0) {
-                if (strstr(out, "Awake")) pwr_finish(1, 1);
-                else if (strstr(out, "Asleep") || strstr(out, "Dozing"))
-                    pwr_finish(1, 0);
-                else pwr_finish(0, 0);
-                return 0;
-            }
-        }
-        d->power_checked_ms = now_ms();
-        g_pwr_idx = -1;
-        return 0;
-    }
-    int kind = pwr_build(d);
-    if (!kind) { d->power_checked_ms = now_ms(); g_pwr_idx = -1; return 0; }
-    g_pwr_udp = (kind == 2);
-    int s = sceNetSocket("cc-pwr", SCE_NET_AF_INET,
-                         g_pwr_udp ? SCE_NET_SOCK_DGRAM : SCE_NET_SOCK_STREAM,
-                         g_pwr_udp ? SCE_NET_IPPROTO_UDP : SCE_NET_IPPROTO_TCP);
-    if (s < 0) { pwr_finish(0, 0); return 0; }
+    if (platform_is_adb(d->platform)) { pwr_probe_adb(idx); return 0; }
+    int kind = pwr_build(idx, s);
+    if (!kind) { pwr_finish(idx, 0, 0, "not paired (no token)"); return 0; }
+    s->udp = (kind == 2);
+    int sock = sceNetSocket("cc-pwr", SCE_NET_AF_INET,
+        s->udp ? SCE_NET_SOCK_DGRAM : SCE_NET_SOCK_STREAM,
+        s->udp ? SCE_NET_IPPROTO_UDP : SCE_NET_IPPROTO_TCP);
+    if (sock < 0) { pwr_finish(idx, 0, 0, "socket failed"); return 0; }
     int one = 1;
-    sceNetSetsockopt(s, SCE_NET_SOL_SOCKET, SCE_NET_SO_NBIO, &one, sizeof(one));
-    sceNetSetsockopt(s, SCE_NET_SOL_SOCKET, SCE_NET_SO_BROADCAST, &one, sizeof(one));
-    g_pwr_sock = s;
-    g_pwr_deadline = now_ms() + 1800;
+    sceNetSetsockopt(sock, SCE_NET_SOL_SOCKET, SCE_NET_SO_NBIO, &one, sizeof(one));
+    sceNetSetsockopt(sock, SCE_NET_SOL_SOCKET, SCE_NET_SO_BROADCAST, &one, sizeof(one));
+    s->sock = sock; s->active = 1;
+    s->deadline = now_ms() + 1800;
     SceNetSockaddrIn a;
-    if (fill_addr(&a, d->ip, pwr_port(d)) < 0) { pwr_finish(0, 0); return 0; }
-    if (g_pwr_udp) {
+    if (fill_addr(&a, d->ip, pwr_port(d)) < 0) {
+        char diag[112]; snprintf(diag, sizeof(diag), "bad IP %s", d->ip);
+        pwr_finish(idx, 0, 0, diag); return 0;
+    }
+    if (s->udp) {
         if (d->platform == PL_GOVEE) {
-            /* Govee replies to sender:4002 (fixed), not ephemeral */
             SceNetSockaddrIn ba;
             if (fill_addr(&ba, "0.0.0.0", 4002) == 0)
-                sceNetBind(s, (SceNetSockaddr *)&ba, sizeof(ba));
+                sceNetBind(sock, (SceNetSockaddr *)&ba, sizeof(ba));
         }
-        sceNetSendto(s, g_pwr_req, g_pwr_req_len, 0,
+        sceNetSendto(sock, s->req, s->req_len, 0,
                      (SceNetSockaddr *)&a, sizeof(a));
-        g_pwr_stage = 2;
+        s->stage = 2;
     } else {
-        sceNetConnect(s, (SceNetSockaddr *)&a, sizeof(a));
-        g_pwr_stage = 0;
+        sceNetConnect(sock, (SceNetSockaddr *)&a, sizeof(a));
+        s->stage = 0;
     }
-    g_pwr_epoll = sceNetEpollCreate("cc-pwr", 0);
-    if (g_pwr_epoll >= 0) {
+    s->epoll = sceNetEpollCreate("cc-pwr", 0);
+    if (s->epoll >= 0) {
         SceNetEpollEvent ev; memset(&ev, 0, sizeof(ev));
         ev.events = SCE_NET_EPOLLIN | SCE_NET_EPOLLOUT |
                     SCE_NET_EPOLLERR | SCE_NET_EPOLLHUP;
-        ev.data.fd = s;
-        sceNetEpollControl(g_pwr_epoll, SCE_NET_EPOLL_CTL_ADD, s, &ev);
+        ev.data.fd = sock;
+        sceNetEpollControl(s->epoll, SCE_NET_EPOLL_CTL_ADD, sock, &ev);
     }
     return 1;
 }
-static void pwr_parse(void) {
-    Device *d = &g_devs[g_pwr_idx];
-    g_pwr_buf[g_pwr_len < (int)sizeof(g_pwr_buf) ? g_pwr_len
-                : (int)sizeof(g_pwr_buf) - 1] = 0;
-    const char *b = (const char *)g_pwr_buf;
+static void pwr_parse(int idx) {
+    Device *d = &g_devs[idx];
+    PwrSlot *s = &g_pwr[idx];
+    s->buf[s->len < (int)sizeof(s->buf) ? s->len
+           : (int)sizeof(s->buf) - 1] = 0;
+    const char *b = (const char *)s->buf;
     int known = 0, on = 0, num;
+    char diag[112];
+    snprintf(diag, sizeof(diag), "%s %s: %d bytes reply",
+             PLATFORM_NAMES[d->platform], d->ip, s->len);
     switch (d->platform) {
     case PL_ROKU:
         if (strstr(b, "<power-mode>PowerOn")) { known = 1; on = 1; }
         else if (strstr(b, "<power-mode>")) { known = 1; on = 0; }
-        if (known && !d->mac[0]) find_mac(b, d->mac, sizeof(d->mac));
+        if (known) {
+            char pm[48] = "";
+            const char *p = strstr(b, "<power-mode>");
+            if (p) snprintf(pm, sizeof(pm), "%.32s", p + 12);
+            char *e = strchr(pm, '<'); if (e) *e = 0;
+            snprintf(diag, sizeof(diag), "Roku %s power-mode=%s",
+                     d->ip, pm);
+            if (!d->mac[0] && find_mac(b, d->mac, sizeof(d->mac)))
+                save_config();
+        }
         break;
     case PL_SAMSUNG: {
         char ps[32];
         if (json_str(b, "PowerState", ps, sizeof(ps))) {
             known = 1; on = !strcasecmp(ps, "on");
+            snprintf(diag, sizeof(diag), "Samsung %s PowerState=%s",
+                     d->ip, ps);
         } else if (strstr(b, "Samsung") || strstr(b, "samsung")) {
-            known = 1; on = 1; /* API answering, no PowerState field */
+            known = 1; on = 1;
         }
-        if (known && !d->mac[0]) find_mac(b, d->mac, sizeof(d->mac));
+        if (known && !d->mac[0] && find_mac(b, d->mac, sizeof(d->mac)))
+            save_config();
         break;
     }
     case PL_HUE:
@@ -4197,88 +4260,249 @@ static void pwr_parse(void) {
             d->brightness = clampi(num, 1, 100);
         break;
     case PL_LIFX:
-        /* StatePower(107): payload power u16 at offset 36 */
-        if (g_pwr_len >= 38 && (g_pwr_buf[32] | (g_pwr_buf[33] << 8)) == 107) {
+        if (s->len >= 38 && (s->buf[32] | (s->buf[33] << 8)) == 107) {
             unsigned short lvl;
-            memcpy(&lvl, g_pwr_buf + 36, 2);
+            memcpy(&lvl, s->buf + 36, 2);
             known = 1; on = lvl > 0;
         }
         break;
     default: break;
     }
-    pwr_finish(known, on);
+    if (!known)
+        snprintf(diag, sizeof(diag), "%s %s: reply, no state field",
+                 PLATFORM_NAMES[d->platform], d->ip);
+    pwr_finish(idx, known, on, diag);
 }
-/* Main-loop pump: advance the current probe, start the next. */
+/* ---- aggressive wake (v01.20, Android v7.7/v7.8 parity) ---- */
+static int g_wake_idx = -1;
+static long long g_wake_start = 0, g_wake_next = 0;
+static int g_wake_stage = 0;
+static void wake_diag(int idx, const char *fmt, ...) {
+    char buf[112];
+    va_list ap; va_start(ap, fmt);
+    vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    copy_str(g_devs[idx].power_diag, sizeof(g_devs[idx].power_diag), buf);
+    boot_log("wake %s: %s", g_devs[idx].name, buf);
+}
+/* SSDP rediscovery for Roku: refresh IP/MAC if DHCP moved it. */
+static void wake_rediscover_roku(int idx) {
+    Device *d = &g_devs[idx];
+    int s = udp_listen_socket(0, 1);
+    if (s < 0) { wake_diag(idx, "rediscover: socket failed"); return; }
+    const char *m =
+        "M-SEARCH * HTTP/1.1\r\nHost: 239.255.255.250:1900\r\n"
+        "Man: \"ssdp:discover\"\r\nMX: 1\r\nST: roku:ecp\r\n\r\n";
+    SceNetSockaddrIn a;
+    if (fill_addr(&a, "239.255.255.250", 1900) == 0)
+        for (int i = 0; i < 3; i++)
+            sceNetSendto(s, m, strlen(m), 0, (SceNetSockaddr *)&a, sizeof(a));
+    long long deadline = now_ms() + 1200;
+    int found = 0;
+    while (now_ms() < deadline) {
+        char buf[2048];
+        SceNetSockaddrIn from; unsigned int fl = sizeof(from);
+        int r = sceNetRecvfrom(s, buf, sizeof(buf) - 1, 0,
+                               (SceNetSockaddr *)&from, &fl);
+        if (r <= 0) { sceKernelDelayThread(30 * 1000); continue; }
+        buf[r] = 0;
+        char ip[48] = "";
+        sceNetInetNtop(SCE_NET_AF_INET, &from.sin_addr, ip, sizeof(ip));
+        if (!ip[0]) continue;
+        found++;
+        /* verify + learn MAC/name from device-info */
+        char resp[4096]; int st = 0;
+        if (http_request(ip, 8060, "GET", "/query/device-info", "",
+                         resp, sizeof(resp), &st) > 0) {
+            char mac[24] = "";
+            find_mac(http_body(resp), mac, sizeof(mac));
+            if (!strcmp(ip, d->ip) ||
+                (d->mac[0] && mac[0] && !strcasecmp(mac, d->mac)) ||
+                found == 1) {
+                if (strcmp(ip, d->ip)) {
+                    wake_diag(idx, "rediscover: IP %s -> %s", d->ip, ip);
+                    copy_str(d->ip, sizeof(d->ip), ip);
+                }
+                if (mac[0] && strcmp(mac, d->mac)) {
+                    copy_str(d->mac, sizeof(d->mac), mac);
+                }
+                save_config();
+                wake_diag(idx, "rediscover: Roku at %s MAC %s",
+                          d->ip, d->mac[0] ? d->mac : "(unknown)");
+                break;
+            }
+        }
+    }
+    if (!found) wake_diag(idx, "rediscover: no Roku answered SSDP");
+    sceNetSocketClose(s);
+}
+static void wake_send_round(int idx) {
+    Device *d = &g_devs[idx];
+    if (d->mac[0]) {
+        wol_send(d->mac); /* ports 9+7, limited+subnet broadcast */
+        wake_diag(idx, "stage %d: WoL x2 ports to %s",
+                  g_wake_stage, d->mac);
+    } else wake_diag(idx, "stage %d: no MAC for WoL (Edit > MAC)",
+                     g_wake_stage);
+    char buf[512]; int st = 0;
+    if (d->platform == PL_ROKU) {
+        http_request(d->ip, 8060, "POST", "/keypress/PowerOn", "",
+                     buf, sizeof(buf), &st);
+        wake_diag(idx, "stage %d: Roku PowerOn -> HTTP %d",
+                  g_wake_stage, st);
+        http_request(d->ip, 8060, "POST", "/keypress/Home", "",
+                     buf, sizeof(buf), &st);
+    } else if (platform_is_adb(d->platform)) {
+        g_adb_sig_only = 1;
+        int ok = adb_connect(idx);
+        g_adb_sig_only = 0;
+        if (ok == 0) {
+            char out[256];
+            adb_shell_once(idx, "input keyevent 224", out, sizeof(out));
+            wake_diag(idx, "stage %d: ADB WAKEUP sent", g_wake_stage);
+        } else wake_diag(idx, "stage %d: ADB unreachable (deep sleep?)",
+                         g_wake_stage);
+    } else if (d->platform == PL_SAMSUNG) {
+        http_request(d->ip, 8001, "GET", "/api/v2/", "",
+                     buf, sizeof(buf), &st);
+        wake_diag(idx, "stage %d: Samsung WoL + api ping HTTP %d",
+                  g_wake_stage, st);
+    } else if (d->platform == PL_LG) {
+        wake_diag(idx, "stage %d: LG WoL only (no network power-on)",
+                  g_wake_stage);
+    }
+}
+static void wake_start(int idx) {
+    Device *d = &g_devs[idx];
+    g_wake_idx = idx; g_wake_stage = 0;
+    g_wake_start = now_ms(); g_wake_next = 0;
+    pwr_set_state(idx, PWR_CHECKING, "waking...");
+    set_status("Waking %s...", d->name);
+    draw_screen();
+    if (d->platform == PL_ROKU) wake_rediscover_roku(idx);
+    wake_send_round(idx);
+    g_wake_stage = 1;
+    g_wake_next = now_ms() + 2500;
+    power_refresh_one(idx);
+}
+static void wake_pump(void) {
+    if (g_wake_idx < 0) return;
+    int idx = g_wake_idx;
+    Device *d = &g_devs[idx];
+    if (d->power_state == PWR_ON) {
+        wake_diag(idx, "awake after %llds (stage %d)",
+                  (now_ms() - g_wake_start) / 1000, g_wake_stage);
+        set_status("%s is on", d->name);
+        g_wake_idx = -1;
+        return;
+    }
+    if (now_ms() - g_wake_start > 15000) {
+        wake_diag(idx, "wake failed after 15s - Fast TV start / "
+                  "network standby on? MAC %s",
+                  d->mac[0] ? d->mac : "missing");
+        set_status("%s didn't wake - see Settings > Power diagnostics",
+                   d->name);
+        g_wake_idx = -1;
+        power_refresh_one(idx);
+        return;
+    }
+    if (now_ms() >= g_wake_next) {
+        wake_send_round(idx);
+        g_wake_stage++;
+        g_wake_next = now_ms() + 3000;
+        power_refresh_one(idx);
+    }
+}
+/* Main-loop pump: start every due probe in parallel, advance all. */
 static void power_pump(void) {
+    wake_pump();
     if (!g_net_ready) return;
     long long t = now_ms();
-    /* periodic refresh while on Home */
-    if (g_screen == 0 /* SCR_HOME */ && !g_pwr_sweeping && g_pwr_idx < 0 &&
-        g_ndevs > 0 && t - g_pwr_last_sweep > 30000)
+    if (g_screen == 0 && !g_pwr_sweeping && g_ndevs > 0 &&
+        t - g_pwr_last_sweep > 30000)
         power_refresh_all();
-    if (g_pwr_idx < 0) {
-        if (!g_pwr_sweeping) return;
-        while (g_pwr_sweep_next < g_ndevs) {
-            int idx = g_pwr_sweep_next++;
-            if (pwr_start(idx)) return; /* async probe running */
+    int any = 0;
+    for (int i = 0; i < g_ndevs; i++) {
+        Device *d = &g_devs[i];
+        if (d->power_state != PWR_CHECKING) continue;
+        any = 1;
+        if (g_pwr[i].active) continue;
+        if (t < d->power_next_try_ms) continue;
+        /* LG awaiting session reply: next_try is its timeout */
+        if (d->platform == PL_LG && d->power_next_try_ms &&
+            strstr(d->power_diag, "awaiting")) {
+            pwr_finish(i, 0, 0, "LG getPowerState: no reply");
+            continue;
         }
-        g_pwr_sweeping = 0;
-        return;
+        pwr_start(i);
     }
-    if (t > g_pwr_deadline) { if (g_pwr_len > 0) pwr_parse(); else pwr_finish(0, 0); return; }
-    SceNetEpollEvent ev;
-    int n = g_pwr_epoll >= 0 ? sceNetEpollWait(g_pwr_epoll, &ev, 1, 0) : 0;
-    if (g_pwr_stage == 0) {           /* TCP connecting */
-        if (n <= 0) return;
-        int soerr = 0; unsigned int el = sizeof(soerr);
-        sceNetGetsockopt(g_pwr_sock, SCE_NET_SOL_SOCKET,
-                         SCE_NET_SO_ERROR, &soerr, &el);
-        if (soerr) { pwr_finish(0, 0); return; }
-        if (ev.events & SCE_NET_EPOLLOUT) g_pwr_stage = 1;
-        return;
-    }
-    if (g_pwr_stage == 1) {           /* sending request */
-        int r = sceNetSend(g_pwr_sock, g_pwr_req + g_pwr_sent,
-                           g_pwr_req_len - g_pwr_sent, 0);
+    for (int i = 0; i < g_ndevs; i++) {
+        PwrSlot *s = &g_pwr[i];
+        if (!s->active) continue;
+        any = 1;
+        if (t > s->deadline) {
+            if (s->len > 0) pwr_parse(i);
+            else {
+                char diag[112];
+                snprintf(diag, sizeof(diag), "%s %s:%d timeout",
+                         PLATFORM_NAMES[g_devs[i].platform],
+                         g_devs[i].ip, pwr_port(&g_devs[i]));
+                pwr_finish(i, 0, 0, diag);
+            }
+            continue;
+        }
+        SceNetEpollEvent ev; memset(&ev, 0, sizeof(ev));
+        int n = s->epoll >= 0 ? sceNetEpollWait(s->epoll, &ev, 1, 0) : 0;
+        if (s->stage == 0) {
+            if (n <= 0) continue;
+            int soerr = 0; unsigned int el = sizeof(soerr);
+            sceNetGetsockopt(s->sock, SCE_NET_SOL_SOCKET,
+                             SCE_NET_SO_ERROR, &soerr, &el);
+            if (soerr) {
+                char diag[112];
+                snprintf(diag, sizeof(diag), "connect err 0x%08x", soerr);
+                pwr_finish(i, 0, 0, diag);
+                continue;
+            }
+            if (ev.events & SCE_NET_EPOLLOUT) s->stage = 1;
+            continue;
+        }
+        if (s->stage == 1) {
+            int r = sceNetSend(s->sock, s->req + s->sent,
+                               s->req_len - s->sent, 0);
+            if (r > 0) {
+                s->sent += r;
+                if (s->sent >= s->req_len) s->stage = 2;
+            } else if (r < 0 && net_errno() != SCE_NET_EAGAIN &&
+                       net_errno() != SCE_NET_EWOULDBLOCK) {
+                pwr_finish(i, 0, 0, "send failed");
+            }
+            continue;
+        }
+        int r = sceNetRecv(s->sock, s->buf + s->len,
+                           sizeof(s->buf) - 1 - s->len, 0);
         if (r > 0) {
-            g_pwr_sent += r;
-            if (g_pwr_sent >= g_pwr_req_len) g_pwr_stage = 2;
-        } else if (r < 0 && net_errno() != SCE_NET_EAGAIN &&
-                   net_errno() != SCE_NET_EWOULDBLOCK) {
-            pwr_finish(0, 0);
+            s->len += r;
+            if (s->udp) { pwr_parse(i); continue; }
+            if (g_devs[i].platform == PL_YEELIGHT &&
+                memchr(s->buf, '\n', s->len)) { pwr_parse(i); continue; }
+            if (s->len >= (int)sizeof(s->buf) - 1) pwr_parse(i);
+            continue;
         }
-        return;
+        if (r == 0) {
+            if (s->len > 0) pwr_parse(i);
+            else pwr_finish(i, 0, 0, "closed, no data");
+            continue;
+        }
+        int e = net_errno();
+        if (e != SCE_NET_EAGAIN && e != SCE_NET_EWOULDBLOCK &&
+            e != SCE_NET_EINPROGRESS) {
+            if (s->len > 0) pwr_parse(i);
+            else pwr_finish(i, 0, 0, "recv error");
+        }
     }
-    /* stage 2: receiving */
-    if (n <= 0 && !(ev.events & SCE_NET_EPOLLIN)) {
-        /* epoll may miss UDP; try a recv anyway each frame */
-    }
-    int r = sceNetRecv(g_pwr_sock, g_pwr_buf + g_pwr_len,
-                       sizeof(g_pwr_buf) - 1 - g_pwr_len, 0);
-    if (r > 0) {
-        g_pwr_len += r;
-        /* UDP = one datagram, done. TCP: parse once body looks
-           complete or peer closes; Roku/Samsung/Hue close (1.0). */
-        if (g_pwr_udp) { pwr_parse(); return; }
-        if (g_devs[g_pwr_idx].platform == PL_YEELIGHT &&
-            memchr(g_pwr_buf, '\n', g_pwr_len)) { pwr_parse(); return; }
-        if (g_pwr_len >= (int)sizeof(g_pwr_buf) - 1) { pwr_parse(); return; }
-        return;
-    }
-    if (r == 0) {                     /* peer closed */
-        if (g_pwr_len > 0) pwr_parse();
-        else pwr_finish(0, 0);
-        return;
-    }
-    /* r<0: would-block = wait for deadline; hard error = finish */
-    int e = net_errno();
-    if (e != SCE_NET_EAGAIN && e != SCE_NET_EWOULDBLOCK &&
-        e != SCE_NET_EINPROGRESS) {
-        if (g_pwr_len > 0) pwr_parse();
-        else pwr_finish(0, 0);
-    }
+    if (!any) g_pwr_sweeping = 0;
 }
-
 /* ---------------- pairing helpers ---------------- */
 static void pair_device(int idx) {
     Device *d = &g_devs[idx];
@@ -5166,7 +5390,7 @@ static vita2d_pgf *g_font = NULL;
 enum Screen {
     SCR_HOME, SCR_ADD_PLATFORM, SCR_ADD_METHOD, SCR_FOUND,
     SCR_PAD, SCR_LIGHT, SCR_SETTINGS, SCR_EDIT, SCR_KEYBOARD, SCR_ABOUT,
-    SCR_THEMES, SCR_SCENES
+    SCR_THEMES, SCR_SCENES, SCR_DIAG
 };
 static int g_screen = SCR_HOME;
 static int g_focus = 0;          /* focused button id within screen list */
@@ -6179,18 +6403,21 @@ static void draw_home(void) {
         text_at(cx + 88, cy + 36, p.ink, 1.3f, d->name);
         char meta[192];
         int theme_playing = (g_anim_theme >= 0 && g_anim_dev == idx);
-        snprintf(meta, sizeof(meta), "%s  -  %s%s%s%s%s",
-                 PLATFORM_NAMES[d->platform], d->ip,
+        snprintf(meta, sizeof(meta), "%s%s%s%s",
+                 PLATFORM_NAMES[d->platform],
                  d->room[0] ? "  -  " : "", d->room,
                  theme_playing ? "  -  theme playing" :
-                 !d->power_known ? "  -  checking..." :
-                 d->assumed_on ? "  -  on" : "  -  off",
-                 "");
+                 d->power_state == PWR_ON ? "  -  On" :
+                 d->power_state == PWR_OFF ? "  -  Off" :
+                 d->power_state == PWR_NO_REPLY ? "  -  No reply" :
+                 "  -  Checking...");
         text_at(cx + 88, cy + 62, p.sub, 0.95f, meta);
         /* power button with breathing glow when on / press flash */
         int px = cx + cw - 62, py = cy + 10, pr = 27;
-        unsigned int power_c = !d->power_known ? RGBA8(0x8A,0x8F,0x98,0xFF)
-                               : d->assumed_on ? accent() : p.red;
+        unsigned int power_c = d->power_state == PWR_ON ? accent()
+            : d->power_state == PWR_OFF ? p.red
+            : d->power_state == PWR_NO_REPLY ? RGBA8(0xFF,0xB0,0x2E,0xFF)
+            : RGBA8(0x8A,0x8F,0x98,0xFF);
         float pdip = press_dip(300 + idx);
         if (g_animations && ((d->power_known && d->assumed_on) || pdip > 0)) {
             int pulse = 42 + (int)(24 * sinf((float)now_ms() / 380.0f)) +
@@ -7235,7 +7462,7 @@ static void draw_settings(void) {
     draw_header("Settings", subtitle);
     const char *themes[3] = { "OLED true black (Vita 1000)", "LCD dark (Vita 2000)", "Light" };
     char label[192];
-    int y = 92, bh = 30, gap = 2;
+    int y = 88, bh = 28, gap = 1;
     snprintf(label, sizeof(label), "Theme: %s", themes[g_theme]);
     ui_button(180, y, 600, bh, 0, label, 0); y += bh + gap;
     snprintf(label, sizeof(label), "Accent: %s", ACCENT_NAMES[g_accent]);
@@ -7293,10 +7520,37 @@ static void draw_settings(void) {
     snprintf(label, sizeof(label), "Auto-check for updates: %s",
              g_auto_update ? "On (40s after launch)" : "Off");
     ui_button(180, y, 600, bh, 10, label, 0); y += bh + gap;
+    ui_button(180, y, 600, bh, 11, "Power diagnostics", 0); y += bh + gap;
     ui_button(180, y, 600, bh, 6, "Exit app", 0);
     text_center(SCR_W / 2, y + bh + 20, p.sub, 0.9f,
                 "Updates: github.com/" CC_GITHUB_REPO " releases");
     draw_footer("Cross Change   Square Clear key   Circle Back");
+}
+static void draw_diag(void) {
+    Palette p = pal();
+    draw_header("Power diagnostics",
+                "Network-only state - Select refreshes, Circle back");
+    int y = 108;
+    if (g_ndevs == 0)
+        text_center(SCR_W / 2, 260, p.ink, 1.2f, "No devices yet");
+    for (int i = 0; i < g_ndevs && y < SCR_H - 70; i++) {
+        Device *d = &g_devs[i];
+        unsigned int c = d->power_state == PWR_ON ? accent()
+            : d->power_state == PWR_OFF ? p.red
+            : d->power_state == PWR_NO_REPLY ? RGBA8(0xFF,0xB0,0x2E,0xFF)
+            : p.sub;
+        char line[256];
+        snprintf(line, sizeof(line), "%s (%s %s) - %s",
+                 d->name, PLATFORM_NAMES[d->platform], d->ip,
+                 power_state_name(d->power_state));
+        text_at(40, y, c, 1.0f, line);
+        snprintf(line, sizeof(line), "    MAC %s  |  %s",
+                 d->mac[0] ? d->mac : "(none)",
+                 d->power_diag[0] ? d->power_diag : "not checked yet");
+        text_at(40, y + 20, p.sub, 0.88f, line);
+        y += 46;
+    }
+    draw_footer("Select Refresh power states   Circle Back");
 }
 static void draw_edit(void) {
     Palette p = pal();
@@ -7703,7 +7957,15 @@ static void handle_input(Input *in) {
                 ? "Auto-check on - once per launch, 40s in"
                 : "Auto-check off - manual check still works");
         }
+        else if (activate == 11) { g_screen = SCR_DIAG; g_focus = 0; }
         else if (activate == 6) sceKernelExitProcess(0);
+        break;
+    case SCR_DIAG:
+        if (back) { g_screen = SCR_SETTINGS; g_focus = 11; }
+        else if (in->pressed & SCE_CTRL_SELECT) {
+            power_refresh_all();
+            set_status("Refreshing power states...");
+        }
         break;
     case SCR_THEMES:
         if (back) { g_screen = SCR_LIGHT; g_focus = 30; } /* keeps playing */
@@ -7794,6 +8056,7 @@ static void draw_screen(void) {
     case SCR_THEMES: draw_themes(); break;
     case SCR_SCENES: draw_scenes(); break;
     case SCR_SETTINGS: draw_settings(); break;
+    case SCR_DIAG: draw_diag(); break;
     case SCR_EDIT: draw_edit(); break;
     case SCR_KEYBOARD: draw_keyboard(); break;
     case SCR_ABOUT: draw_about(); break;

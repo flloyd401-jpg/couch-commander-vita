@@ -5,19 +5,7 @@ The Vita has no IR blaster, so this controls **Smart TVs and smart lights
 over Wi-Fi** — same design, couch-buddy icon, colors, device model and
 protocol logic as the Android app. Native 960×544 layout.
 
-Title ID: `CCMD00001` · Version 01.19 · Config: `ux0:data/couchcommander/config.txt`
-
-## Screenshots
-
-UI renders matching the app as verified on Vita 1000 hardware photos.
-
-| LiveArea | Bubble | Home |
-|---|---|---|
-| ![LiveArea](screenshots/01-livearea.png) | ![Bubble](screenshots/02-bubble-home.png) | ![Home](screenshots/03-home.png) |
-| **TV pad** | **Themes** | **Light control** |
-| ![TV pad](screenshots/04-tv-pad.png) | ![Themes](screenshots/05-themes.png) | ![Light](screenshots/06-light-control.png) |
-| **Discovery** | **Add device** | **Settings** |
-| ![Discovery](screenshots/07-discovery.png) | ![Add device](screenshots/08-add-device.png) | ![Settings](screenshots/09-settings.png) |
+Title ID: `CCMD00001` · Version 01.20 · Config: `ux0:data/couchcommander/config.txt`
 
 ## Install
 
@@ -476,3 +464,19 @@ the extra fields; default **on**).
   is **untested on hardware** (same stack Govee cloud uses; if
   the handshake/cert check fails, boot.log carries the
   sceHttp/sceHttps error and everything else keeps working).
+
+## v01.20 Android power parity
+
+Power state is network-only truth, fetched immediately on open
+(all devices in parallel, one nonblocking probe slot each):
+Checking (grey) -> On (green) / Off (red) from the device's
+actual reply, or No reply (amber) after retries. Fire/Android
+state uses a signature-only ADB connect that aborts before the
+public key, so an Allow prompt can never appear from a probe.
+Wake is aggressive: Roku SSDP rediscovery (refreshes IP/MAC),
+repeated Wake-on-LAN (ports 9+7, limited + subnet broadcast),
+Roku PowerOn+Home / Fire ADB WAKEUP, then a 15s probe loop
+re-sending every 3s until the TV answers On. Every stage is
+logged to boot.log and shown in Settings > Power diagnostics
+(per-device state, IP, MAC, last probe/wake result; Select
+refreshes). Card subtitles no longer show IPs.
