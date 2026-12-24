@@ -30,6 +30,34 @@ static void copy_str(char *dst, int cap, const char *src) {
     if (src) for (; src[i] && i < cap - 1; i++) dst[i] = src[i];
     dst[i] = 0;
 }
+/* v01.61 verbose on-screen stage log. Justin's v01.59->v01.60
+ * video showed only "Installing update - do not close..." for
+ * ~25s, then failure -- no way to tell which stage hung or
+ * failed. Every stage now draws on screen (last 16 lines, with
+ * elapsed seconds) AND appends to updater.log, and the final
+ * screen holds a few seconds before relaunch so it can be
+ * photographed. */
+static vita2d_pgf *g_font;
+#define STAGE_LINES 16
+static char g_stage[STAGE_LINES][128];
+static int g_stage_n;
+static unsigned int g_boot_us;
+static void draw_stage(void) {
+    if (!g_font) return;
+    vita2d_start_drawing();
+    vita2d_clear_screen();
+    vita2d_pgf_draw_text(g_font, 40, 44, RGBA8(255,255,255,255), 1.4f,
+                         "Couch Commander - CC Updater v01.61");
+    int first = g_stage_n > STAGE_LINES ? g_stage_n - STAGE_LINES : 0;
+    for (int i = first; i < g_stage_n; i++) {
+        unsigned int col = (i == g_stage_n - 1)
+            ? RGBA8(140,255,170,255) : RGBA8(200,220,255,255);
+        vita2d_pgf_draw_text(g_font, 40, 84 + (i - first) * 27,
+                             col, 0.95f, g_stage[i % STAGE_LINES]);
+    }
+    vita2d_end_drawing();
+    vita2d_swap_buffers();
+}
 static void boot_log(const char *fmt, ...) {
     char line[512];
     va_list ap; va_start(ap, fmt);
@@ -44,19 +72,14 @@ static void boot_log(const char *fmt, ...) {
         sceIoWrite(fd, "\n", 1);
         sceIoClose(fd);
     }
+    unsigned int el = g_boot_us
+        ? (sceKernelGetProcessTimeLow() - g_boot_us) / 1000000 : 0;
+    snprintf(g_stage[g_stage_n % STAGE_LINES],
+             sizeof(g_stage[0]), "[%us] %.110s", el, line);
+    g_stage_n++;
+    draw_stage();
 }
-static vita2d_pgf *g_font;
-static void draw_msg(const char *msg) {
-    if (!g_font) return;
-    vita2d_start_drawing();
-    vita2d_clear_screen();
-    vita2d_pgf_draw_text(g_font, 240, 250, RGBA8(255,255,255,255), 1.6f,
-                         "Couch Commander");
-    vita2d_pgf_draw_text(g_font, 240, 300, RGBA8(180,220,255,255), 1.2f,
-                         msg);
-    vita2d_end_drawing();
-    vita2d_swap_buffers();
-}
+static void draw_msg(const char *msg) { boot_log("%s", msg); }
 static int mkdirs_for(const char *path) {
     /* Create every parent dir of path (path itself if it ends /).
        Vita paths are "ux0:ptmp/pkg/..." -- the first '/' is after
@@ -423,10 +446,11 @@ static int promoter_run(int op, const char *arg) {
                     r = (result == (int)0x80870005) ? 0 : result;
             } else if (r >= 0) r = -200;
         }
+        /* PSVitaAlive rule: soft scePromoterUtilityExit only;
+           aggressive PAF/promoter unload after promote was
+           linked to hangs on device. We exit right after. */
         scePromoterUtilityExit();
     }
-    sceSysmoduleUnloadModuleInternal(
-        SCE_SYSMODULE_INTERNAL_PROMOTER_UTIL);
     return r;
 }
 static void write_result(int ok, const char *stage, int err) {
@@ -536,16 +560,12 @@ static int inplace_copy_tree(const char *src_dir, const char *dst_dir,
                  ent.d_name);
         if (!strcmp(child_rel, "/eboot.bin") ||
             !strcmp(child_rel, "/sce_sys/param.sfo") ||
-            !strcmp(child_rel, "/sce_sys/package") ||
-            !strcmp(child_rel, "/updater.self"))
-            continue; /* handled last / preserved / RUNNING self:
-               v01.59 hardware root cause -- in-place copy tried to
-               overwrite the executing updater.self first, the
-               remove/rename/truncate of a running SELF failed, and
-               the whole in-place stage aborted before eboot.bin.
-               updater.self is staged as updater.self.ccnew and
-               swapped in by the new main on its next boot, when it
-               is not running. */
+            !strcmp(child_rel, "/sce_sys/package"))
+            continue; /* handled last / installed registration
+               preserved. v01.61: in-place only ever runs from
+               the helper BUBBLE (a different title), so writing
+               ux0:app/CCMD00001 is allowed -- from the main slot
+               it was 0x8001000d (own directory) every time. */
         if (SCE_S_ISDIR(ent.d_stat.st_mode)) {
             r = inplace_copy_tree(src_dir, dst_dir, child_rel);
         } else {
@@ -589,18 +609,7 @@ static int try_inplace(const char **stage_out) {
         r = copy_file_verify(
             DATA_DIR "/update_pkg/sce_sys/param.sfo",
             "ux0:app/CCMD00001/sce_sys/param.sfo");
-    if (r >= 0) {
-        /* Stage (never overwrite) the new helper SELF: if we were
-           LoadExec'd from main, ux0:app/CCMD00001/updater.self is
-           the running image. New main swaps .ccnew in on boot. */
-        int sr = copy_file_verify(
-            DATA_DIR "/update_pkg/updater.self",
-            "ux0:app/CCMD00001/updater.self.ccnew");
-        boot_log("inplace stage updater.self.ccnew rc=0x%08x", sr);
-        /* Non-fatal: old helper still works for the next update,
-           and a later promote refreshes it properly. */
-    }
-    boot_log("inplace install rc=0x%08x", r);
+    boot_log("in-place install rc=0x%08x", r);
     if (r < 0) {
         copy_file_verify(DATA_DIR "/app_backup_files/eboot.bin",
                          "ux0:app/CCMD00001/eboot.bin");
@@ -632,176 +641,127 @@ static int main_title_running(SceUID *pid_out) {
     return -1; /* unknown: caller treats as closed after delay */
 }
 static void wait_main_closed(void) {
-    draw_msg("Waiting for Couch Commander to close...");
-    for (int i = 0; i < 32; i++) { /* up to ~8s for clean exit */
+    /* v01.61: capped and logged. v01.59 waited 8s + destroy +
+       15s + 1s settle = the ~25s hang in Justin's video, then
+       promoted anyway. Main ExitProcess'd right after launching
+       us (PSVitaAlive shape), so it should already be gone;
+       poll 5s, destroy once, poll 5s more, then proceed --
+       in-place from the bubble works even if a stale
+       registration lingers, and every step is on screen. */
+    for (int i = 0; i < 20; i++) { /* up to ~5s */
         SceUID pid = 0;
         int run = main_title_running(&pid);
         if (run == 0) {
-            boot_log("wait main closed: gone after %dms", i * 250);
+            boot_log("main CCMD00001 closed after %dms", i * 250);
             return;
         }
-        if (run < 0) break;
-        if (i == 0)
-            boot_log("wait main closed: CCMD00001 still running pid=0x%08x",
-                     pid);
+        if (run < 0) {
+            boot_log("main check unknown - proceeding");
+            return;
+        }
+        if (i % 4 == 0)
+            boot_log("waiting main close... pid=0x%08x t=%ds",
+                     pid, i / 4);
         sceKernelDelayThread(250 * 1000);
     }
     SceUID pid = 0;
     if (main_title_running(&pid) == 1) {
         int dr = sceAppMgrDestroyAppByName("CCMD00001");
-        boot_log("wait main closed: DestroyAppByName rc=0x%08x", dr);
-        for (int i = 0; i < 60; i++) { /* up to ~15s teardown */
+        boot_log("DestroyAppByName CCMD00001 rc=0x%08x", dr);
+        for (int i = 0; i < 20; i++) { /* up to ~5s teardown */
             if (main_title_running(NULL) != 1) {
-                boot_log("wait main closed: gone after destroy %dms",
-                         i * 250);
+                boot_log("main gone after destroy %dms", i * 250);
                 return;
             }
             sceKernelDelayThread(250 * 1000);
         }
-        boot_log("wait main closed: STILL running after destroy");
+        boot_log("main STILL registered - in-place will bypass");
     }
-    /* Small settle so shell/app.db teardown lands before promote. */
-    sceKernelDelayThread(1000 * 1000);
 }
 int main(int argc, char *argv[]) {
-    /* v01.56: main LoadExecs us from app0:updater.self with
-       argv[1]="from-main"; then app0: is Couch Commander's dir
-       and app0:eboot.bin is the (newly installed) main. Opened
-       as the helper bubble, app0: is our own dir instead. */
+    /* v01.61: this helper ONLY installs as its own bubble title
+       (CCMDUPD01). If an old main LoadExec'd us into the
+       CCMD00001 slot (argv "from-main", v01.54-v01.60 path), we
+       can neither write our own directory (0x8001000d) nor
+       promote over the running title (0x80101114) -- so hand
+       straight off to the bubble and exit that slot. */
     int from_main = argc > 1 && argv[1] &&
                     !strcmp(argv[1], "from-main");
-    boot_log("updater helper boot v01.60 argc=%d argv1=%s", argc,
-             argc > 1 && argv[1] ? argv[1] : "(none)");
+    g_boot_us = sceKernelGetProcessTimeLow();
     vita2d_init_advanced(1024 * 1024);
     sceSysmoduleLoadModule(SCE_SYSMODULE_PGF);
     g_font = vita2d_load_default_pgf();
-    draw_msg("Installing update - do not close...");
-    const char *stage = "helper promote";
-    int r = -1;
+    boot_log("CC Updater v01.61 boot argc=%d argv1=%s%s", argc,
+             argc > 1 && argv[1] ? argv[1] : "(none)",
+             from_main ? " (main slot!)" : " (bubble)");
     if (from_main) {
-        /* We occupy the CCMD00001 slot (main LoadExec'd us):
-           promoting now is guaranteed 0x80101114, rename or not.
-           In-place first -- it needs no promoter and no shell
-           dialog, and v01.59 fixes its running-self abort.
-           Only if in-place fails do we hand off to the helper
-           BUBBLE and exit this process, so the bubble can wait
-           for CCMD00001 to close and then promote cleanly. */
-        const char *st_ip = stage;
-        r = try_inplace(&st_ip);
-        if (r >= 0) {
-            stage = st_ip;
-        } else {
-            boot_log("from-main inplace failed rc=0x%08x - handing "
-                     "off to helper bubble, exiting main slot", r);
-            draw_msg("Installing update - do not close...");
-            int lr = sceAppMgrLaunchAppByName(0x60000,
-                                              "CCMDUPD01", NULL);
-            boot_log("helper bubble launch by-name rc=0x%08x", lr);
-            if (lr < 0) {
-                lr = sceAppMgrLaunchAppByUri(
-                    0x20000, "psgm:play?titleid=CCMDUPD01");
-                boot_log("helper bubble launch by-uri rc=0x%08x", lr);
-            }
-            if (lr >= 0) {
-                /* Exit the main-title process BEFORE any promote.
-                   Bubble helper waits for CCMD00001 to close
-                   (wait_main_closed) and owns result + relaunch.
-                   Pending flag stays set; no result written here. */
-                sceKernelDelayThread(700 * 1000);
-                sceKernelExitProcess(0);
-                return 0;
-            }
-            boot_log("helper bubble launch failed - falling through "
-                     "to promote escalations in main slot");
+        boot_log("main slot cannot install - launching bubble");
+        int lr = sceAppMgrLaunchAppByUri(
+            0xFFFFF, "psgm:play?titleid=CCMDUPD01");
+        boot_log("bubble launch by-uri rc=0x%08x", lr);
+        if (lr < 0) {
+            lr = sceAppMgrLaunchAppByName(0x60000,
+                                          "CCMDUPD01", NULL);
+            boot_log("bubble launch by-name rc=0x%08x", lr);
         }
+        if (lr >= 0) {
+            sceKernelExitProcess(0);
+            return 0;
+        }
+        boot_log("bubble launch FAILED - cannot install here");
+        write_result(0, "helper bubble launch", lr);
+        sceKernelDelayThread(4000 * 1000);
+        sceKernelExitProcess(0);
+        return 0;
     }
-    if (!from_main) {
-        /* Bubble helper, own title: main must be fully closed
-           before promote (see wait_main_closed). */
-        wait_main_closed();
-        r = try_promote(0, &stage);            /* VitaShell op */
-        if (r < 0) {
-            sceKernelDelayThread(3000 * 1000);
-            r = try_promote(1, &stage);        /* WithRif variant */
-        }
-        if (r < 0) {
-            const char *st_ip = stage;
-            r = try_inplace(&st_ip);
-            if (r >= 0) stage = st_ip;
-        }
-    }
-    if (r < 0 && !from_main) {
-        /* Delete the old title first, then promote fresh: bypasses
-           update-over-existing refusal entirely. Config/devices in
-           DATA_DIR are untouched; staged update.vpk + this helper
-           bubble survive a failure here for manual retry. */
-        stage = "helper delete+promote";
-        int dr = promoter_run(2, "CCMD00001");
-        boot_log("updater delete old title rc=0x%08x", dr);
-        remove_tree("ux0:patch/CCMD00001");
-        remove_tree("ux0:addcont/CCMD00001");
-        sceKernelDelayThread(2000 * 1000);
+    /* Bubble title: main is not running (it exited after
+       launching us). Install order v01.61:
+       1. in-place copy over ux0:app/CCMD00001 -- deterministic,
+          no promoter/app.db involved, eboot before param.sfo,
+          backup restored on failure. This is the step that
+          could never work from the main slot.
+       2. plain PromotePkg to sync app.db/LiveArea registration
+          (VitaShell op, async + GetState poll, soft exit --
+          PSVitaAlive rules). Non-fatal if in-place already
+          landed: a 0x80101114 here no longer fails the update.
+       3. only if in-place failed: PromotePkg, then
+          PromotePkgWithRif, as the install itself.
+       Delete+promote and rename+promote escalations are GONE:
+       they destroyed/renamed the installed title and still
+       returned 0x80101114 on hardware. */
+    wait_main_closed();
+    const char *stage = "helper in-place";
+    int r = try_inplace(&stage);
+    if (r >= 0) {
+        boot_log("in-place OK - syncing registration (promote)");
         const char *st2 = stage;
-        r = try_promote(0, &st2);
-        if (r < 0) stage = "helper delete+promote";
-    }
-    if (r < 0 && !from_main) {
-        /* Last resort (main title already closed, so the rename
-           can actually clear the registration): rename the old
-           app dir to a reversible
-           backup (works even if the title is somehow still
-           registered/running), promote fresh, restore on failure
-           so the bubble survives. */
-        stage = "helper rename+promote";
-        remove_tree(DATA_DIR "/app_backup");
-        int rr = sceIoRename("ux0:app/CCMD00001",
-                             DATA_DIR "/app_backup");
-        boot_log("updater rename old app rc=0x%08x", rr);
-        remove_tree("ux0:patch/CCMD00001");
-        remove_tree("ux0:addcont/CCMD00001");
-        const char *st2 = stage;
-        r = try_promote(0, &st2);
+        int pr = try_promote(0, &st2);
+        boot_log("promote sync rc=0x%08x (non-fatal)", pr);
+    } else {
+        boot_log("in-place failed rc=0x%08x - trying promote", r);
+        r = try_promote(0, &stage);
         if (r < 0) {
-            stage = "helper rename+promote";
-            SceIoStat st;
-            if (sceIoGetstat("ux0:app/CCMD00001", &st) < 0 &&
-                sceIoGetstat(DATA_DIR "/app_backup", &st) >= 0) {
-                int br = sceIoRename(DATA_DIR "/app_backup",
-                                     "ux0:app/CCMD00001");
-                boot_log("updater restore backup rc=0x%08x", br);
-            }
-        } else {
-            remove_tree(DATA_DIR "/app_backup");
+            boot_log("promote failed rc=0x%08x - WithRif", r);
+            sceKernelDelayThread(2000 * 1000);
+            r = try_promote(1, &stage);
         }
     }
-    boot_log("updater finished stage=%s rc=0x%08x", stage, r);
+    boot_log("finished stage=%s rc=0x%08x", stage, r);
     write_result(r >= 0, stage, r);
-    draw_msg(r >= 0 ? "Update installed - reopening..."
-                    : "Update failed - reopening...");
-    /* Fully automatic reopen (v01.40): launch by name with the
-       usual 0x60000 flags (LiveArea-off + exit-to) and exit
-       immediately. URI launch at 0x20000 while the helper was
-       still running made SceShell ask Justin to click Close
-       before Couch Commander would reopen (hardware v01.39). */
-    sceKernelDelayThread(300 * 1000);
-    /* Relaunch v01.54: LoadExec main eboot in-place first (same
-       process slot whether we were LoadExec'd from main or opened
-       as the helper bubble -- no SceShell switch either way);
-       by-name/URI fallbacks keep the proven hands-off path. */
-    int lr = -1;
-    if (from_main) {
-        char *margv[] = { "eboot.bin", NULL };
-        lr = sceAppMgrLoadExec("app0:eboot.bin", margv, NULL);
-        boot_log("updater relaunch main LoadExec app0 rc=0x%08x", lr);
-    }
-    lr = sceAppMgrLaunchAppByName(0x60000, "CCMD00001", NULL);
-    boot_log("updater relaunch main by-name rc=0x%08x", lr);
+    boot_log(r >= 0 ? "UPDATE INSTALLED - reopening in 3s"
+                    : "UPDATE FAILED - reopening in 6s (photo this)");
+    /* Hold the stage log on screen so Justin can photograph it,
+       longer on failure. Then relaunch main hands-off
+       (by-name 0x60000 was proven helper->main; URI fallback)
+       and exit immediately. No LoadExec. */
+    sceKernelDelayThread((r >= 0 ? 3000 : 6000) * 1000);
+    int lr = sceAppMgrLaunchAppByName(0x60000, "CCMD00001", NULL);
+    boot_log("relaunch main by-name rc=0x%08x", lr);
     if (lr < 0) {
         lr = sceAppMgrLaunchAppByUri(
-            0x20000, "psgm:play?titleid=CCMD00001");
-        boot_log("updater relaunch main by-uri rc=0x%08x", lr);
+            0xFFFFF, "psgm:play?titleid=CCMD00001");
+        boot_log("relaunch main by-uri rc=0x%08x", lr);
     }
-    sceKernelDelayThread(700 * 1000);
     sceKernelExitProcess(0);
     return 0;
 }

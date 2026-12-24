@@ -13,7 +13,7 @@ include("${VITASDK}/share/vita.cmake" REQUIRED)
 
 set(VITA_APP_NAME "Couch Commander")
 set(VITA_TITLEID "CCMD00001")
-set(VITA_VERSION "01.60")
+set(VITA_VERSION "01.61")
 
 set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -Wall -Os -ffunction-sections -fdata-sections")
 # Release would append -O3 AFTER -Os, bloating .text past a page boundary
@@ -75,10 +75,14 @@ vita_create_self(updater.self updater UNSAFE)
 # Helper param.sfo matches PSVitaAlive PSVAUPDT1 exactly
 # (v01.54): plain gd (the v01.48 gdc experiment did not stop
 # the SceShell close dialog on hardware v01.50->51, v01.52->53),
-# PARENTAL_LEVEL=1, APP_VER pinned 01.00. The handoff itself no
-# longer goes through SceShell at all: main sceAppMgrLoadExecs
-# the helper eboot in-place (same process slot, no game switch,
-# no dialog), URI launch only as fallback.
+# PARENTAL_LEVEL=1, APP_VER pinned 01.00. v01.61 redesign:
+# the helper ONLY ever runs as its own bubble title. The
+# v01.54-v01.60 LoadExec-into-main-slot path is removed: a
+# running app may not write its own directory (0x8001000d)
+# and the promoter refuses over the running title
+# (0x80101114), so that slot could neither in-place nor
+# promote. Main launches the bubble PSVitaAlive-style
+# (LaunchAppByUri 0xFFFFF, main thread, ExitProcess now).
 set(VITA_MKSFOEX_FLAGS "-s CATEGORY=gd -d PARENTAL_LEVEL=1" CACHE STRING "" FORCE)
 vita_create_vpk(updater.vpk CCMDUPD01 updater.self
   VERSION "01.00"
@@ -100,6 +104,5 @@ vita_create_vpk(${PROJECT_NAME}.vpk ${VITA_TITLEID} ${PROJECT_NAME}.self
   FILE sce_sys/livearea/contents/bg.png sce_sys/livearea/contents/bg.png
   FILE sce_sys/livearea/contents/startup.png sce_sys/livearea/contents/startup.png
   FILE ${CMAKE_BINARY_DIR}/updater.vpk updater.vpk
-  FILE ${CMAKE_BINARY_DIR}/updater.self updater.self
 )
 add_dependencies(${PROJECT_NAME}.vpk-vpk updater.vpk-vpk)

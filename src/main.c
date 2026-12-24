@@ -1,6 +1,6 @@
 #define _GNU_SOURCE
 /*
- * Couch Commander for PS Vita — v01.60
+ * Couch Commander for PS Vita — v01.61
  * Network universal remote: Smart TVs + smart lights over Wi-Fi.
  * (Vita has no IR blaster; this is the no-blaster half of the Android app,
  *  reusing its design, icon, colors, device model and protocol logic.)
@@ -70,9 +70,9 @@
  * (param.sfo APP_VER, "01.19" form). Numeric components are what
  * the update checker compares against the GitHub release tag, so
  * v01.20 / v1.20 / v02.00 all read as newer than 01.19. */
-#define CC_VERSION_STR "01.60"
+#define CC_VERSION_STR "01.61"
 #define CC_VERSION_MAJOR 1
-#define CC_VERSION_MINOR 60
+#define CC_VERSION_MINOR 61
 #define CC_USER_AGENT "CouchCommander-Vita/" CC_VERSION_STR
 /* GitHub repo the update checker polls (releases?per_page=2, so
  * the panel can show the latest AND previous release notes).
@@ -4874,27 +4874,42 @@ static void update_pump(void) {
                running); if that fails it launches the helper
                bubble and exits this slot, and the bubble waits
                for CCMD00001 to close before promoting. */
-            boot_log("LoadExec app0:updater.self in-place");
+            /* v01.61 REDESIGN: no LoadExec, ever. Hardware
+               v01.59->v01.60 STILL failed "helper
+               rename+promote" 0x80101114 after a ~25s hang.
+               Root causes, finally pinned:
+               (1) A running Vita app may not write its own
+                   directory (0x8001000d) -- the LoadExec'd
+                   helper occupied CCMD00001, so its in-place
+                   copy over ux0:app/CCMD00001 was doomed no
+                   matter which file it skipped first.
+               (2) In that same slot the promoter refuses over
+                   the running title (0x80101114), rename or
+                   not, because app0: is mounted from there.
+               (3) The bubble it then launched spent ~24s in
+                   wait_main_closed (8s poll + destroy + 15s
+                   poll + settle) before its own promote
+                   escalations also hit 0x80101114.
+               PSVitaAlive (PSVAUPDT1) never does any of this:
+               client installs the updater BUBBLE, launches it
+               updater-style from the main thread
+               (LaunchAppByUri 0xFFFFF) and ExitProcess
+               immediately; the bubble -- a different title --
+               promotes while the client is not running.
+               Mirror that exactly. No settle delay. The
+               helper now also installs in-place FIRST from
+               the bubble (writing another title's dir is
+               allowed) and shows a verbose stage log. */
+            boot_log("launch helper bubble by-uri 0xFFFFF (v01.61)");
             {
-                SceIoStat hst;
-                int hs = sceIoGetstat("app0:updater.self", &hst);
-                boot_log("app0:updater.self stat rc=0x%08x size=%u",
-                         hs, hs >= 0 ? (unsigned)hst.st_size : 0);
-                char *hargv[] = { "updater", "from-main", NULL };
-                int lr = sceAppMgrLoadExec("app0:updater.self",
-                                           hargv, NULL);
-                boot_log("helper LoadExec app0 rc=0x%08x", lr);
-                lr = sceAppMgrLaunchAppByUri(
+                int lr = sceAppMgrLaunchAppByUri(
                     0xFFFFF, "psgm:play?titleid=" HELPER_TITLEID);
                 boot_log("helper launch by-uri 0xFFFFF rc=0x%08x", lr);
                 if (lr < 0) {
-                    sceKernelDelayThread(500 * 1000);
                     lr = sceAppMgrLaunchAppByName(0x60000,
                                                   HELPER_TITLEID, NULL);
                     boot_log("helper launch by-name rc=0x%08x", lr);
                 }
-                /* Let the shell launch land before we exit. */
-                sceKernelDelayThread(700 * 1000);
             }
             sceKernelExitProcess(0);
             break;
@@ -10030,7 +10045,7 @@ static void draw_settings(void) {
     Palette p = pal();
     char subtitle[96];
     snprintf(subtitle, sizeof(subtitle),
-             "Couch Commander for PS Vita v%s - update test", CC_VERSION_STR);
+             "Couch Commander for PS Vita v%s", CC_VERSION_STR);
     draw_header("Settings", subtitle);
     const char *themes[3] = { "OLED true black (Vita 1000)", "LCD dark (Vita 2000)", "Light" };
     char label[192];
