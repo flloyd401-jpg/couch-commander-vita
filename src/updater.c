@@ -346,6 +346,8 @@ static int make_head_bin(const char *pkg) {
     if (!head) head = read_file_alloc("app0:sce_sys/package/head.bin",
                                       &head_size);
     if (!head) head = read_file_alloc(
+        "ux0:app/CCMDUPD01/sce_sys/package/head.bin", &head_size);
+    if (!head) head = read_file_alloc(
         "ux0:app/CCMD00001/sce_sys/package/head.bin", &head_size);
     if (!head || head_size < 0xF0) { free(head); return -212; }
     memset(head + 0x30, 0, 48);
@@ -437,35 +439,86 @@ static void write_result(int ok, const char *stage, int err) {
     sceIoWrite(fd, buf, n);
     sceIoClose(fd);
 }
+/* One full attempt: fresh extract + generated head.bin + promote.
+   op: 0=PromotePkg (VitaShell's op), 1=PromotePkgWithRif. */
+static int try_promote(int op, const char **stage_out) {
+    const char *pkg = "ux0:ptmp/pkg";
+    *stage_out = "helper extract";
+    int r = vpk_extract(UPDATE_VPK_PATH, pkg);
+    if (r < 0) {
+        pkg = DATA_DIR "/update_pkg";
+        r = vpk_extract(UPDATE_VPK_PATH, pkg);
+    }
+    if (r < 0) return r;
+    *stage_out = "helper head.bin";
+    r = make_head_bin(pkg);
+    if (r < 0) return r;
+    *stage_out = op ? "helper promote-rif" : "helper promote";
+    draw_msg("Installing update - do not close...");
+    r = promoter_run(op, pkg);
+    boot_log("updater try_promote op=%d pkg=%s rc=0x%08x", op, pkg, r);
+    return r;
+}
 int main(int argc, char *argv[]) {
     (void)argc; (void)argv;
-    boot_log("updater helper boot");
+    boot_log("updater helper boot v01.38");
     vita2d_init_advanced(1024 * 1024);
     sceSysmoduleLoadModule(SCE_SYSMODULE_PGF);
     g_font = vita2d_load_default_pgf();
     draw_msg("Installing update - do not close...");
     /* Give Couch Commander time to fully exit: promoting over a
-       still-running title is exactly 0x80101114. */
-    sceKernelDelayThread(2500 * 1000);
-    const char *pkg = "ux0:ptmp/pkg";
-    int r = -1;
-    const char *stage = "extract VPK";
-    for (int attempt = 0; attempt < 4 && r < 0; attempt++) {
-        if (attempt) sceKernelDelayThread(2000 * 1000);
-        stage = "extract VPK";
-        r = vpk_extract(UPDATE_VPK_PATH, pkg);
-        if (r < 0 && attempt == 0) {
-            pkg = DATA_DIR "/update_pkg";
-            r = vpk_extract(UPDATE_VPK_PATH, pkg);
+       still-running title is exactly 0x80101114 (hardware again
+       v01.36 -> v01.37). Wait longer than v01.36's 2.5s, then use
+       escalating retries below so a slow exit / stale app.db entry
+       / leftover patch dir cannot block the install. */
+    sceKernelDelayThread(5000 * 1000);
+    const char *stage = "helper promote";
+    int r = try_promote(0, &stage);            /* VitaShell op */
+    if (r < 0) {
+        sceKernelDelayThread(3000 * 1000);
+        r = try_promote(1, &stage);            /* WithRif variant */
+    }
+    if (r < 0) {
+        /* Delete the old title first, then promote fresh: bypasses
+           update-over-existing refusal entirely. Config/devices in
+           DATA_DIR are untouched; staged update.vpk + this helper
+           bubble survive a failure here for manual retry. */
+        stage = "helper delete+promote";
+        int dr = promoter_run(2, "CCMD00001");
+        boot_log("updater delete old title rc=0x%08x", dr);
+        remove_tree("ux0:patch/CCMD00001");
+        remove_tree("ux0:addcont/CCMD00001");
+        sceKernelDelayThread(2000 * 1000);
+        const char *st2 = stage;
+        r = try_promote(0, &st2);
+        if (r < 0) stage = "helper delete+promote";
+    }
+    if (r < 0) {
+        /* Last resort: rename the old app dir to a reversible
+           backup (works even if the title is somehow still
+           registered/running), promote fresh, restore on failure
+           so the bubble survives. */
+        stage = "helper rename+promote";
+        remove_tree(DATA_DIR "/app_backup");
+        int rr = sceIoRename("ux0:app/CCMD00001",
+                             DATA_DIR "/app_backup");
+        boot_log("updater rename old app rc=0x%08x", rr);
+        remove_tree("ux0:patch/CCMD00001");
+        remove_tree("ux0:addcont/CCMD00001");
+        const char *st2 = stage;
+        r = try_promote(0, &st2);
+        if (r < 0) {
+            stage = "helper rename+promote";
+            SceIoStat st;
+            if (sceIoGetstat("ux0:app/CCMD00001", &st) < 0 &&
+                sceIoGetstat(DATA_DIR "/app_backup", &st) >= 0) {
+                int br = sceIoRename(DATA_DIR "/app_backup",
+                                     "ux0:app/CCMD00001");
+                boot_log("updater restore backup rc=0x%08x", br);
+            }
+        } else {
+            remove_tree(DATA_DIR "/app_backup");
         }
-        if (r < 0) break;
-        stage = "package head.bin";
-        r = make_head_bin(pkg);
-        if (r < 0) break;
-        stage = "promote package";
-        draw_msg("Installing update - do not close...");
-        r = promoter_run(attempt % 2 == 0 ? 1 : 0, pkg);
-        boot_log("updater attempt %d promote rc=0x%08x", attempt, r);
     }
     boot_log("updater finished stage=%s rc=0x%08x", stage, r);
     write_result(r >= 0, stage, r);
@@ -475,6 +528,10 @@ int main(int argc, char *argv[]) {
     int lr = sceAppMgrLaunchAppByUri(
         0x20000, "psgm:play?titleid=CCMD00001");
     boot_log("updater relaunch main rc=0x%08x", lr);
+    if (lr < 0) {
+        lr = sceAppMgrLaunchAppByName(0x20000, "CCMD00001", NULL);
+        boot_log("updater relaunch main by-name rc=0x%08x", lr);
+    }
     sceKernelDelayThread(500 * 1000);
     sceKernelExitProcess(0);
     return 0;

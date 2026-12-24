@@ -1,6 +1,6 @@
 #define _GNU_SOURCE
 /*
- * Couch Commander for PS Vita — v01.37
+ * Couch Commander for PS Vita — v01.38
  * Network universal remote: Smart TVs + smart lights over Wi-Fi.
  * (Vita has no IR blaster; this is the no-blaster half of the Android app,
  *  reusing its design, icon, colors, device model and protocol logic.)
@@ -70,9 +70,9 @@
  * (param.sfo APP_VER, "01.19" form). Numeric components are what
  * the update checker compares against the GitHub release tag, so
  * v01.20 / v1.20 / v02.00 all read as newer than 01.19. */
-#define CC_VERSION_STR "01.37"
+#define CC_VERSION_STR "01.38"
 #define CC_VERSION_MAJOR 1
-#define CC_VERSION_MINOR 37
+#define CC_VERSION_MINOR 38
 #define CC_USER_AGENT "CouchCommander-Vita/" CC_VERSION_STR
 /* GitHub repo the update checker polls (releases?per_page=2, so
  * the panel can show the latest AND previous release notes).
@@ -4203,6 +4203,10 @@ static int update_install_worker(SceSize args, void *argp) {
         0x20000, "psgm:play?titleid=" HELPER_TITLEID);
     boot_log("helper launch rc=0x%08x - exiting for install", lr);
     if (lr < 0) {
+        lr = sceAppMgrLaunchAppByName(0x20000, HELPER_TITLEID, NULL);
+        boot_log("helper launch by-name rc=0x%08x", lr);
+    }
+    if (lr < 0) {
         g_upd_err = lr;
         update_finish(UPD_RES_INSTALL_ERROR);
         return sceKernelExitDeleteThread(0);
@@ -4232,11 +4236,12 @@ static int update_cleanup_worker(SceSize args, void *argp) {
     boot_log("helper bubble delete rc=0x%08x", dr);
     sceIoRemove(DATA_DIR "/update_result.txt");
     sceIoRemove(DATA_DIR "/update_pending.txt");
+    buf[strcspn(buf, "\r\n")] = 0;
     if (!strncmp(buf, "ok", 2))
         set_status("Update installed - now on v%s", CC_VERSION_STR);
     else
-        set_status("Auto-install failed (%s) - install %s in VitaShell",
-                   buf, UPDATE_VPK_PATH);
+        set_status("Helper update failed [%s] now v%s - VitaShell %s",
+                   buf, CC_VERSION_STR, UPDATE_VPK_PATH);
     return sceKernelExitDeleteThread(0);
 }
 static void update_cleanup_start(void) {
