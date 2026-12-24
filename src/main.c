@@ -12,6 +12,10 @@
  * v01.71: smart humidifiers/dehumidifiers in that tab -- Midea LAN
  * broadcast discovery (UDP 6445/20086, types FD/A1) + Matter/
  * HomeKit/Tuya mDNS hints; view-only (Midea V3 needs token/key).
+ * v01.72: Google Home hard-crash fix (hardware: opening the tab
+ * turned the Vita off). LAN-supplied strings are sanitized to
+ * printable ASCII before PGF text rendering, socket drains are
+ * bounded per frame, and big scan buffers moved off the stack.
  * identity, signature-first AUTH -- see README Insignia lessons),
  * Govee LAN + cloud (API key in Settings: dynamic/DIY scenes,
  * segmented color), WiZ, Philips Hue, Yeelight, Nanoleaf, LIFX.
@@ -77,7 +81,7 @@
  * (param.sfo APP_VER, "01.19" form). Numeric components are what
  * the update checker compares against the GitHub release tag, so
  * v01.20 / v1.20 / v02.00 all read as newer than 01.19. */
-#define CC_VERSION_STR "01.71"
+#define CC_VERSION_STR "01.72"
 #define CC_VERSION_MAJOR 1
 #define CC_VERSION_MINOR 71
 #define CC_USER_AGENT "CouchCommander-Vita/" CC_VERSION_STR
@@ -7985,15 +7989,49 @@ static int gh_is_humid_text(const char *a, const char *b,
 static int gh_category(int kind, const char *detail) {
     if (kind == GH_HUMID) return GH_CAT_HUMID;
     if (kind != GH_CAST) return GH_CAT_MATTER;
-    if (detail[0] == 'C') return detail[5] == 'T' ? GH_CAT_TV
-                                                  : GH_CAT_CAST;
-    if (detail[1] == 'm') return GH_CAT_DISPLAY;      /* Smart */
-    if (detail[8] == 'g') return GH_CAT_GROUP;        /* Speaker group */
+    if (!detail) return GH_CAT_CAST;
+    if (!strncmp(detail, "Cast TV", 7)) return GH_CAT_TV;
+    if (!strncmp(detail, "Cast", 4)) return GH_CAT_CAST;
+    if (!strncmp(detail, "Smart", 5)) return GH_CAT_DISPLAY;
+    if (!strncmp(detail, "Speaker group", 13)) return GH_CAT_GROUP;
     return GH_CAT_SPEAKER;
 }
-static int gh_add(int kind, const char *name, const char *model,
-                  const char *detail, const char *ip) {
+/* v01.72 hard-crash fix: every name/model/detail here is LAN-
+   supplied (mDNS TXT, eureka JSON, decrypted Midea identity).
+   Decrypted garbage or a hostile/buggy advert can carry control
+   bytes and invalid UTF-8, and vita2d PGF text rendering is not
+   a safe place to hand those. Force printable ASCII (keeping
+   valid UTF-8 sequences intact) at the single gh_add() gate so
+   no card, status line or boot.log entry can carry raw bytes. */
+static void gh_sanitize(char *dst, int cap, const char *src) {
+    int o = 0;
+    if (cap <= 0) return;
+    if (!src) src = "";
+    for (int i = 0; src[i] && o < cap - 1; ) {
+        unsigned char c = (unsigned char)src[i];
+        if (c >= 0x20 && c < 0x7F) { dst[o++] = (char)c; i++; continue; }
+        int need = (c >= 0xC2 && c <= 0xDF) ? 2
+                 : (c >= 0xE0 && c <= 0xEF) ? 3
+                 : (c >= 0xF0 && c <= 0xF4) ? 4 : 0;
+        int ok = need && o + need < cap;
+        for (int k = 1; ok && k < need; k++)
+            if (((unsigned char)src[i + k] & 0xC0) != 0x80) ok = 0;
+        if (ok) {
+            for (int k = 0; k < need; k++) dst[o++] = src[i++];
+        } else i++; /* drop control/invalid byte */
+    }
+    while (o > 0 && dst[o - 1] == ' ') o--;
+    dst[o] = 0;
+}
+static int gh_add(int kind, const char *name_in, const char *model_in,
+                  const char *detail_in, const char *ip) {
     if (!ip || !*ip) return -1;
+    char name_buf[64], model_buf[64], detail_buf[128];
+    gh_sanitize(name_buf, sizeof(name_buf), name_in);
+    gh_sanitize(model_buf, sizeof(model_buf), model_in);
+    gh_sanitize(detail_buf, sizeof(detail_buf), detail_in);
+    const char *name = name_buf, *model = model_buf,
+               *detail = detail_buf;
     if (!name || !*name)
         name = kind == GH_CAST ? "Cast device"
                : kind == GH_HUMID ? "Humidifier" : "Matter device";
@@ -8070,7 +8108,7 @@ static int gh_parse_mdns(const unsigned char *buf, int len,
     int total = ((buf[6] << 8) | buf[7]) + ((buf[8] << 8) | buf[9]) +
                 ((buf[10] << 8) | buf[11]);
     int off = 12;
-    char tmp[256];
+    static char tmp[256];
     for (int i = 0; i < qd; i++) {
         off = dns_name(buf, len, off, tmp, sizeof(tmp));
         if (off < 0 || off + 4 > len) return 0;
@@ -8243,7 +8281,7 @@ static void gh_midea_add(int proto, int mtype, const char *suffix,
 static void gh_parse_midea(const unsigned char *buf, int len,
                            const char *sender_ip) {
     if (len >= 6 && !memcmp(buf, "<?xml", 5)) { /* V1 module */
-        char text[1024];
+        static char text[1024];
         int n = len < (int)sizeof(text) - 1 ? len
                                             : (int)sizeof(text) - 1;
         memcpy(text, buf, n); text[n] = 0;
@@ -8256,7 +8294,9 @@ static void gh_parse_midea(const unsigned char *buf, int len,
         }
         char suffix[16] = "";
         int i = 0;
-        while (hit[7 + i] && isalnum((unsigned char)hit[7 + i]) &&
+        const char *text_end = text + n;
+        while (hit + 7 + i < text_end &&
+               isalnum((unsigned char)hit[7 + i]) &&
                i < 12) { suffix[i] = hit[7 + i]; i++; }
         suffix[i] = 0;
         gh_midea_add(1, mtype, suffix, "", sender_ip);
@@ -8277,7 +8317,7 @@ static void gh_parse_midea(const unsigned char *buf, int len,
         0x6a,0x92,0xef,0x40,0x6b,0xad,0x2f,0x03,
         0x59,0xba,0xad,0x99,0x41,0x71,0xea,0x6d
     }; /* default Midea discovery key (public, all modules) */
-    unsigned char plain[512];
+    static unsigned char plain[512];
     if (enc_len > (int)sizeof(plain)) return;
     mbedtls_aes_context aes;
     mbedtls_aes_init(&aes);
@@ -8296,6 +8336,8 @@ static void gh_parse_midea(const unsigned char *buf, int len,
     char ssid[64];
     int sn = ssid_len < 63 ? ssid_len : 63;
     memcpy(ssid, plain + 41, sn); ssid[sn] = 0;
+    for (int i = 0; ssid[i]; i++)
+        if (ssid[i] < 0x20 || ssid[i] >= 0x7F) return;
     /* net_<type>_<suffix> */
     char *u1 = strchr(ssid, '_');
     if (!u1) return;
@@ -8317,6 +8359,7 @@ static void gh_scan(void) {
         return;
     }
     net_refresh_ip();
+    boot_log("ghome scan start ip=%s", g_local_ip);
     g_ngh = 0;
     g_gh_scroll = 0;
     scan_cancel_reset();
@@ -8338,7 +8381,7 @@ static void gh_scan(void) {
             "_matterc._udp.local", "_hap._tcp.local",
             "_tuya._tcp.local", NULL
         };
-        char asked[24][192];
+        static char asked[24][192];
         int nasked = 0;
         long long start = now_ms(), deadline = start + 4500;
         int sends = 0;
@@ -8384,8 +8427,13 @@ static void gh_scan(void) {
                           g_ngh);
             if (scan_cancel_poll()) { cancelled = 1; break; }
             sceKernelDelayThread(40 * 1000);
-            for (;;) {
-                unsigned char buf[8192];
+            /* v01.72: bounded drain. An unbounded recv loop on the
+               shared mDNS port lets a chatty LAN (or our own
+               queries echoed back) starve the UI/cancel/deadline
+               forever -- a hard freeze on hardware. Leftover
+               packets wait for the next 40ms frame. */
+            for (int pkts = 0; pkts < 32; pkts++) {
+                static unsigned char buf[4096];
                 SceNetSockaddrIn from;
                 unsigned int fromlen = sizeof(from);
                 memset(&from, 0, sizeof(from));
@@ -8427,8 +8475,8 @@ static void gh_scan(void) {
                                   midea_alt2 };
                 for (int mi = 0; mi < 3; mi++) {
                     if (msocks[mi] < 0) continue;
-                    for (;;) {
-                        unsigned char buf[1024];
+                    for (int pkts = 0; pkts < 16; pkts++) {
+                        static unsigned char buf[1024];
                         SceNetSockaddrIn from;
                         unsigned int fromlen = sizeof(from);
                         memset(&from, 0, sizeof(from));
@@ -8452,6 +8500,8 @@ static void gh_scan(void) {
         }
         sceNetSocketClose(sock);
     }
+    boot_log("ghome mdns/midea done found=%d cancelled=%d",
+             g_ngh, cancelled);
     if (midea_sock >= 0) sceNetSocketClose(midea_sock);
     if (midea_alt1 >= 0) sceNetSocketClose(midea_alt1);
     if (midea_alt2 >= 0) sceNetSocketClose(midea_alt2);
@@ -8465,11 +8515,11 @@ static void gh_scan(void) {
         if (dot) {
             *dot = 0;
             for (int base = 1; base <= 254 && !cancelled;
-                 base += 32) {
-                int socks[32], completed[32] = {0}, ns = 0;
-                char ips[32][48];
+                 base += 16) {
+                int socks[16], completed[16] = {0}, ns = 0;
+                static char ips[16][48];
                 int eid = sceNetEpollCreate("cc-ghome", 0);
-                for (int i = 0; i < 32 && base + i <= 254; i++) {
+                for (int i = 0; i < 16 && base + i <= 254; i++) {
                     snprintf(ips[ns], sizeof(ips[ns]), "%s.%d",
                              prefix, base + i);
                     if (!strcmp(ips[ns], g_local_ip)) continue;
@@ -8505,8 +8555,8 @@ static void gh_scan(void) {
                         "Checking Cast ports...",
                         0.7f + 0.3f * (base - 1) / 254.0f, g_ngh);
                     if (eid >= 0) {
-                        SceNetEpollEvent evs[32];
-                        int nev = sceNetEpollWait(eid, evs, 32, 50);
+                        SceNetEpollEvent evs[16];
+                        int nev = sceNetEpollWait(eid, evs, 16, 50);
                         for (int e = 0; e < nev; e++)
                             for (int i = 0; i < ns; i++)
                                 if (evs[e].data.fd == socks[i] &&
@@ -8530,7 +8580,7 @@ static void gh_scan(void) {
                     if (cancelled || err != 0 || !completed[i] ||
                         !has_peer)
                         continue;
-                    char body[8192];
+                    static char body[4096];
                     int n = http_probe_nb(
                         ips[i], 8008,
                         "/setup/eureka_info?options=detail",
@@ -8709,9 +8759,12 @@ static int gh_json_bool(const char *json, const char *key, int dflt) {
 /* Human one-liner from a RECEIVER_STATUS payload. */
 static void gh_receiver_line(const char *json, char *out, int cap) {
     if (!json || !*json) { copy_str(out, cap, "No status reply"); return; }
-    char app[96] = "", st[128] = "";
-    json_str(json, "displayName", app, sizeof(app));
-    json_str(json, "statusText", st, sizeof(st));
+    char app_raw[96] = "", st_raw[128] = "";
+    char app[96], st[128];
+    json_str(json, "displayName", app_raw, sizeof(app_raw));
+    json_str(json, "statusText", st_raw, sizeof(st_raw));
+    gh_sanitize(app, sizeof(app), app_raw);
+    gh_sanitize(st, sizeof(st), st_raw);
     int level = gh_json_milli(json, "level", -1);
     int muted = gh_json_bool(json, "muted", 0);
     int n;
@@ -8801,7 +8854,7 @@ static int gh_read_payload(GhTls *t, const char *want_ns,
             continue;
         }
         if (gh_tls_read_exact(t, body, len, deadline) < 0) return 0;
-        char ns[128], payload[8192];
+        char ns[128]; static char payload[8192];
         if (!gh_parse_cast(body, len, ns, sizeof(ns), payload,
                            sizeof(payload)))
             continue;
@@ -8892,7 +8945,7 @@ static void gh_cast_command(int idx, int action) {
         goto done;
     }
     {
-        char payload[256], status_json[8192];
+        char payload[256]; static char status_json[8192];
         int req = 1;
         gh_send_msg(&t, "receiver-0", GH_NS_CONNECTION,
                     "{\"type\":\"CONNECT\"}");
@@ -8926,7 +8979,7 @@ static void gh_cast_command(int idx, int action) {
             gh_send_msg(&t, transport_id, GH_NS_CONNECTION,
                         "{\"type\":\"CONNECT\"}");
             gh_get_status(&t, transport_id, req++);
-            char media[8192];
+            static char media[8192];
             if (!gh_read_payload(&t, GH_NS_MEDIA, "MEDIA_STATUS",
                                  media, sizeof(media))) {
                 copy_str(result, sizeof(result),
@@ -8950,7 +9003,7 @@ static void gh_cast_command(int idx, int action) {
                      "\"requestId\":%d}",
                      cmd, media_session, req++);
             gh_send_msg(&t, transport_id, GH_NS_MEDIA, payload);
-            char after[8192];
+            static char after[8192];
             const char *now_state = cmd;
             char after_state[32] = "";
             if (gh_read_payload(&t, GH_NS_MEDIA, "MEDIA_STATUS",
@@ -8991,7 +9044,7 @@ static void gh_cast_command(int idx, int action) {
         }
         gh_send_msg(&t, "receiver-0", GH_NS_RECEIVER, payload);
         gh_get_status(&t, "receiver-0", req);
-        char after[8192];
+        static char after[8192];
         if (gh_read_payload(&t, GH_NS_RECEIVER, "RECEIVER_STATUS",
                             after, sizeof(after))) {
             gh_receiver_line(after, result, sizeof(result));
