@@ -1,0 +1,450 @@
+# Couch Commander — PS Vita edition
+
+The network half of Couch Commander (Android) ported to PS Vita homebrew.
+The Vita has no IR blaster, so this controls **Smart TVs and smart lights
+over Wi-Fi** — same design, couch-buddy icon, colors, device model and
+protocol logic as the Android app. Native 960×544 layout.
+
+Title ID: `CCMD00001` · Version 01.18 · Config: `ux0:data/couchcommander/config.txt`
+
+## Install
+
+1. Vita must be running HENkaku / h-encore / Ensō with **unsafe homebrew
+   enabled** (HENkaku Settings → Enable unsafe homebrew). If you use
+   VitaDeploy, you're already set.
+2. Copy `CouchCommander-Vita.vpk` to the Vita (USB / FTP / VitaShell).
+3. In **VitaShell**, browse to the .vpk and press Cross to install.
+4. Launch **Couch Commander** from the LiveArea. Vita and TVs/lights must
+   be on the **same Wi-Fi network**.
+
+Works on Vita 1000 (OLED) and 2000 (LCD) / PSTV. Default theme is OLED
+true black; switch to **LCD dark** in Settings on a 2000, or Light.
+
+## What works in v1
+
+**Smart TVs** (Android-style pad: Power/Input/Mute/Home row, VOL+CH
+rockers, circular D-pad/OK, Back/Menu/Info/Guide, Search/Type,
+playback row, Numbers toggle for the number pad / streaming-chip
+grid, Wake-on-LAN power-on)
+- **Roku** (ECP :8060) — keys, streaming launch, title search, text entry,
+  MAC auto-learned for WoL
+- **LG webOS** (SSAP + pointer socket, ws :3000) — pairing prompt on TV,
+  client-key saved; volume/channel/playback via SSAP, navigation via
+  pointer socket, streaming launch, text entry. Power-on is WoL only
+  (LG has no network power-on command — same as Android).
+- **Samsung** (ws :8001) — keys + streaming launch, token saved.
+  Newer models that require wss :8002 TLS pairing are not yet supported.
+- **Fire TV / Android TV / Google TV** (ADB :5555, v01.13) — full pad
+  via `input keyevent`, streaming launch (`monkey` leanback), title
+  search (global WEB_SEARCH), type-on-TV (`input text`). Enable **ADB
+  debugging** on the TV first (Fire TV: Settings → My Fire TV →
+  Developer options → ADB debugging ON; Android/Google TV: Developer
+  options → USB/ADB debugging ON), then when the TV shows
+  "Allow USB debugging?", tick **Always allow from this computer** and
+  tap **Allow** — once. The app keeps one persistent RSA-2048 identity
+  (`ux0:data/couchcommander/adb_keypair.bin`, never in config/logs),
+  signs AUTH signature-first, and shows the key's MD5 fingerprint in
+  Settings so you can compare it with the TV prompt. Discovery: mDNS
+  `_amzn-wplay` / `_androidtvremote2` / `_googlecast`, SSDP
+  amazon/insignia/android, then a /24 scan for open :5555. Power:
+  SLEEP/WAKEUP keyevents + WoL if a MAC is set; deep sleep kills ADB,
+  so wake can still need WoL or the TV remote once. Re-pair / test any
+  time via Edit → Pair / re-pair.
+
+**Smart lights** (power, focusable/touch-drag brightness slider with
+live % + throttled sends, color swatches, hue rotate, themes)
+- **Govee** LAN (UDP :4003, LAN Control must be on in Govee Home) +
+  RGBIC segment themes via razer frames; **cloud API key in Settings**
+  (system-IME entry, masked display, Test key) for dynamic + DIY
+  scenes (Cloud scenes button) and cloud fallback when LAN is
+  unreachable — same `openapi.api.govee.com` API as Android.
+  **All 14 Android animated themes** (Christmas, Halloween, July 4th,
+  Valentine, Rainbow Flow, Ocean Waves, Sunset Glow, Aurora, Party,
+  Game Room, Fireplace, Movie Night, Candy, Ice) with the Android
+  2-column selector, live palette previews, Slow/Normal/Fast speed;
+  segment animation on Govee RGBIC (H619A = 20 segments), color
+  cycling on other lights. Cross plays a theme; Circle just goes
+  back and it **keeps playing** while you navigate (global pump);
+  Triangle / Stop button freezes the colors, power/manual ends it.
+- **WiZ** (UDP :38899), **Yeelight** (TCP :55443, LAN Control on),
+  **LIFX** (binary UDP :56700)
+- **Philips Hue** (bridge REST; press link button → Pair) and
+  **Nanoleaf** (HTTP :16021; hold power 5–7s → Pair)
+
+**App**: Wi-Fi discovery per platform + manual IP add, rooms with
+L/R tab switching, rename/room/MAC/token editing, OLED/LCD/Light
+themes, 7 accent colors (green default), config persists on ux0.
+GitHub update check (v01.18, see below): Settings → **Check for
+updates** / **Auto-check for updates**.
+System keyboard (v01.06): rename/room/MAC/token/extra, manual IP/name,
+TV search and type-on-TV all open the Vita system IME dialog
+(sceImeDialog, SCE_SYSMODULE_IME; extended-number layout for IPs,
+basic-Latin + no autocap/assist for MAC/token; Search/Send enter
+labels). The underlying screen keeps rendering behind the dialog
+(vita2d_common_dialog_update per frame); in-app keyboard remains only
+as a fallback if IME init fails. IME checkpoints in boot.log.
+Rename/keyboard fix (v01.05): 4 MB vita2d temp pool
+(`vita2d_init_advanced`) + fewer vertices per button — the 44-key
+keyboard overflowed the default pool and crashed on rename; config
+parser now preserves empty fields; kb_open/kb_done boot.log checkpoints.
+Animations (v01.03): push/fade screen transitions, staggered home-card
+cascade, room-chip slide, button press dips, focus/power glow, and a
+discovery spinner with pulse rings — all time-based and vsync-paced.
+Settings → Animations Off is the reduced-motion mode (persisted).
+Discovery (v01.02) ports the Android probes/timeouts: SSDP + mDNS for
+TVs (4s, then a /24 port-scan fallback if UDP finds nothing), Govee/
+WiZ/LIFX/Yeelight broadcasts resent inside a 3.5s window. Sockets are
+nonblocking with sceNetEpollWait; results appear live, Circle cancels,
+and every send/reply is logged to ux0:data/couchcommander/boot.log.
+
+**Not yet (honest list)**
+- Samsung wss:8002 TLS pairing, Hue rooms/zones
+  (single light id per device; edit id in Edit screen), widgets (n/a),
+  IR anything (no blaster hardware).
+
+## Controls
+
+| Input | Home | TV pad | Light |
+|---|---|---|---|
+| D-pad / left stick | navigate / scroll | navigate buttons | navigate |
+| Cross | open | press button | select |
+| Circle | — | back | back (theme keeps playing) |
+| Square | add device | search title | — |
+| Triangle | edit (stop theme if focused light is playing) | type text | stop theme (freeze), else edit |
+| L / R | switch room | volume −/+ | brightness −/+ |
+| Right stick | — | volume / channel | brightness / hue |
+| Start | settings | — | — |
+| Touch | tap card / power | tap buttons/chips | tap + drag slider |
+
+Hints are shown at the bottom of every screen.
+
+## Build from source
+
+Needs [VitaSDK](https://github.com/vitasdk/vdpm) + vita2d:
+
+```sh
+git clone https://github.com/vitasdk/vdpm
+cd vdpm && ./bootstrap-vitasdk.sh --install-dir "$HOME/workspace/vitasdk"
+export VITASDK="$HOME/workspace/vitasdk" PATH="$VITASDK/bin:$PATH"
+vdpm install libvita2d mbedtls
+cd couch-commander-vita && ./build.sh   # -> ~/workspace/your_files/CouchCommander-Vita.vpk
+```
+
+Source is a single `src/main.c` (vita2d UI, sceNet sockets, hand-rolled
+HTTP/WebSocket/ADB clients, mbedtls RSA for ADB AUTH, protocol logic
+ported from the Android app's SmartTvProtocol / StreamingProtocol /
+GoveeProtocol / SmartLightProtocol).
+
+## First-test checklist (needs real hardware)
+
+- [ ] VPK installs + LiveArea icon/bg/startup look right (1000 + 2000)
+- [ ] Roku discovery + pad + Netflix launch + title search
+- [ ] LG pairing prompt → client-key saved → pointer navigation works
+- [ ] Samsung ws:8001 connect + keys (note model/year if it refuses)
+- [ ] Fire TV (Insignia): Add device → Fire TV → Discover (mDNS/subnet
+      5555) or manual IP → Allow prompt appears ONCE with Always allow
+      ticked → pad keys, Netflix launch, search, type; leave pad,
+      reopen — NO second prompt (boot.log: path=signature);
+      Settings ADB fingerprint matches the TV prompt MD5
+- [ ] Android/Google TV same flow if available; power SLEEP/WAKEUP;
+      deep-sleep wake failure message + WoL fallback
+- [ ] Govee H619A discovery, power/brightness slider (focus + drag),
+      Christmas/Halloween themes, speed, Circle back keeps playing, Triangle freeze-stop
+- [ ] Settings: enter Govee API key (masked), Test key, Cloud scenes
+      list + apply a dynamic and a DIY scene (boot.log on failure)
+- [ ] WiZ / Hue pair / Yeelight / Nanoleaf pair / LIFX as available
+- [ ] WoL power-on (TV network standby enabled; wired wakes best)
+- [ ] OLED vs LCD theme, stick repeat rates, touch targets
+- [ ] Rename device (Edit → Name → keyboard → Done) survives, name persists after relaunch
+
+## Fire TV / Android TV ADB — do not repeat the Insignia auth saga
+
+Implemented in v01.13, ported faithfully from the Android
+implementation (`CcEngine.adbShell*` + `StreamingProtocol.adb*`).
+Every rule below was learned the hard way on Lucas's Insignia Fire
+TV, where the TV showed "Allow USB debugging?" on **every** launch
+despite "always allow". They are the spec the Vita code follows:
+
+### Identity / key storage (implemented v01.13)
+- One persistent RSA-2048 identity for the app, generated **once** on
+  first Fire/Android use, never per connection/device/launch. A changing
+  key = a new prompt every time.
+- Path (defines in `src/main.c`):
+  `ux0:data/couchcommander/adb_keypair.bin` (private+public, single file
+  so the pair can never be half-written/mismatched) — write to a temp
+  file then rename over it, and flush/close before first use (Android
+  lesson: `commit()`, not `apply()`; identity must survive an immediate
+  kill). Never store priv/pub in two separately-written files.
+- On load, self-check the pair with the real AUTH signing construction
+  (sign a random 20-byte probe, verify with public exponent); regenerate
+  only if unreadable/mismatched, and log that loudly to boot.log.
+- Show the MD5 fingerprint in Settings: MD5 of the decoded 524-byte
+  `android_pubkey` binary struct (not the base64/name), uppercase
+  colon-separated hex — exactly as the TV prompt shows it. Same MD5
+  every launch + repeat prompt = signature/trust problem; changing MD5 =
+  identity is being regenerated. Don't generate a key just because
+  Settings opened.
+- Vita has no AndroidKeyStore; the file lives in the app's ux0 data dir
+  like config.txt. It is a LAN remote-control identity, not a password —
+  but still never put it in config.txt, backups, or logs.
+
+### AUTH handshake (exact order matters)
+1. TCP to TV :5555 (ADB debugging must be enabled on the TV; Fire TV:
+   Settings → My Fire TV → Developer options → ADB debugging ON).
+2. Send `CNXN` version `0x01000000`, maxdata 256K, payload
+   `host::couchcommander\0`. 24-byte LE header: command, arg0, arg1,
+   payload length, payload byte-sum checksum, `command ^ 0xFFFFFFFF`.
+3. On `AUTH` arg0=1 (20-byte token): reply **signature first**
+   (`AUTH` arg0=2). Send the public key **only** if adbd answers with a
+   second AUTH token (signature not recognized) — never on a timer. A
+   premature public key is what triggers the Allow prompt.
+4. Public key (`AUTH` arg0=3): base64 of the 524-byte android_pubkey
+   struct (words=64, Montgomery n0inv, modulus LE, R² mod n LE,
+   exponent) + ` couchcommander@vita\0`. Then the TV shows the Allow
+   prompt: user must tick **"Always allow from this computer"** and
+   Allow. Socket timeout during handshake must be human-scale (Android
+   uses 60s), then drop to ~20s after CNXN.
+5. After the prompt, adbd may re-challenge with a fresh token — sign it
+   again. Cap AUTH rounds (Android: 4) and then tell the user to revoke
+   USB debugging authorizations on the TV and retry, instead of looping.
+6. `CNXN` back from TV = authenticated. Log which path got there
+   (no auth / signature, no prompt / public key after prompt) to
+   boot.log, Android-style step log, so a repeat prompt is diagnosable.
+
+### Signing — the two bugs that caused the saga
+- The 20-byte token is **not data to be hashed**. adbd verifies with
+  `RSA_verify(NID_sha1, token, 20, sig)`: the token *is* the SHA-1
+  digest inside the PKCS#1 v1.5 DigestInfo. Hashing it again
+  (Java `SHA1withRSA` style) produces a signature adbd can never verify
+  against a trusted key → fallback to public key → prompt every launch.
+  Correct: `EM = 00 01 FF..FF 00 || DigestInfo(SHA-1) || token`, then
+  raw RSA private exponentiation (mbedtls: `mbedtls_rsa_private` on the
+  pre-built EM, no hash step).
+- DigestInfo prefix must end **`04 14`** (OCTET STRING length 20):
+  `30 21 30 09 06 05 2B 0E 03 02 1A 05 00 04 14`. The Android bug was
+  `04 10`; adbd's strict RSA_verify rejected every signature, and the
+  app's own verify used the same wrong prefix so unit tests passed
+  while real hardware failed. **Tests must assert the exact prefix
+  bytes independently** — never verify with the same constant you sign
+  with and call it proof.
+
+### Session / keep-alive / reconnect
+- Keep **one authenticated connection per TV** and reuse it for repeated
+  keys/launches instead of re-running AUTH each time. On any failure of
+  a reused connection: close, reconnect fresh **once**, then surface the
+  error. Serialize access (one shell command at a time; Android uses a
+  synchronized client) so parallel launches can't race two identities
+  or interleave packets.
+- Shell channel: `OPEN` local-id, `shell:<cmd>\0`; ack each `WRTE` with
+  `OKAY` (local-id, remote-id); done on `CLSE`. Commands port from
+  Android: `input keyevent <code>`, text via `input text` (spaces→`%s`,
+  strip shell metachars), launch via
+  `monkey -p <pkg> -c android.intent.category.LEANBACK_LAUNCHER 1`,
+  search via `am start -a android.intent.action.VIEW -d '<url>' -p <pkg>`.
+- Power: `SLEEP`/`WAKEUP` keyevents. Deep sleep kills ADB — if wake
+  fails, say so plainly ("TV didn't wake — deep sleep kills ADB") and
+  fall back to Wake-on-LAN if a MAC is known; don't retry forever.
+
+### Insignia / Fire TV quirks to expect
+- The Allow prompt is the TV trusting the **key fingerprint**, not the
+  app name/IP. Same key + correct signature = silent reconnect forever;
+  anything else re-prompts. If it re-prompts with the same MD5, suspect
+  signature construction first, key storage second, TV trust store last
+  (revoke authorizations on TV, re-allow once).
+- Fire TVs may need ADB debugging re-enabled after updates/factory
+  reset, and the prompt only appears while the TV is awake on the home
+  screen — a sleeping TV just times out, which looks like a network bug.
+- Discovery: port 5555 probe + SSDP/mDNS like Android; brand/model
+  containing amazon/insignia/fire ⇒ Fire TV platform.
+
+## v01.09 light-control regression fix
+- Persistent reusable UDP socket + 1MB net pool (socket-per-send churn exhausted the 256K pool; themes reported "light unreachable", manual control died).
+- Govee razer/DreamView mode exited on theme stop and before every manual power/brightness/color (light ignores manual commands in razer mode).
+- Manual brightness stops a playing theme; theme start retries first frame 3x and reports stage/err; pump tolerates transient failures.
+
+## v01.10 EHOSTDOWN / stale-IP fix
+- Stage 4 = UDP send; err 0x40 = 64 = SCE_NET_EHOSTDOWN (not EMSGSIZE=40).
+  Razer frame is 67-byte pkt / 92-char b64 / ~133-byte JSON, identical to Android.
+- On EHOSTDOWN/EHOSTUNREACH/ENETUNREACH, manual + theme start auto-rediscover
+  the Govee light (scan, match device id/sku), update stored IP, retry;
+  then subnet-broadcast fallback; themes then fall back to cloud API
+  (previously themes never tried cloud when an IP was stored).
+- Manual cloud fallback now account-matches first; cloud control checks the
+  response "code" field (HTTP 200 + code!=200 no longer counts as success).
+- UDP socket SO_SNDBUF 64K; send failures log payload length.
+
+
+## v01.11 Circle-stop freeze fix
+
+Stopping a theme (Circle or Stop) used to send Govee razer-disable,
+which exits DreamView mode and reverts the strip to its pre-theme
+static color. Now the last sent segment frame is re-sent twice and
+the light is left holding it (same as Android's Stop, which just
+stops sending frames); status reads "colors frozen, Circle again =
+back". Manual power/color/brightness still send razer-disable
+immediately before their own command, so control is unaffected.
+Cloud segmented and single-color lights already persist last state.
+
+## v01.12 Triangle-stop / Circle-back themes UX
+
+Cross selects/plays a theme; Circle simply goes back and the theme
+keeps playing — the animation pump runs every main-loop frame on any
+screen (home, TV pad, settings, edit) and inside the blocking
+discovery/rediscover/subnet-scan loops. Triangle stops it and freezes
+the colors (Themes screen, light screen, or home with the playing
+light focused; otherwise Triangle keeps its edit/type role). Stop
+button, power toggle, manual color/brightness/hue, cloud scene, or
+deleting the device also end it. Home card for the playing light
+shows "theme playing"; footers/hints updated everywhere.
+
+## v01.13 Fire TV / Android TV ADB
+
+Add device now offers **Fire TV** and **Android TV** (11 platforms).
+ADB client in `src/main.c` (mbedtls via vdpm: `vdpm install mbedtls`,
+linked mbedtls/mbedx509/mbedcrypto; build.sh installs it if missing):
+
+- Persistent RSA-2048 identity at
+  `ux0:data/couchcommander/adb_keypair.bin` (magic + DER, single file,
+  temp-write + rename, closed before first use; kernel RNG
+  `sceKernelGetRandomNumber` feeds keygen/signing). Generated once on
+  first Fire/Android use (or explicit Settings tap — opening Settings
+  never generates). Load self-check signs a random token and verifies
+  adbd-style with the DigestInfo prefix asserted independently
+  (`04 14`); corrupt/mismatched key regenerates loudly in boot.log.
+  Settings shows the MD5 fingerprint of the 524-byte android_pubkey
+  struct, exactly as the TV Allow prompt displays it.
+- Handshake: CNXN `0x01000000`/256K/`host::couchcommander`, signature
+  FIRST on AUTH token, public key (`couchcommander@vita`) only on a
+  second token, post-prompt re-sign, AUTH rounds capped at 4 with
+  revoke-authorizations advice, 60s deadline with on-screen
+  "tick Always allow, then Allow" wait + Circle cancel. boot.log
+  records stage/round/path (no-auth / signature / public-key+prompt);
+  the private key is never logged.
+- Session: one authenticated connection per TV, reused across keys;
+  shell channels OPEN/WRTE→OKAY/CLSE, output collected; reused-
+  connection failure closes and reconnects fresh once, then errors.
+  Keys = Android keycode map, launch = `monkey -p <pkg> -c
+  android.intent.category.LEANBACK_LAUNCHER 1` (not-installed
+  detected from output), search = WEB_SEARCH intent, typing =
+  sanitized `input text` (spaces `%s`), power = SLEEP/WAKEUP +
+  WoL fallback with plain deep-sleep message.
+- Discovery: SSDP amazon/insignia/fire + android/google
+  classification, mDNS `_amzn-wplay`/`_androidtvremote2`/
+  `_googlecast` (specific beats generic "(ADB)"), /24 subnet scan
+  for open :5555 when the wanted platform wasn't found by UDP
+  (no AUTH probe during scan, so no surprise Allow prompt).
+  Adding a Fire/Android device (discovered or manual) or opening
+  its pad connects immediately so pairing happens up front;
+  Edit → Pair / re-pair re-runs it with instructions.
+- Host-verified: EM construction + sign/verify, 524-byte pubkey
+  struct (n0inv/r2), fingerprint, packet header — independent
+  Python/openssl check. NOT yet hardware-verified: first real test
+  is Justin's Insignia (checklist above). If the prompt repeats,
+  boot.log path/fingerprint distinguishes signature vs identity
+  regeneration vs TV trust store.
+
+## v01.14 Fire TV latency + L/R mapping
+
+- ADB keys now use one persistent interactive shell channel:
+  queued, batched once per frame into a single
+  `input keyevent c1 c2 ...` line, fire-and-forget (no waiting
+  for command exit), TCP_NODELAY, nonblocking ack/output drain,
+  sampled timing in boot.log (`adb keys batch=... flush=...`).
+  Launch/search/type still use one-shot shell with output.
+- Settings -> **L/R buttons**: Volume/Brightness (context,
+  default; on Home acts on focused device), Rooms,
+  Brightness/Volume, Off. Persisted in config.txt. The Vita's
+  hardware volume +/- buttons are system-only (no SCE_CTRL
+  code), so L/R shoulders are the mappable pair.
+
+## v01.15 real power state on Home
+
+Home power buttons now show fetched state, not the saved guess:
+grey = checking/unknown, green/accent = on, red = off, with
+"checking.../on/off" in the card meta. Probes run async
+(nonblocking, one device at a time) on launch, every time Home
+shows, every 30s on Home, and on Select. Roku device-info
+power-mode, Samsung PowerState, Govee devStatus, WiZ getPilot,
+LIFX GetPower, Yeelight get_prop, Hue/Nanoleaf state; LG only
+over an open registered session and Fire/Android only over an
+already-authenticated ADB link (status checks never trigger
+pairing/Allow prompts; otherwise they stay grey/unknown).
+
+## v01.16 ADB CNXN handshake fix
+
+"ADB handshake failed sending CNXN" after v01.13/14 worked:
+`tcp_connect_once` could return a socket that had never actually
+connected (deadline passed, no error, no writable event -> fall
+through), so the first CNXN send failed; stale half-open ADB
+sockets were also reused unchecked, and the v01.15 power probe
+could run a one-shot `dumpsys` over the live persistent shell
+and trigger a close+reconnect. Fixes: connect only succeeds on
+EPOLLOUT + SO_ERROR==0 (otherwise stage/errno failure, socket
+closed); `send_all` captures errno and retries EAGAIN; reused
+ADB sockets are health-checked (SO_ERROR/epoll HUP) and the
+pump closes on hard recv errors; the whole ADB handshake
+retries up to 3 attempts with backoff (signature-first, so no
+repeat Allow prompt; cancel/auth-loop/timeout are final);
+CNXN toast/log now carry stage + errno + attempt; the power
+probe never runs over a live shell/queued keys and never
+triggers a reconnect.
+
+
+## v01.17 Home power button D-pad focus
+
+Home power buttons are now explicitly D-pad selectable: Right from
+a device card moves focus onto its power button (pulsing accent
+ring), Cross toggles power, Left returns to the card, Up/Down
+moves between power buttons (or cards, staying in column).
+Touch power toggle unchanged. Triangle Edit / theme-stop and L/R
+actions also work while a power button is focused. TV pad Power
+was already focusable (initial focus, accent outline).
+
+## v01.18 GitHub-release update checking
+
+Settings gains **Check for updates** (shows current version +
+last-checked time) and **Auto-check for updates** (toggle,
+persisted in config.txt as extra fields on the `settings` line —
+older configs default to on/never-checked, older builds ignore
+the extra fields; default **on**).
+
+- Auto-check runs **once per launch, ~40s in**, on a worker
+  thread (`sceKernelCreateThread`) over the same sceHttp/SceHttps
+  stack as Govee cloud — UI, theme pump, power probe and ADB
+  never block on it. The main loop polls a result flag and shows
+  the toast/dialog when the worker finishes.
+- It GETs
+  `https://api.github.com/repos/flloyd401-jpg/couch-commander-vita/releases/latest`
+  with a `CouchCommander-Vita/01.18` User-Agent (repo slug is the
+  single `CC_GITHUB_REPO` define in `src/main.c`). The release
+  `tag_name` is compared numerically per dotted component,
+  leading `v` stripped: `v01.19` and `v1.19` are both newer than
+  01.18; `v1.9` is not.
+- Newer release → panel with the new version and release-notes
+  summary, **Download VPK** / **View URL** / **Later** (D-pad,
+  stick or touch; Circle = Later). Download follows redirects
+  (GitHub 302s to signed storage) to
+  `ux0:data/couchcommander/update.vpk` with a progress bar/%
+  (Later hides the panel; the download keeps running). The file
+  is size- and zip-magic-checked before it is offered.
+- **Install is one manual step**: open **VitaShell**, browse to
+  `ux0:data/couchcommander/update.vpk`, press Cross to install,
+  relaunch. Devices/settings survive (they live in
+  `ux0:data/couchcommander`). There is no self-install: a .vpk
+  is a zip of an app folder, not a signed .pkg, and
+  `scePromoterUtilityPromoteImport` only promotes an
+  already-extracted app directory — replacing the running app
+  in place has no safe, documented API and risks a corrupt
+  install, so the app downloads and VitaShell installs.
+- No update: auto-check is quiet, manual check toasts
+  "You're up to date". Offline/error/404: auto-check is silent,
+  manual check toasts the HTTP status or sceHttp error code.
+  **Until the GitHub repo and its first published release exist,
+  the API returns 404** — that is expected, not a bug. Every
+  check/download is logged to `ux0:data/couchcommander/boot.log`
+  (asset name/size only, never the signed download URL or any
+  key/token).
+- Honest limit: TLS to GitHub from the Vita's old sceHttps stack
+  is **untested on hardware** (same stack Govee cloud uses; if
+  the handshake/cert check fails, boot.log carries the
+  sceHttp/sceHttps error and everything else keeps working).

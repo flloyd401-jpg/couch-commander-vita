@@ -1,0 +1,7417 @@
+#define _GNU_SOURCE
+/*
+ * Couch Commander for PS Vita — v01.18
+ * Network universal remote: Smart TVs + smart lights over Wi-Fi.
+ * (Vita has no IR blaster; this is the no-blaster half of the Android app,
+ *  reusing its design, icon, colors, device model and protocol logic.)
+ *
+ * Platforms: Roku ECP, LG webOS SSAP/pointer, Samsung Tizen ws:8001,
+ * Fire TV / Android TV / Google TV via ADB :5555 (persistent RSA
+ * identity, signature-first AUTH -- see README Insignia lessons),
+ * Govee LAN + cloud (API key in Settings: dynamic/DIY scenes,
+ * segmented color), WiZ, Philips Hue, Yeelight, Nanoleaf, LIFX.
+ * All 14 Android animated themes (Christmas/Halloween/...) run as
+ * segment frames on Govee RGBIC, color cycling on other lights.
+ * Not yet: Samsung wss:8002 TLS pairing (plain ws:8001 attempted).
+ *
+ * Controls: D-pad / left stick navigate, Cross select/play, Circle
+ * back (a playing theme keeps playing), Triangle edit -- or stop
+ * (freeze) a playing theme on the Themes/light/home screens,
+ * Square add/search, L/R volume or room tab,
+ * right stick volume/channel (TV) or brightness/hue (lights), touch.
+ */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+#include <ctype.h>
+#include <math.h>
+#include <time.h>
+#include <stdarg.h>
+
+#include <psp2/ctrl.h>
+#include <psp2/touch.h>
+#include <psp2/kernel/processmgr.h>
+#include <psp2/kernel/threadmgr.h>
+#include <psp2/io/fcntl.h>
+#include <psp2/io/stat.h>
+#include <psp2/net/net.h>
+#include <psp2/net/netctl.h>
+#include <psp2/sysmodule.h>
+#include <psp2/ime_dialog.h>
+#include <psp2/net/http.h>
+#include <psp2/libssl.h>
+#include <psp2/kernel/rng.h>
+#include <vita2d.h>
+#include <mbedtls/rsa.h>
+#include <mbedtls/pk.h>
+#include <mbedtls/bignum.h>
+#include <mbedtls/md.h>
+
+#define SCR_W 960
+#define SCR_H 544
+#define MAX_DEVICES 64
+#define MAX_FOUND 32
+#define DATA_DIR "ux0:data/couchcommander"
+#define CONFIG_PATH DATA_DIR "/config.txt"
+#define BOOT_LOG_PATH DATA_DIR "/boot.log"
+/* App version: keep in sync with VITA_VERSION in CMakeLists.txt
+ * (param.sfo APP_VER, "01.18" form). Numeric components are what
+ * the update checker compares against the GitHub release tag, so
+ * v01.19 / v1.19 / v02.00 all read as newer than 01.18. */
+#define CC_VERSION_STR "01.18"
+#define CC_VERSION_MAJOR 1
+#define CC_VERSION_MINOR 18
+#define CC_USER_AGENT "CouchCommander-Vita/" CC_VERSION_STR
+/* GitHub repo the update checker polls (releases/latest). Change
+ * this one define if the repo moves/renames. Until the repo and a
+ * published release exist, the API answers 404: auto-check stays
+ * silent, a manual check toasts the HTTP code. */
+#define CC_GITHUB_REPO "flloyd401-jpg/couch-commander-vita"
+#define UPDATE_VPK_PATH DATA_DIR "/update.vpk"
+#define UPDATE_PART_PATH DATA_DIR "/update.vpk.part"
+#define UPDATE_AUTO_DELAY_MS 40000 /* auto-check ~40s after launch */
+/* Fire/Android TV ADB identity (see README "Fire TV / Android TV
+ * ADB" for the full Insignia lessons): ONE persistent RSA-2048 pair,
+ * generated once, stored as a single file (temp-write + rename,
+ * flushed before first use) so priv/pub can never mismatch or
+ * regenerate per launch -- a changing key is what made the Insignia
+ * re-prompt "Allow USB debugging?" forever. AUTH token is signed as
+ * the SHA-1 digest itself (DigestInfo prefix ends 04 14, NOT 04 10);
+ * signature first, public key only on a second AUTH token; 60s
+ * handshake timeout for the human Allow prompt; one authenticated
+ * connection per TV, reconnect fresh once on failure; MD5
+ * fingerprint of the 524-byte android_pubkey struct in Settings. */
+#define ADB_KEYPAIR_PATH DATA_DIR "/adb_keypair.bin"
+#define ADB_KEYPAIR_TMP_PATH DATA_DIR "/adb_keypair.tmp"
+
+/* Tiny spinlock: the update-check worker thread logs and inits the
+ * shared HTTPS stack while the main thread may do the same. Held
+ * only for short, non-nested critical sections. */
+static volatile int g_spin = 0;
+static void spin_lock(volatile int *l) {
+    while (__sync_lock_test_and_set(l, 1)) sceKernelDelayThread(200);
+}
+static void spin_unlock(volatile int *l) { __sync_lock_release(l); }
+
+/* Crash-safe boot log: open/write/close per checkpoint so the last line
+ * survives a C2-12828-1. First call truncates. Thread-safe (the
+ * update worker logs too); never log secrets here. */
+static int g_boot_log_started = 0;
+static void boot_log(const char *fmt, ...) {
+    spin_lock(&g_spin);
+    sceIoMkdir("ux0:data", 0777);
+    sceIoMkdir(DATA_DIR, 0777);
+    int flags = SCE_O_WRONLY | SCE_O_CREAT |
+                (g_boot_log_started ? SCE_O_APPEND : SCE_O_TRUNC);
+    SceUID fd = sceIoOpen(BOOT_LOG_PATH, flags, 0666);
+    g_boot_log_started = 1;
+    if (fd < 0) { spin_unlock(&g_spin); return; }
+    char buf[256];
+    va_list ap; va_start(ap, fmt);
+    int n = vsnprintf(buf, sizeof(buf) - 2, fmt, ap);
+    va_end(ap);
+    if (n < 0) n = 0;
+    if (n > (int)sizeof(buf) - 2) n = sizeof(buf) - 2;
+    buf[n++] = '\n'; buf[n] = 0;
+    sceIoWrite(fd, buf, n);
+    sceIoClose(fd);
+    spin_unlock(&g_spin);
+}
+
+/* ---------------- device model (mirrors Android) ---------------- */
+enum Kind { KIND_TV = 0, KIND_LIGHT = 1 };
+enum Platform {
+    PL_ROKU, PL_LG, PL_SAMSUNG, PL_FIRE, PL_ANDROID,
+    PL_GOVEE, PL_WIZ, PL_HUE, PL_YEELIGHT, PL_NANOLEAF, PL_LIFX,
+    PL_COUNT
+};
+static const char *PLATFORM_NAMES[PL_COUNT] = {
+    "Roku", "LG webOS", "Samsung", "Fire TV", "Android TV",
+    "Govee", "WiZ", "Philips Hue", "Yeelight", "Nanoleaf", "LIFX"
+};
+static const char *PLATFORM_KEYS[PL_COUNT] = {
+    "roku", "lg", "samsung", "firetv", "androidtv",
+    "govee", "wiz", "hue", "yeelight", "nanoleaf", "lifx"
+};
+static int platform_is_tv(int p) { return p <= PL_ANDROID; }
+static int platform_is_adb(int p) { return p == PL_FIRE || p == PL_ANDROID; }
+
+typedef struct {
+    int kind;            /* KIND_TV / KIND_LIGHT */
+    int platform;
+    char name[64];
+    char ip[48];
+    char room[32];
+    char extra[64];      /* hue light id / lifx serial hex / govee sku */
+    char token[160];     /* lg client-key / samsung token / hue user / nanoleaf token */
+    char mac[24];        /* for Wake-on-LAN */
+    int assumed_on;
+    int power_known;     /* 0 = not fetched yet / unreachable: grey */
+    long long power_checked_ms;
+    int brightness;      /* lights: last set 1..100 */
+    int r, g, b;         /* lights: last set color */
+} Device;
+
+static Device g_devs[MAX_DEVICES];
+static int g_ndevs = 0;
+
+/* settings: theme 0=OLED true black, 1=LCD dark, 2=Light; accent index */
+static int g_theme = 0;
+static int g_accent = 0;
+static int g_animations = 1; /* Settings toggle; 0 = reduced motion */
+/* Govee developer API key (Settings, entered via system IME, shown
+   masked, stored in config.txt on ux0 like pairing tokens; never
+   logged). Empty = LAN only, exactly like Android without a key. */
+static char g_govee_key[160] = "";
+static int g_theme_speed = 1; /* animated themes: 0 slow 1 normal 2 fast */
+/* L/R shoulder mapping (Settings): 0 Volume/Brightness (context),
+   1 Rooms, 2 Brightness/Volume (context), 3 Off. The Vita's
+   hardware volume +/- buttons are system-only: no SCE_CTRL code
+   exists for them, apps cannot read them. L/R is the mappable pair. */
+static int g_lr_mode = 0;
+/* GitHub update check (Settings): auto-check once per launch
+   ~40s in, default ON. Persisted as extra fields on the config
+   "settings" line; older configs without them default to ON /
+   never-checked, and older builds ignore the extra fields.
+   g_last_update_check is epoch seconds (0 = never). */
+static int g_auto_update = 1;
+static long long g_last_update_check = 0;
+static const char *LR_MODE_NAMES[4] = {
+    "Volume / Brightness", "Rooms", "Brightness / Volume", "Off"
+};
+static const unsigned int ACCENTS[] = {
+    RGBA8(0x3D, 0xD9, 0x3D, 0xFF), /* Justin's green */
+    RGBA8(0x9B, 0x6D, 0xFF, 0xFF), /* purple */
+    RGBA8(0x2E, 0x9E, 0xFF, 0xFF), /* blue */
+    RGBA8(0xFF, 0x8A, 0x2E, 0xFF), /* orange */
+    RGBA8(0xFF, 0x4D, 0x8D, 0xFF), /* pink */
+    RGBA8(0xFF, 0x3B, 0x30, 0xFF), /* red */
+    RGBA8(0x00, 0xD0, 0xC5, 0xFF), /* teal */
+};
+#define N_ACCENTS 7
+static const char *ACCENT_NAMES[N_ACCENTS] = {
+    "Green", "Purple", "Blue", "Orange", "Pink", "Red", "Teal"
+};
+
+typedef struct { unsigned int bg, card, card2, ink, sub, line, red; } Palette;
+static Palette pal(void) {
+    Palette p;
+    if (g_theme == 2) {          /* Light */
+        p.bg = RGBA8(0xF2, 0xF3, 0xF5, 0xFF); p.card = RGBA8(0xFF, 0xFF, 0xFF, 0xFF);
+        p.card2 = RGBA8(0xE6, 0xE8, 0xEC, 0xFF); p.ink = RGBA8(0x14, 0x16, 0x1A, 0xFF);
+        p.sub = RGBA8(0x5A, 0x60, 0x6A, 0xFF); p.line = RGBA8(0xD4, 0xD8, 0xDE, 0xFF);
+    } else if (g_theme == 1) {   /* LCD-friendly dark (Vita 2000) */
+        p.bg = RGBA8(0x16, 0x18, 0x1D, 0xFF); p.card = RGBA8(0x22, 0x25, 0x2D, 0xFF);
+        p.card2 = RGBA8(0x2C, 0x30, 0x39, 0xFF); p.ink = RGBA8(0xFF, 0xFF, 0xFF, 0xFF);
+        p.sub = RGBA8(0xA8, 0xAE, 0xBA, 0xFF); p.line = RGBA8(0x3A, 0x3F, 0x4A, 0xFF);
+    } else {                     /* OLED true black (Vita 1000) */
+        p.bg = RGBA8(0x00, 0x00, 0x00, 0xFF); p.card = RGBA8(0x10, 0x10, 0x12, 0xFF);
+        p.card2 = RGBA8(0x1B, 0x1B, 0x1F, 0xFF); p.ink = RGBA8(0xFF, 0xFF, 0xFF, 0xFF);
+        p.sub = RGBA8(0x9A, 0x9E, 0xA6, 0xFF); p.line = RGBA8(0x2A, 0x2A, 0x30, 0xFF);
+    }
+    p.red = RGBA8(0xE5, 0x3E, 0x33, 0xFF);
+    return p;
+}
+static unsigned int accent(void) { return ACCENTS[g_accent % N_ACCENTS]; }
+
+/* ---------------- small utils ---------------- */
+static int clampi(int v, int lo, int hi) { return v < lo ? lo : (v > hi ? hi : v); }
+static void copy_str(char *dst, int cap, const char *src) {
+    if (!src) src = "";
+    snprintf(dst, cap, "%s", src);
+}
+/* extract "key":"value" from JSON-ish text; returns 1 if found */
+static int json_str(const char *json, const char *key, char *out, int cap) {
+    if (!json) return 0;
+    char pat[64]; snprintf(pat, sizeof(pat), "\"%s\"", key);
+    const char *p = strstr(json, pat);
+    if (!p) return 0;
+    p = strchr(p + strlen(pat), ':');
+    if (!p) return 0;
+    p++;
+    while (*p == ' ' || *p == '\t') p++;
+    if (*p != '"') return 0;
+    p++;
+    int i = 0;
+    while (*p && *p != '"' && i < cap - 1) {
+        if (*p == '\\' && p[1]) p++;
+        out[i++] = *p++;
+    }
+    out[i] = 0;
+    return 1;
+}
+static int json_num(const char *json, const char *key, int *out) {
+    if (!json) return 0;
+    char pat[64]; snprintf(pat, sizeof(pat), "\"%s\"", key);
+    const char *p = strstr(json, pat);
+    if (!p) return 0;
+    p = strchr(p + strlen(pat), ':');
+    if (!p) return 0;
+    *out = atoi(p + 1);
+    return 1;
+}
+static const char B64T[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+static void b64_encode(const unsigned char *in, int len, char *out) {
+    int o = 0;
+    for (int i = 0; i < len; i += 3) {
+        int b0 = in[i], b1 = i + 1 < len ? in[i + 1] : 0, b2 = i + 2 < len ? in[i + 2] : 0;
+        out[o++] = B64T[b0 >> 2];
+        out[o++] = B64T[((b0 & 3) << 4) | (b1 >> 4)];
+        out[o++] = i + 1 < len ? B64T[((b1 & 15) << 2) | (b2 >> 6)] : '=';
+        out[o++] = i + 2 < len ? B64T[b2 & 63] : '=';
+    }
+    out[o] = 0;
+}
+static void url_encode(const char *in, char *out, int cap) {
+    int o = 0;
+    for (const char *p = in; *p && o < cap - 4; p++) {
+        if (isalnum((unsigned char)*p) || strchr("-_.~", *p)) out[o++] = *p;
+        else o += snprintf(out + o, cap - o, "%%%02X", (unsigned char)*p);
+    }
+    out[o] = 0;
+}
+static void rgb_to_hsv(int r, int g, int b, int *h, int *s, int *v) {
+    int mx = r > g ? (r > b ? r : b) : (g > b ? g : b);
+    int mn = r < g ? (r < b ? r : b) : (g < b ? g : b);
+    *v = mx * 100 / 255;
+    *s = mx == 0 ? 0 : (mx - mn) * 100 / mx;
+    if (mx == mn) { *h = 0; return; }
+    float d = (float)(mx - mn), hue;
+    if (mx == r) hue = 60 * fmodf((g - b) / d, 6);
+    else if (mx == g) hue = 60 * ((b - r) / d + 2);
+    else hue = 60 * ((r - g) / d + 4);
+    if (hue < 0) hue += 360;
+    *h = (int)(hue + 0.5f) % 360;
+}
+static void hsv_to_rgb(int h, int s, int v, int *r, int *g, int *b) {
+    float hh = ((h % 360) + 360) % 360 / 60.0f, ss = clampi(s, 0, 100) / 100.0f,
+          vv = clampi(v, 0, 100) / 100.0f;
+    float c = vv * ss, x = c * (1 - fabsf(fmodf(hh, 2) - 1)), m = vv - c;
+    float rr, gg, bb;
+    if (hh < 1) { rr = c; gg = x; bb = 0; } else if (hh < 2) { rr = x; gg = c; bb = 0; }
+    else if (hh < 3) { rr = 0; gg = c; bb = x; } else if (hh < 4) { rr = 0; gg = x; bb = c; }
+    else if (hh < 5) { rr = x; gg = 0; bb = c; } else { rr = c; gg = 0; bb = x; }
+    *r = (int)((rr + m) * 255 + 0.5f); *g = (int)((gg + m) * 255 + 0.5f);
+    *b = (int)((bb + m) * 255 + 0.5f);
+}
+static int parse_mac(const char *mac, unsigned char out[6]) {
+    if (!mac || !*mac) return 0;
+    int vals[6], n = 0;
+    const char *p = mac;
+    while (*p && n < 6) {
+        char *end;
+        long v = strtol(p, &end, 16);
+        if (end == p || v < 0 || v > 255) return 0;
+        vals[n++] = (int)v;
+        p = end;
+        if (*p == ':' || *p == '-') p++;
+    }
+    if (n != 6) return 0;
+    for (int i = 0; i < 6; i++) out[i] = (unsigned char)vals[i];
+    return 1;
+}
+/* find first MAC-looking token in text (device-info XML/JSON) */
+static int find_mac(const char *text, char *out, int cap) {
+    if (!text) return 0;
+    for (const char *p = text; *p; p++) {
+        unsigned char m[6];
+        char buf[18];
+        if (strlen(p) >= 17) {
+            memcpy(buf, p, 17); buf[17] = 0;
+            if (buf[2] == ':' && buf[5] == ':' && buf[8] == ':' && buf[11] == ':' && buf[14] == ':'
+                && parse_mac(buf, m)
+                && !(m[0] == 0xFF && m[1] == 0xFF && m[2] == 0xFF)) {
+                snprintf(out, cap, "%02x:%02x:%02x:%02x:%02x:%02x",
+                         m[0], m[1], m[2], m[3], m[4], m[5]);
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+/* ---------------- networking ---------------- */
+static char g_local_ip[48] = "";
+static int g_net_ready = 0;
+
+static long long now_ms(void);
+static int net_errno(void);
+/* Detail from the last tcp_connect/http_request failure, for status+log. */
+static int g_net_last_err = 0;      /* SO_ERROR / errno of last failure */
+static int g_net_last_stage = 0;    /* 1 socket 2 connect 3 timeout 4 send 5 recv */
+static void net_init(void) {
+    /* SceNet/SceNetCtl live in a sysmodule that must be loaded first;
+     * calling sceNetInit without it crashes on launch (C2-12828-1). */
+    int r = sceSysmoduleLoadModule(SCE_SYSMODULE_NET);
+    boot_log("sysmodule NET load: 0x%08x", r);
+    if (r < 0) return;
+    static char net_mem[1024 * 1024]; /* VitaSDK sample size; 256K starved socket churn + cloud */
+    SceNetInitParam param;
+    param.memory = net_mem;
+    param.size = sizeof(net_mem);
+    param.flags = 0;
+    r = sceNetInit(&param);
+    boot_log("sceNetInit: 0x%08x", r);
+    if (r < 0) return;
+    r = sceNetCtlInit();
+    boot_log("sceNetCtlInit: 0x%08x", r);
+    if (r < 0) return;
+    g_net_ready = 1;
+}
+static void net_refresh_ip(void) {
+    g_local_ip[0] = 0;
+    if (!g_net_ready) return;
+    SceNetCtlInfo info;
+    memset(&info, 0, sizeof(info));
+    if (sceNetCtlInetGetInfo(SCE_NETCTL_INFO_GET_IP_ADDRESS, &info) >= 0)
+        copy_str(g_local_ip, sizeof(g_local_ip), info.ip_address);
+}
+static void set_timeouts(int sock, int ms) {
+    SceKernelTimeval tv;
+    tv.sec = ms / 1000;
+    tv.usec = (ms % 1000) * 1000;
+    sceNetSetsockopt(sock, SCE_NET_SOL_SOCKET, SCE_NET_SO_RCVTIMEO, &tv, sizeof(tv));
+    sceNetSetsockopt(sock, SCE_NET_SOL_SOCKET, SCE_NET_SO_SNDTIMEO, &tv, sizeof(tv));
+}
+static int fill_addr(SceNetSockaddrIn *a, const char *ip, int port) {
+    memset(a, 0, sizeof(*a));
+    a->sin_len = sizeof(*a);
+    a->sin_family = SCE_NET_AF_INET;
+    a->sin_port = sceNetHtons((unsigned short)port);
+    /* Check pton: a bad stored IP used to silently become 0.0.0.0 and
+       every send "failed" with no clue. Callers that ignore the return
+       still get a zeroed addr, but tcp/udp helpers check it. */
+    return sceNetInetPton(SCE_NET_AF_INET, ip ? ip : "", &a->sin_addr) == 1
+               ? 0 : -1;
+}
+/* All UDP paths (Govee/WiZ/LIFX/WoL): validated sockaddr, broadcast
+   opt, one retry, failure logged with errno. UDP has no connect, so
+   the TCP timeout bug never applied here; silent failure did. */
+static int g_udp_sock = -1;
+static int udp_socket(void) {
+    if (g_udp_sock >= 0) return g_udp_sock;
+    int s = sceNetSocket("cc-udp", SCE_NET_AF_INET, SCE_NET_SOCK_DGRAM,
+                         SCE_NET_IPPROTO_UDP);
+    if (s < 0) {
+        g_net_last_stage = 1; g_net_last_err = net_errno();
+        boot_log("udp socket rc=%d errno=0x%08x", s, g_net_last_err);
+        return -1;
+    }
+    int one = 1;
+    sceNetSetsockopt(s, SCE_NET_SOL_SOCKET, SCE_NET_SO_BROADCAST,
+                     &one, sizeof(one));
+    int sndbuf = 64 * 1024;
+    sceNetSetsockopt(s, SCE_NET_SOL_SOCKET, SCE_NET_SO_SNDBUF,
+                     &sndbuf, sizeof(sndbuf));
+    g_udp_sock = s;
+    return s;
+}
+static int udp_send(const char *ip, int port, const void *data, int len, int broadcast) {
+    (void)broadcast; /* broadcast opt always set on the shared socket */
+    if (!g_net_ready) { g_net_last_stage = 1; g_net_last_err = 0; return -1; }
+    SceNetSockaddrIn a;
+    if (fill_addr(&a, ip, port) < 0) {
+        g_net_last_stage = 2; g_net_last_err = 0;
+        boot_log("udp bad ip '%s':%d", ip ? ip : "(null)", port);
+        return -1;
+    }
+    /* Reuse one socket: socket-per-send churn (theme frames every
+       140ms + retries) exhausted the small net pool, after which
+       every light send failed and themes reported "unreachable".
+       On failure, drop and recreate the socket once and retry. */
+    for (int attempt = 0; attempt < 3; attempt++) {
+        int s = udp_socket();
+        if (s < 0) { sceKernelDelayThread(80 * 1000); continue; }
+        int r = sceNetSendto(s, data, len, 0, (SceNetSockaddr *)&a, sizeof(a));
+        if (r >= 0) return 0;
+        int e = net_errno();
+        g_net_last_stage = 4; g_net_last_err = e;
+        boot_log("udp %s:%d len=%d sendto rc=%d errno=0x%08x attempt=%d",
+                 ip, port, len, r, e, attempt);
+        sceNetSocketClose(s);
+        g_udp_sock = -1;
+        sceKernelDelayThread(80 * 1000);
+    }
+    return -1;
+}
+/* Nonblocking connect + epoll-writable + SO_ERROR, exactly like the
+ * discovery probe (http_probe_nb) that successfully finds the Roku.
+ * The old blocking connect set SO_RCVTIMEO/SO_SNDTIMEO *before*
+ * sceNetConnect; on Vita that makes connect fail/time out even though
+ * the same host:port answers the nonblocking probe, so every pad key
+ * reported "unreachable" for a TV discovery had just found.
+ * On success the socket is switched back to blocking with timeouts
+ * for the send/recv phase. Failures log rc/errno/SO_ERROR. */
+static int tcp_connect_once(const char *ip, int port, int timeout_ms) {
+    g_net_last_err = 0; g_net_last_stage = 0;
+    if (!g_net_ready) { g_net_last_stage = 1; return -1; }
+    int s = sceNetSocket("cc-tcp", SCE_NET_AF_INET, SCE_NET_SOCK_STREAM,
+                         SCE_NET_IPPROTO_TCP);
+    if (s < 0) {
+        g_net_last_stage = 1; g_net_last_err = net_errno();
+        boot_log("tcp %s:%d socket rc=%d errno=0x%08x", ip, port, s,
+                 g_net_last_err);
+        return -1;
+    }
+    int one = 1;
+    sceNetSetsockopt(s, SCE_NET_SOL_SOCKET, SCE_NET_SO_NBIO, &one, sizeof(one));
+    SceNetSockaddrIn a;
+    if (fill_addr(&a, ip, port) < 0) {
+        g_net_last_stage = 2;
+        boot_log("tcp bad ip '%s':%d", ip ? ip : "(null)", port);
+        sceNetSocketClose(s);
+        return -1;
+    }
+    long long deadline = now_ms() + timeout_ms;
+    int cr = sceNetConnect(s, (SceNetSockaddr *)&a, sizeof(a));
+    int cerr = net_errno();
+    if (cr < 0 && cerr != SCE_NET_EINPROGRESS &&
+        cerr != SCE_NET_EAGAIN && cerr != SCE_NET_EWOULDBLOCK) {
+        g_net_last_stage = 2; g_net_last_err = cerr;
+        boot_log("tcp %s:%d connect rc=%d errno=0x%08x (immediate)",
+                 ip, port, cr, cerr);
+        sceNetSocketClose(s);
+        return -1;
+    }
+    if (cr < 0) {
+        /* Wait for EPOLLOUT + SO_ERROR==0. The old code fell through
+           and returned the socket when the deadline passed with no
+           error and no writable event -- i.e. a socket that was
+           never connected. The first send on it (ADB CNXN) then
+           failed with a bare "handshake failed sending CNXN". */
+        int eid = sceNetEpollCreate("cc-tcp", 0);
+        if (eid >= 0) {
+            SceNetEpollEvent ev; memset(&ev, 0, sizeof(ev));
+            ev.events = SCE_NET_EPOLLOUT | SCE_NET_EPOLLERR |
+                        SCE_NET_EPOLLHUP;
+            ev.data.fd = s;
+            sceNetEpollControl(eid, SCE_NET_EPOLL_CTL_ADD, s, &ev);
+        }
+        int connected = 0, soerr = 0;
+        while (now_ms() < deadline) {
+            int wait = (int)(deadline - now_ms());
+            if (wait > 100) wait = 100;
+            if (wait < 0) wait = 0;
+            SceNetEpollEvent ev; memset(&ev, 0, sizeof(ev));
+            int n = eid >= 0 ? sceNetEpollWait(eid, &ev, 1, wait) : 0;
+            if (eid < 0) sceKernelDelayThread(10 * 1000);
+            unsigned int elen = sizeof(soerr);
+            if (sceNetGetsockopt(s, SCE_NET_SOL_SOCKET,
+                                 SCE_NET_SO_ERROR, &soerr, &elen) >= 0 &&
+                soerr)
+                break;
+            if (n > 0 && (ev.events & SCE_NET_EPOLLOUT) &&
+                !(ev.events & (SCE_NET_EPOLLERR | SCE_NET_EPOLLHUP))) {
+                connected = 1;
+                break;
+            }
+            if (n > 0 && (ev.events & (SCE_NET_EPOLLERR |
+                                       SCE_NET_EPOLLHUP))) {
+                unsigned int l2 = sizeof(soerr);
+                sceNetGetsockopt(s, SCE_NET_SOL_SOCKET,
+                                 SCE_NET_SO_ERROR, &soerr, &l2);
+                if (!soerr) soerr = SCE_NET_ENOTCONN;
+                break;
+            }
+        }
+        if (eid >= 0) sceNetEpollDestroy(eid);
+        if (!connected) {
+            g_net_last_stage = soerr ? 2 : 3;
+            g_net_last_err = soerr;
+            boot_log("tcp %s:%d connect failed stage=%d rc=%d "
+                     "errno=0x%08x so_error=0x%08x",
+                     ip, port, g_net_last_stage, cr, cerr, soerr);
+            sceNetSocketClose(s);
+            return -1;
+        }
+    }
+    /* Back to blocking for send/recv, timeouts applied only now. */
+    int zero = 0;
+    sceNetSetsockopt(s, SCE_NET_SOL_SOCKET, SCE_NET_SO_NBIO, &zero, sizeof(zero));
+    set_timeouts(s, timeout_ms);
+    boot_log("tcp %s:%d connected", ip, port);
+    return s;
+}
+static int tcp_connect(const char *ip, int port, int timeout_ms) {
+    int s = tcp_connect_once(ip, port, timeout_ms);
+    if (s >= 0) return s;
+    /* One retry: TVs drop the first SYN after idle/Wi-Fi power save. */
+    sceKernelDelayThread(150 * 1000);
+    boot_log("tcp %s:%d retrying", ip, port);
+    return tcp_connect_once(ip, port, timeout_ms);
+}
+static int send_all(int s, const void *data, int len) {
+    const char *p = (const char *)data;
+    int sent = 0;
+    long long deadline = now_ms() + 4000;
+    while (sent < len) {
+        int r = sceNetSend(s, p + sent, len - sent, 0);
+        if (r > 0) { sent += r; continue; }
+        int e = net_errno();
+        if (r < 0 && (e == SCE_NET_EAGAIN ||
+                      e == SCE_NET_EWOULDBLOCK ||
+                      e == SCE_NET_EINPROGRESS) &&
+            now_ms() < deadline) {
+            sceKernelDelayThread(5 * 1000);
+            continue;
+        }
+        /* Capture errno HERE: callers used to read net_errno() after
+           other calls had overwritten it, so logs/toasts lost it. */
+        g_net_last_stage = 4;
+        g_net_last_err = r == 0 ? SCE_NET_ENOTCONN : e;
+        return -1;
+    }
+    return 0;
+}
+/* HTTP request; response (headers+body) into buf, returns bytes or -1.
+   status_out gets HTTP status if non-NULL. */
+static int http_request(const char *ip, int port, const char *method, const char *path,
+                        const char *body, char *buf, int cap, int *status_out) {
+    int s = tcp_connect(ip, port, 3000);
+    if (s < 0) return -1;
+    char req[2048];
+    int blen = body ? (int)strlen(body) : 0;
+    /* HTTP/1.0 + no JSON content-type on empty POSTs, matching the
+       working discovery probe and Roku ECP expectations. */
+    int n = snprintf(req, sizeof(req),
+        "%s %s HTTP/1.0\r\nHost: %s:%d\r\nConnection: close\r\n"
+        "%sContent-Length: %d\r\n\r\n%s",
+        method, path, ip, port,
+        blen > 0 ? "Content-Type: application/json\r\n" : "",
+        blen, body ? body : "");
+    if (send_all(s, req, n) < 0) {
+        g_net_last_stage = 4; g_net_last_err = net_errno();
+        boot_log("http %s %s:%d%s send failed errno=0x%08x",
+                 method, ip, port, path, g_net_last_err);
+        sceNetSocketClose(s); return -1;
+    }
+    int total = 0;
+    set_timeouts(s, 2500);
+    while (total < cap - 1) {
+        int r = sceNetRecv(s, buf + total, cap - 1 - total, 0);
+        if (r <= 0) break;
+        total += r;
+    }
+    buf[total] = 0;
+    sceNetSocketClose(s);
+    boot_log("http %s %s:%d%s -> %d bytes", method, ip, port, path, total);
+    if (total == 0) { g_net_last_stage = 5; g_net_last_err = net_errno(); }
+    if (status_out) {
+        *status_out = 0;
+        if (total > 12 && strncmp(buf, "HTTP/", 5) == 0)
+            *status_out = atoi(buf + 9);
+    }
+    return total;
+}
+static const char *http_body(const char *resp) {
+    const char *p = strstr(resp, "\r\n\r\n");
+    return p ? p + 4 : resp;
+}
+static void wol_send(const char *mac) {
+    unsigned char m[6];
+    if (!parse_mac(mac, m)) return;
+    unsigned char pkt[102];
+    memset(pkt, 0xFF, 6);
+    for (int i = 0; i < 16; i++) memcpy(pkt + 6 + i * 6, m, 6);
+    udp_send("255.255.255.255", 9, pkt, sizeof(pkt), 1);
+    /* subnet broadcast too, some routers drop limited broadcast */
+    if (g_local_ip[0]) {
+        char b[48]; copy_str(b, sizeof(b), g_local_ip);
+        char *dot = strrchr(b, '.');
+        if (dot) { strcpy(dot + 1, "255"); udp_send(b, 9, pkt, sizeof(pkt), 1); }
+    }
+}
+
+/* ---------------- minimal WebSocket client (LG / Samsung) ---------------- */
+typedef struct {
+    int sock;
+    unsigned char buf[8192];
+    int buflen;
+} Ws;
+
+static int ws_connect(Ws *ws, const char *ip, int port, const char *path) {
+    ws->sock = -1; ws->buflen = 0;
+    int s = tcp_connect(ip, port, 3000);
+    if (s < 0) return -1;
+    unsigned char nonce[16];
+    for (int i = 0; i < 16; i++) nonce[i] = (unsigned char)rand();
+    char key[32]; b64_encode(nonce, 16, key);
+    char req[1024];
+    int n = snprintf(req, sizeof(req),
+        "GET %s HTTP/1.1\r\nHost: %s:%d\r\nUpgrade: websocket\r\n"
+        "Connection: Upgrade\r\nSec-WebSocket-Key: %s\r\n"
+        "Sec-WebSocket-Version: 13\r\n\r\n", path, ip, port, key);
+    if (send_all(s, req, n) < 0) {
+        boot_log("ws %s:%d%s handshake send failed errno=0x%08x",
+                 ip, port, path, net_errno());
+        sceNetSocketClose(s); return -1;
+    }
+    char resp[2048];
+    int total = 0;
+    set_timeouts(s, 3000);
+    while (total < (int)sizeof(resp) - 1 && !strstr(resp, "\r\n\r\n")) {
+        int r = sceNetRecv(s, resp + total, sizeof(resp) - 1 - total, 0);
+        if (r <= 0) break;
+        total += r; resp[total] = 0;
+    }
+    if (!strstr(resp, "101")) {
+        boot_log("ws %s:%d%s no 101 (got %d bytes: %.60s)",
+                 ip, port, path, total, resp);
+        sceNetSocketClose(s); return -1;
+    }
+    boot_log("ws %s:%d%s connected", ip, port, path);
+    /* keep any frame bytes that arrived after the headers */
+    char *body = strstr(resp, "\r\n\r\n");
+    if (body) {
+        body += 4;
+        int extra = total - (int)(body - resp);
+        if (extra > 0) {
+            memcpy(ws->buf, body, extra);
+            ws->buflen = extra;
+        }
+    }
+    ws->sock = s;
+    set_timeouts(s, 60);
+    return 0;
+}
+static void ws_close(Ws *ws) {
+    if (ws->sock >= 0) sceNetSocketClose(ws->sock);
+    ws->sock = -1; ws->buflen = 0;
+}
+static int ws_send_text(Ws *ws, const char *text) {
+    if (ws->sock < 0) return -1;
+    int len = (int)strlen(text);
+    unsigned char hdr[14];
+    int hn = 0;
+    hdr[hn++] = 0x81;
+    if (len < 126) hdr[hn++] = (unsigned char)(0x80 | len);
+    else if (len <= 0xFFFF) {
+        hdr[hn++] = 0x80 | 126;
+        hdr[hn++] = (len >> 8) & 0xFF; hdr[hn++] = len & 0xFF;
+    } else return -1;
+    unsigned char mask[4];
+    for (int i = 0; i < 4; i++) mask[i] = (unsigned char)rand();
+    memcpy(hdr + hn, mask, 4); hn += 4;
+    if (send_all(ws->sock, hdr, hn) < 0) return -1;
+    char *masked = malloc(len > 0 ? len : 1);
+    if (!masked) return -1;
+    for (int i = 0; i < len; i++) masked[i] = text[i] ^ mask[i % 4];
+    int r = send_all(ws->sock, masked, len);
+    free(masked);
+    return r;
+}
+/* Poll for one text message. Returns 1 + fills out, 0 = nothing yet, -1 = dead. */
+static int ws_poll(Ws *ws, char *out, int cap) {
+    if (ws->sock < 0) return -1;
+    /* try decode from buffer first */
+    for (;;) {
+        if (ws->buflen >= 2) {
+            int opcode = ws->buf[0] & 0x0F;
+            int masked = (ws->buf[1] & 0x80) != 0;
+            long plen = ws->buf[1] & 0x7F;
+            int pos = 2;
+            if (plen == 126) {
+                if (ws->buflen < pos + 2) goto need_more;
+                plen = (ws->buf[pos] << 8) | ws->buf[pos + 1]; pos += 2;
+            } else if (plen == 127) {
+                if (ws->buflen < pos + 8) goto need_more;
+                plen = 0;
+                for (int i = 0; i < 8; i++) plen = (plen << 8) | ws->buf[pos + i];
+                pos += 8;
+            }
+            unsigned char mask[4] = {0, 0, 0, 0};
+            if (masked) {
+                if (ws->buflen < pos + 4) goto need_more;
+                memcpy(mask, ws->buf + pos, 4); pos += 4;
+            }
+            if (ws->buflen < pos + plen) goto need_more;
+            int is_text = (opcode == 1 || opcode == 0);
+            if (is_text) {
+                int n = plen < cap - 1 ? (int)plen : cap - 1;
+                for (int i = 0; i < n; i++)
+                    out[i] = ws->buf[pos + i] ^ mask[i % 4];
+                out[n] = 0;
+            }
+            int consumed = pos + (int)plen;
+            memmove(ws->buf, ws->buf + consumed, ws->buflen - consumed);
+            ws->buflen -= consumed;
+            if (opcode == 8) return -1;         /* close */
+            if (is_text) return 1;
+            continue;                            /* ping/pong: keep decoding */
+        }
+    need_more:;
+        if (ws->buflen >= (int)sizeof(ws->buf)) { ws->buflen = 0; return 0; }
+        int r = sceNetRecv(ws->sock, ws->buf + ws->buflen,
+                           sizeof(ws->buf) - ws->buflen, 0);
+        if (r == 0) return -1;
+        if (r < 0) return 0;                     /* timeout: nothing yet */
+        ws->buflen += r;
+    }
+}
+
+/* ---------------- streaming catalog (from Android StreamingProtocol) ---------------- */
+typedef struct {
+    const char *name;
+    int roku_id;
+    const char *samsung_id;
+    const char *lg_id;
+    const char *android_pkg;   /* Fire / Android TV package */
+    const char *search_url;    /* %s = url-encoded title */
+} Service;
+static const Service SERVICES[] = {
+    { "Netflix",    12,     "11101200001",  "netflix",
+      "com.netflix.ninja", "https://www.netflix.com/search?q=%s" },
+    { "Disney+",    291097, "3201901017640", "com.disney.disneyplus-prod",
+      "com.disney.disneyplus", "https://www.disneyplus.com/search?q=%s" },
+    { "Hulu",       2285,   "3201601007625", "hulu",
+      "com.hulu.livingroomplus", "https://www.hulu.com/search?q=%s" },
+    { "Max",        61322,  "3201601007230", "com.wbd.max",
+      "com.wbd.stream", "https://play.max.com/search?q=%s" },
+    { "Prime Video",13,     "3201910019365", "amazon",
+      "com.amazon.amazonvideo.livingroom",
+      "https://www.amazon.com/s?k=%s&i=instant-video" },
+    { "YouTube",    837,    "111299001912",  "youtube.leanback.v4",
+      "com.google.android.youtube.tv",
+      "https://www.youtube.com/results?search_query=%s" },
+    { "Paramount+", 31440,  "3202110020340", "com.cbs.paramountplus",
+      "com.cbs.ott", "https://www.paramountplus.com/search/?q=%s" },
+    { "Peacock",    593099, "3201909019165", "com.peacocktv.peacock",
+      "com.peacocktv.peacockandroid",
+      "https://www.peacocktv.com/search?q=%s" },
+    { "Apple TV+",  551012, "3201807016597", "com.apple.appletv",
+      "com.apple.atve.androidtv.appletv",
+      "https://tv.apple.com/search?term=%s" },
+};
+#define N_SERVICES 9
+
+/* ---------------- TV protocol logic (ported from SmartTvProtocol) ---------------- */
+static const char *roku_key(const char *a) {
+    if (!strcmp(a, "power")) return "Power";
+    if (!strcmp(a, "poweron")) return "PowerOn";
+    if (!strcmp(a, "poweroff")) return "PowerOff";
+    if (!strcmp(a, "up")) return "Up";
+    if (!strcmp(a, "down")) return "Down";
+    if (!strcmp(a, "left")) return "Left";
+    if (!strcmp(a, "right")) return "Right";
+    if (!strcmp(a, "ok")) return "Select";
+    if (!strcmp(a, "back")) return "Back";
+    if (!strcmp(a, "home")) return "Home";
+    if (!strcmp(a, "menu") || !strcmp(a, "info")) return "Info";
+    if (!strcmp(a, "guide")) return "Guide";
+    if (!strcmp(a, "volup")) return "VolumeUp";
+    if (!strcmp(a, "voldown")) return "VolumeDown";
+    if (!strcmp(a, "mute")) return "VolumeMute";
+    if (!strcmp(a, "chup")) return "ChannelUp";
+    if (!strcmp(a, "chdown")) return "ChannelDown";
+    if (!strcmp(a, "play") || !strcmp(a, "pause")) return "Play";
+    if (!strcmp(a, "rew")) return "Rev";
+    if (!strcmp(a, "ff")) return "Fwd";
+    if (!strcmp(a, "stop")) return "Back";
+    if (!strcmp(a, "input")) return "InputHDMI1";
+    if (!strcmp(a, "enter")) return "Select";
+    if (!strncmp(a, "digit", 5) && a[5] >= '0' && a[5] <= '9' && !a[6]) {
+        static char lit[8];
+        snprintf(lit, sizeof(lit), "Lit_%c", a[5]);
+        return lit;
+    }
+    return NULL;
+}
+static const char *samsung_key(const char *a) {
+    if (!strcmp(a, "power")) return "KEY_POWER";
+    if (!strcmp(a, "poweron")) return "KEY_POWERON";
+    if (!strcmp(a, "poweroff")) return "KEY_POWEROFF";
+    if (!strcmp(a, "up")) return "KEY_UP";
+    if (!strcmp(a, "down")) return "KEY_DOWN";
+    if (!strcmp(a, "left")) return "KEY_LEFT";
+    if (!strcmp(a, "right")) return "KEY_RIGHT";
+    if (!strcmp(a, "ok")) return "KEY_ENTER";
+    if (!strcmp(a, "back")) return "KEY_RETURN";
+    if (!strcmp(a, "home")) return "KEY_HOME";
+    if (!strcmp(a, "menu")) return "KEY_MENU";
+    if (!strcmp(a, "info")) return "KEY_INFO";
+    if (!strcmp(a, "guide")) return "KEY_GUIDE";
+    if (!strcmp(a, "volup")) return "KEY_VOLUP";
+    if (!strcmp(a, "voldown")) return "KEY_VOLDOWN";
+    if (!strcmp(a, "mute")) return "KEY_MUTE";
+    if (!strcmp(a, "chup")) return "KEY_CHUP";
+    if (!strcmp(a, "chdown")) return "KEY_CHDOWN";
+    if (!strcmp(a, "play")) return "KEY_PLAY";
+    if (!strcmp(a, "pause")) return "KEY_PAUSE";
+    if (!strcmp(a, "rew")) return "KEY_REWIND";
+    if (!strcmp(a, "ff")) return "KEY_FF";
+    if (!strcmp(a, "stop")) return "KEY_STOP";
+    if (!strcmp(a, "input")) return "KEY_SOURCE";
+    if (!strcmp(a, "enter")) return "KEY_ENTER";
+    if (!strncmp(a, "digit", 5) && a[5] >= '0' && a[5] <= '9' && !a[6]) {
+        static char key[8];
+        snprintf(key, sizeof(key), "KEY_%c", a[5]);
+        return key;
+    }
+    return NULL;
+}
+static const char *lg_ssap_uri(const char *a) {
+    if (!strcmp(a, "poweroff")) return "ssap://system/turnOff";
+    if (!strcmp(a, "volup")) return "ssap://audio/volumeUp";
+    if (!strcmp(a, "voldown")) return "ssap://audio/volumeDown";
+    if (!strcmp(a, "chup")) return "ssap://tv/channelUp";
+    if (!strcmp(a, "chdown")) return "ssap://tv/channelDown";
+    if (!strcmp(a, "play")) return "ssap://media.controls/play";
+    if (!strcmp(a, "pause")) return "ssap://media.controls/pause";
+    if (!strcmp(a, "rew")) return "ssap://media.controls/rewind";
+    if (!strcmp(a, "ff")) return "ssap://media.controls/fastForward";
+    if (!strcmp(a, "stop")) return "ssap://media.controls/stop";
+    return NULL;
+}
+static const char *lg_pointer_button(const char *a) {
+    if (!strcmp(a, "up")) return "UP";
+    if (!strcmp(a, "down")) return "DOWN";
+    if (!strcmp(a, "left")) return "LEFT";
+    if (!strcmp(a, "right")) return "RIGHT";
+    if (!strcmp(a, "ok")) return "ENTER";
+    if (!strcmp(a, "back")) return "BACK";
+    if (!strcmp(a, "home")) return "HOME";
+    if (!strcmp(a, "menu")) return "MENU";
+    if (!strcmp(a, "info")) return "INFO";
+    if (!strcmp(a, "guide")) return "GUIDE";
+    if (!strcmp(a, "mute")) return "MUTE";
+    if (!strcmp(a, "input")) return "INPUT";
+    if (!strcmp(a, "enter")) return "ENTER";
+    if (!strncmp(a, "digit", 5) && a[5] >= '0' && a[5] <= '9' && !a[6])
+        return a + 5;
+    return NULL;
+}
+/* LG register manifest: same public test-signing manifest every SSAP
+   client uses; TV still prompts the user to approve pairing. */
+static void lg_register_json(const char *client_key, char *out, int cap) {
+    char keypart[256] = "";
+    if (client_key && *client_key)
+        snprintf(keypart, sizeof(keypart), "\"client-key\":\"%s\",", client_key);
+    snprintf(out, cap,
+        "{\"type\":\"register\",\"id\":\"register_0\",\"payload\":{"
+        "\"forcePairing\":false,\"pairingType\":\"PROMPT\",%s"
+        "\"manifest\":{\"manifestVersion\":1,\"appVersion\":\"1.1\","
+        "\"signed\":{\"created\":\"20140509\",\"appId\":\"com.lge.test\","
+        "\"vendorId\":\"com.lge\",\"serial\":\"2f930e2d2cfe083771f68e4fe7bb07\","
+        "\"localizedVendorNames\":{\"\":\"LG Electronics\"},"
+        "\"localizedAppNames\":{\"\":\"LG Remote App\"},"
+        "\"permissions\":[\"TEST_SECURE\",\"CONTROL_INPUT_TEXT\","
+        "\"CONTROL_MOUSE_AND_KEYBOARD\",\"READ_INSTALLED_APPS\",\"READ_LGE_SDX\","
+        "\"READ_NOTIFICATIONS\",\"SEARCH\",\"WRITE_SETTINGS\","
+        "\"WRITE_NOTIFICATION_ALERT\",\"CONTROL_POWER\",\"READ_CURRENT_CHANNEL\","
+        "\"READ_RUNNING_APPS\",\"READ_UPDATE_INFO\",\"UPDATE_FROM_REMOTE_APP\","
+        "\"READ_LGE_TV_INPUT_EVENTS\",\"READ_TV_CURRENT_TIME\"]},"
+        "\"permissions\":[\"LAUNCH\",\"LAUNCH_WEBAPP\",\"APP_TO_APP\",\"CLOSE\","
+        "\"TEST_OPEN\",\"TEST_PROTECTED\",\"CONTROL_AUDIO\",\"CONTROL_DISPLAY\","
+        "\"CONTROL_INPUT_JOYSTICK\",\"CONTROL_INPUT_MEDIA_RECORDING\","
+        "\"CONTROL_INPUT_MEDIA_PLAYBACK\",\"CONTROL_INPUT_TV\",\"CONTROL_POWER\","
+        "\"READ_APP_STATUS\",\"READ_CURRENT_CHANNEL\",\"READ_INPUT_DEVICE_LIST\","
+        "\"READ_NETWORK_STATE\",\"READ_RUNNING_APPS\",\"READ_TV_CHANNEL_LIST\","
+        "\"WRITE_NOTIFICATION_TOAST\",\"READ_POWER_STATE\",\"READ_COUNTRY_INFO\"],"
+        "\"signatures\":[{\"signatureVersion\":1,\"signature\":"
+        "\"eyJhbGdvcml0aG0iOiJSU0EtU0hBMjU2Iiwia2V5SWQiOiJ0ZXN0LXNpZ25pbmctY2VydCIsInNpZ25hdHVyZVZlcnNpb24iOjF9.hrVRgjCwXVvE2OOSpDZ58hR+59aFNwYDyjQgKk3auukd7pcegmE2CzPCa0bJ0ZsRAcKkCTJrWo5iDzNhMBWRyaMOv5zWSrthlf7G128qvIlpMT0YNY+n/FaOHE73uLrS/g7swl3/qH/BGFG2Hu4RlL48eb3lLKqTt2xKHdCs6Cd4RMfJPYnzgvI4BNrFUKsjkcu+WD4OO2A27Pq1n50cMchmcaXadJhGrOqH5YmHdOCj5NSHzJYrsW0HPlpuAx/ECMeIZYDh6RMqaFM2DXzdKX9NmmyqzJ3o/0lkk/N97gfVRLW5hA29yeAwaCViZNCP8iC9aO0q9fQojoa7NQnAtw==\"}]}}}",
+        keypart);
+}
+
+/* ---------------- live sessions (LG / Samsung) ---------------- */
+static Ws g_ws = { -1, {0}, 0 };        /* main SSAP / samsung socket */
+static Ws g_ws_ptr = { -1, {0}, 0 };    /* LG pointer socket */
+static int g_session_dev = -1;          /* device index session belongs to */
+static int g_session_ready = 0;         /* registered / connected event seen */
+static char g_status[160] = "";
+static int g_status_ttl = 0;
+static void set_status(const char *fmt, ...) {
+    va_list ap; va_start(ap, fmt);
+    vsnprintf(g_status, sizeof(g_status), fmt, ap);
+    va_end(ap);
+    g_status_ttl = 60 * 4;
+}
+static void save_config(void); /* fwd */
+
+static void session_close(void) {
+    ws_close(&g_ws);
+    ws_close(&g_ws_ptr);
+    g_session_dev = -1;
+    g_session_ready = 0;
+}
+/* Open (or reuse) the websocket session for an LG/Samsung device. */
+static int session_open(int idx) {
+    Device *d = &g_devs[idx];
+    if (g_session_dev == idx && g_ws.sock >= 0) return 0;
+    session_close();
+    if (d->platform == PL_LG) {
+        if (ws_connect(&g_ws, d->ip, 3000, "/") < 0) {
+            set_status("LG connect failed at %s err 0x%08x - TV on?", d->ip, g_net_last_err);
+            return -1;
+        }
+        char reg[4096];
+        lg_register_json(d->token, reg, sizeof(reg));
+        ws_send_text(&g_ws, reg);
+        g_session_dev = idx;
+        g_session_ready = 0;
+        set_status(d->token[0] ? "Connecting to LG..." :
+                   "Approve pairing on the TV, then wait...");
+        return 0;
+    }
+    if (d->platform == PL_SAMSUNG) {
+        char name_b64[64];
+        b64_encode((const unsigned char *)"Couch Commander", 15, name_b64);
+        char path[512];
+        snprintf(path, sizeof(path),
+                 "/api/v2/channels/samsung.remote.control?name=%s%s%s",
+                 name_b64, d->token[0] ? "&token=" : "", d->token);
+        if (ws_connect(&g_ws, d->ip, 8001, path) < 0) {
+            set_status("Samsung connect failed at %s err 0x%08x (wss:8002 models = v2)", d->ip, g_net_last_err);
+            return -1;
+        }
+        g_session_dev = idx;
+        g_session_ready = 0;
+        set_status("Connecting to Samsung - approve on TV if asked...");
+        return 0;
+    }
+    return 0;
+}
+/* Drain session messages; capture pairing tokens; open LG pointer socket. */
+static void session_pump(void) {
+    if (g_session_dev < 0 || g_ws.sock < 0) return;
+    Device *d = &g_devs[g_session_dev];
+    char msg[4096];
+    int r;
+    while ((r = ws_poll(&g_ws, msg, sizeof(msg))) == 1) {
+        if (d->platform == PL_LG) {
+            char key[160];
+            if (strstr(msg, "\"registered\"") && json_str(msg, "client-key", key, sizeof(key))) {
+                if (strcmp(key, d->token) != 0) {
+                    copy_str(d->token, sizeof(d->token), key);
+                    save_config();
+                }
+                g_session_ready = 1;
+                set_status("LG connected");
+                /* ask for pointer socket */
+                ws_send_text(&g_ws,
+                    "{\"type\":\"request\",\"id\":\"ptr_0\",\"uri\":"
+                    "\"ssap://com.webos.service.networkinput/getPointerInputSocket\"}");
+            } else if (strstr(msg, "socketPath")) {
+                char path[256];
+                if (json_str(msg, "socketPath", path, sizeof(path))) {
+                    /* ws://ip:port/path */
+                    char host[64] = ""; int port = 3000; char pth[192] = "/";
+                    const char *p = strstr(path, "://");
+                    p = p ? p + 3 : path;
+                    const char *colon = strchr(p, ':');
+                    const char *slash = strchr(p, '/');
+                    if (colon && (!slash || colon < slash)) {
+                        snprintf(host, sizeof(host), "%.*s", (int)(colon - p), p);
+                        port = atoi(colon + 1);
+                    } else if (slash) {
+                        snprintf(host, sizeof(host), "%.*s", (int)(slash - p), p);
+                    }
+                    if (slash) copy_str(pth, sizeof(pth), slash);
+                    if (!host[0]) copy_str(host, sizeof(host), d->ip);
+                    ws_close(&g_ws_ptr);
+                    if (ws_connect(&g_ws_ptr, host, port, pth) == 0)
+                        set_status("LG connected (pointer ready)");
+                }
+            } else if (strstr(msg, "\"pwr\"") &&
+                       (strstr(msg, "powerState") || strstr(msg, "\"state\""))) {
+                int on = strstr(msg, "Active") || strstr(msg, "\"On\"") ||
+                         strstr(msg, "Screen On");
+                d->assumed_on = on ? 1 : 0; d->power_known = 1;
+                d->power_checked_ms = now_ms();
+                boot_log("power %s (LG) = %s", d->name, on ? "ON" : "OFF");
+            } else if (strstr(msg, "\"error\"")) {
+                set_status("LG error - try removing + re-adding TV");
+            }
+        } else if (d->platform == PL_SAMSUNG) {
+            if (strstr(msg, "ms.channel.connect")) {
+                char tok[160];
+                if (json_str(msg, "token", tok, sizeof(tok)) && strcmp(tok, d->token)) {
+                    copy_str(d->token, sizeof(d->token), tok);
+                    save_config();
+                }
+                g_session_ready = 1;
+                set_status("Samsung connected");
+            } else if (strstr(msg, "ms.channel.unauthorized")) {
+                set_status("Samsung denied - approve Couch Commander on TV");
+            }
+        }
+    }
+    if (r < 0) {
+        session_close();
+        set_status("TV connection closed");
+    }
+    /* drain pointer socket so it doesn't back up */
+    if (g_ws_ptr.sock >= 0) {
+        char junk[512];
+        while (ws_poll(&g_ws_ptr, junk, sizeof(junk)) == 1) { }
+    }
+}
+
+/* ---------------- Fire TV / Android TV via ADB :5555 ----------------
+ * Ported from Android CcEngine.adbShell* + StreamingProtocol.adb*.
+ * The Insignia lessons (README) are load-bearing here:
+ *  - ONE persistent RSA-2048 identity, generated once, single file,
+ *    temp-write + rename, flushed before first use.
+ *  - AUTH: signature FIRST; public key only on a second AUTH token
+ *    (a premature public key is what triggers the Allow prompt).
+ *  - The 20-byte token IS the SHA-1 digest (do not hash it again);
+ *    DigestInfo prefix ends 04 14, not 04 10.
+ *  - 60s human-scale handshake timeout for the Allow prompt.
+ *  - One authenticated connection per TV, reused; on failure close,
+ *    reconnect fresh ONCE, then surface the error.
+ * The private key is never logged (only stage/round/path + the
+ * public MD5 fingerprint, which the TV prompt itself displays). */
+static void draw_screen(void);   /* fwd: pairing-wait frames */
+static void theme_anim_pump(void); /* fwd: keep themes alive while waiting */
+
+#define ADB_PORT 5555
+#define ADB_CMD_CNXN 0x4E584E43u
+#define ADB_CMD_AUTH 0x48545541u
+#define ADB_CMD_OPEN 0x4E45504Fu
+#define ADB_CMD_OKAY 0x59414B4Fu
+#define ADB_CMD_WRTE 0x45545257u
+#define ADB_CMD_CLSE 0x45534C43u
+
+static mbedtls_pk_context g_adb_pk;
+static int g_adb_key_loaded = 0;
+static char g_adb_fingerprint[64] = ""; /* MD5 of android_pubkey struct */
+static int g_adb_sock = -1;
+static int g_adb_dev = -1;              /* device index socket belongs to */
+static unsigned int g_adb_local_id = 1;
+static unsigned char g_adb_rbuf[16384];
+static int g_adb_rlen = 0;
+/* Fast key path: ONE persistent interactive shell channel, keys
+   queued and flushed once per frame as a single batched
+   `input keyevent c1 c2 ...` line, fire-and-forget (no waiting
+   for command exit / CLSE, no per-key boot.log file IO). */
+static unsigned int g_adb_shell_local = 0, g_adb_shell_remote = 0;
+static int g_adb_shell_ready = 1; /* ADB flow control: one WRTE in flight */
+static long long g_adb_shell_sent_ms = 0;
+static int g_adb_epoll = -1;
+static int g_adb_keyq[64]; static int g_adb_keyq_n = 0;
+static int g_adb_keyq_dev = -1;
+static long long g_adb_keyq_first_ms = 0;
+static long long g_adb_stat_flush_ms = 0; static int g_adb_stat_batches = 0;
+
+static int adb_rng(void *ctx, unsigned char *out, size_t len) {
+    (void)ctx;
+    /* Vita kernel RNG; chunked in case of size limits. */
+    size_t done = 0;
+    while (done < len) {
+        size_t chunk = len - done > 256 ? 256 : len - done;
+        if (sceKernelGetRandomNumber(out + done, chunk) < 0) {
+            for (size_t i = 0; i < chunk; i++)
+                out[done + i] = (unsigned char)(rand() ^ (now_ms() >> (i % 5)));
+        }
+        done += chunk;
+    }
+    return 0;
+}
+/* EM = 00 01 FF..FF 00 || DigestInfo(SHA-1) || token(20).
+   Token is the digest itself -- hashing it again was saga bug #1;
+   prefix ending 04 10 instead of 04 14 was saga bug #2. */
+static const unsigned char ADB_DIGEST_INFO_PREFIX[15] = {
+    0x30, 0x21, 0x30, 0x09, 0x06, 0x05, 0x2B, 0x0E,
+    0x03, 0x02, 0x1A, 0x05, 0x00, 0x04, 0x14
+};
+static int adb_build_em(const unsigned char *token, int token_len,
+                        unsigned char *em, int em_len) {
+    if (token_len != 20 || em_len < 20 + 15 + 11) return -1;
+    memset(em, 0xFF, em_len);
+    em[0] = 0x00; em[1] = 0x01;
+    int pos = em_len - 20 - 15;
+    em[pos - 1] = 0x00;
+    memcpy(em + pos, ADB_DIGEST_INFO_PREFIX, 15);
+    memcpy(em + pos + 15, token, 20);
+    return 0;
+}
+static int adb_sign_token(const unsigned char *token, int token_len,
+                          unsigned char *sig, int sig_cap) {
+    mbedtls_rsa_context *rsa = mbedtls_pk_rsa(g_adb_pk);
+    if (!rsa) return -1;
+    int klen = (int)mbedtls_rsa_get_len(rsa);
+    if (klen > sig_cap) return -1;
+    unsigned char em[512];
+    if (klen > (int)sizeof(em)) return -1;
+    if (adb_build_em(token, token_len, em, klen) < 0) return -1;
+    /* Raw private exponentiation of the pre-built EM: no hash step. */
+    int r = mbedtls_rsa_private(rsa, adb_rng, NULL, em, sig);
+    return r == 0 ? klen : -1;
+}
+/* Verify exactly the way adbd does, with the prefix bytes asserted
+   independently of the signing constant. */
+static int adb_self_check(void) {
+    mbedtls_rsa_context *rsa = mbedtls_pk_rsa(g_adb_pk);
+    if (!rsa) return -1;
+    unsigned char token[20], sig[512], recovered[512];
+    adb_rng(NULL, token, sizeof(token));
+    int klen = adb_sign_token(token, 20, sig, sizeof(sig));
+    if (klen < 0) return -1;
+    if (mbedtls_rsa_public(rsa, sig, recovered) != 0) return -1;
+    static const unsigned char want_prefix[15] = {
+        0x30, 0x21, 0x30, 0x09, 0x06, 0x05, 0x2B, 0x0E,
+        0x03, 0x02, 0x1A, 0x05, 0x00, 0x04, 0x14
+    };
+    int pos = klen - 20 - 15;
+    if (recovered[0] != 0x00 || recovered[1] != 0x01 ||
+        recovered[pos - 1] != 0x00 ||
+        memcmp(recovered + pos, want_prefix, 15) != 0 ||
+        memcmp(recovered + pos + 15, token, 20) != 0)
+        return -1;
+    return 0;
+}
+static void mpi_write_le(const mbedtls_mpi *v, unsigned char *out, int len) {
+    unsigned char be[512];
+    memset(be, 0, sizeof(be));
+    mbedtls_mpi_write_binary(v, be + (sizeof(be) - len), len);
+    for (int i = 0; i < len; i++) out[i] = be[sizeof(be) - 1 - i];
+}
+static void put_le32(unsigned char *p, unsigned int v) {
+    p[0] = v & 0xFF; p[1] = (v >> 8) & 0xFF;
+    p[2] = (v >> 16) & 0xFF; p[3] = (v >> 24) & 0xFF;
+}
+/* 524-byte android_pubkey struct: words, n0inv, modulus LE,
+   R^2 mod n LE, exponent. Returns length or -1. */
+static int adb_pubkey_binary(unsigned char *out, int cap) {
+    if (cap < 524) return -1;
+    mbedtls_rsa_context *rsa = mbedtls_pk_rsa(g_adb_pk);
+    if (!rsa) return -1;
+    mbedtls_mpi N, E, two32, nmod, inv, n0inv, r2;
+    mbedtls_mpi_init(&N); mbedtls_mpi_init(&E);
+    mbedtls_mpi_init(&two32); mbedtls_mpi_init(&nmod);
+    mbedtls_mpi_init(&inv); mbedtls_mpi_init(&n0inv);
+    mbedtls_mpi_init(&r2);
+    int rc = -1;
+    if (mbedtls_rsa_export(rsa, &N, NULL, NULL, NULL, &E) != 0) goto done;
+    if (mbedtls_mpi_lset(&two32, 1) != 0 ||
+        mbedtls_mpi_shift_l(&two32, 32) != 0) goto done;
+    if (mbedtls_mpi_mod_mpi(&nmod, &N, &two32) != 0) goto done;
+    if (mbedtls_mpi_inv_mod(&inv, &nmod, &two32) != 0) goto done;
+    if (mbedtls_mpi_sub_mpi(&n0inv, &two32, &inv) != 0) goto done;
+    if (mbedtls_mpi_mod_mpi(&n0inv, &n0inv, &two32) != 0) goto done;
+    if (mbedtls_mpi_lset(&r2, 1) != 0 ||
+        mbedtls_mpi_shift_l(&r2, 4096) != 0 ||
+        mbedtls_mpi_mod_mpi(&r2, &r2, &N) != 0) goto done;
+    put_le32(out, 64);
+    mpi_write_le(&n0inv, out + 4, 4);
+    mpi_write_le(&N, out + 8, 256);
+    mpi_write_le(&r2, out + 264, 256);
+    mpi_write_le(&E, out + 520, 4);
+    rc = 524;
+done:
+    mbedtls_mpi_free(&N); mbedtls_mpi_free(&E);
+    mbedtls_mpi_free(&two32); mbedtls_mpi_free(&nmod);
+    mbedtls_mpi_free(&inv); mbedtls_mpi_free(&n0inv);
+    mbedtls_mpi_free(&r2);
+    return rc;
+}
+static void adb_update_fingerprint(void) {
+    unsigned char pub[524], digest[16];
+    g_adb_fingerprint[0] = 0;
+    if (adb_pubkey_binary(pub, sizeof(pub)) != 524) return;
+    const mbedtls_md_info_t *md = mbedtls_md_info_from_type(MBEDTLS_MD_MD5);
+    if (!md || mbedtls_md(md, pub, 524, digest) != 0) return;
+    int o = 0;
+    for (int i = 0; i < 16; i++)
+        o += snprintf(g_adb_fingerprint + o,
+                      sizeof(g_adb_fingerprint) - o,
+                      i ? ":%02X" : "%02X", digest[i]);
+}
+/* File: magic "CCADBKP1" + u32 LE der_len + PKCS#1/PKCS#8 DER.
+   Single file so priv/pub can never be half-written/mismatched. */
+static int adb_key_save(void) {
+    unsigned char der[4096];
+    int n = mbedtls_pk_write_key_der(&g_adb_pk, der, sizeof(der));
+    if (n <= 0) { boot_log("adb key der write rc=%d", n); return -1; }
+    unsigned char *derp = der + sizeof(der) - n;
+    sceIoMkdir(DATA_DIR, 0777);
+    SceUID fd = sceIoOpen(ADB_KEYPAIR_TMP_PATH,
+                          SCE_O_WRONLY | SCE_O_CREAT | SCE_O_TRUNC, 0600);
+    if (fd < 0) { boot_log("adb key tmp open rc=0x%08x", fd); return -1; }
+    unsigned char hdr[12];
+    memcpy(hdr, "CCADBKP1", 8);
+    put_le32(hdr + 8, (unsigned int)n);
+    int ok = sceIoWrite(fd, hdr, 12) == 12 &&
+             sceIoWrite(fd, derp, n) == n;
+    sceIoClose(fd); /* flushed/closed before first use (commit lesson) */
+    if (!ok) { boot_log("adb key tmp write failed"); return -1; }
+    sceIoRemove(ADB_KEYPAIR_PATH);
+    int r = sceIoRename(ADB_KEYPAIR_TMP_PATH, ADB_KEYPAIR_PATH);
+    boot_log("adb key saved (rename rc=0x%08x, der_len=%d)", r, n);
+    return r < 0 ? -1 : 0;
+}
+static int adb_key_load_file(void) {
+    SceUID fd = sceIoOpen(ADB_KEYPAIR_PATH, SCE_O_RDONLY, 0);
+    if (fd < 0) return -1;
+    static unsigned char buf[8192];
+    int total = 0, r;
+    while (total < (int)sizeof(buf) &&
+           (r = sceIoRead(fd, buf + total, sizeof(buf) - total)) > 0)
+        total += r;
+    sceIoClose(fd);
+    if (total < 12 || memcmp(buf, "CCADBKP1", 8) != 0) {
+        boot_log("adb key file bad magic/len=%d", total);
+        return -2;
+    }
+    unsigned int der_len = buf[8] | (buf[9] << 8) |
+                           ((unsigned int)buf[10] << 16) |
+                           ((unsigned int)buf[11] << 24);
+    if (der_len == 0 || 12 + (int)der_len > total) {
+        boot_log("adb key file bad der_len=%u total=%d", der_len, total);
+        return -2;
+    }
+    mbedtls_pk_init(&g_adb_pk);
+    r = mbedtls_pk_parse_key(&g_adb_pk, buf + 12, der_len,
+                             NULL, 0, adb_rng, NULL);
+    if (r != 0) {
+        boot_log("adb key parse rc=-0x%04x", -r);
+        mbedtls_pk_free(&g_adb_pk);
+        return -2;
+    }
+    return 0;
+}
+/* Load the persistent identity; generate ONCE if absent (or loudly
+   regenerate if corrupt -- that re-prompts on every TV, so it is
+   logged). create=0 never generates (Settings display only). */
+static int g_adb_key_probe_done = 0; /* Settings display probe cache */
+static int adb_key_ensure(int create) {
+    if (g_adb_key_loaded) return 0;
+    if (!create && g_adb_key_probe_done) return -1;
+    int r = adb_key_load_file();
+    if (r == 0) {
+        if (adb_self_check() == 0) {
+            g_adb_key_loaded = 1;
+            adb_update_fingerprint();
+            boot_log("adb key loaded, fingerprint %s", g_adb_fingerprint);
+            return 0;
+        }
+        boot_log("adb key SELF-CHECK FAILED - identity unusable");
+        mbedtls_pk_free(&g_adb_pk);
+        r = -2;
+    }
+    if (!create) { g_adb_key_probe_done = 1; return -1; }
+    if (r == -2)
+        boot_log("adb key corrupt/mismatched - REGENERATING "
+                 "(TVs will re-prompt Allow once)");
+    set_status("Creating ADB key (one time, a few seconds)...");
+    draw_screen();
+    mbedtls_pk_init(&g_adb_pk);
+    if (mbedtls_pk_setup(&g_adb_pk,
+            mbedtls_pk_info_from_type(MBEDTLS_PK_RSA)) != 0) {
+        boot_log("adb key pk_setup failed");
+        return -1;
+    }
+    long long t0 = now_ms();
+    r = mbedtls_rsa_gen_key(mbedtls_pk_rsa(g_adb_pk), adb_rng, NULL,
+                            2048, 65537);
+    boot_log("adb rsa gen_key rc=%d in %lldms", r, now_ms() - t0);
+    if (r != 0 || adb_self_check() != 0) {
+        boot_log("adb key generation/self-check failed");
+        mbedtls_pk_free(&g_adb_pk);
+        return -1;
+    }
+    if (adb_key_save() < 0) {
+        /* Still usable this session, but would re-prompt next launch:
+           say so instead of silently regenerating forever. */
+        set_status("ADB key could not be saved - check ux0 space");
+    }
+    g_adb_key_loaded = 1;
+    adb_update_fingerprint();
+    boot_log("adb key ready, fingerprint %s", g_adb_fingerprint);
+    return 0;
+}
+static void adb_close(void) {
+    if (g_adb_sock >= 0) sceNetSocketClose(g_adb_sock);
+    if (g_adb_epoll >= 0) sceNetEpollDestroy(g_adb_epoll);
+    g_adb_epoll = -1;
+    g_adb_sock = -1;
+    g_adb_dev = -1;
+    g_adb_rlen = 0;
+    g_adb_shell_local = g_adb_shell_remote = 0;
+    g_adb_shell_ready = 1; g_adb_shell_sent_ms = 0;
+    g_adb_keyq_n = 0; g_adb_keyq_dev = -1;
+}
+static int adb_send_packet(unsigned int cmd, unsigned int arg0,
+                           unsigned int arg1, const void *payload,
+                           int len) {
+    unsigned char hdr[24];
+    unsigned int sum = 0;
+    const unsigned char *p = (const unsigned char *)payload;
+    for (int i = 0; i < len; i++) sum += p[i];
+    put_le32(hdr, cmd); put_le32(hdr + 4, arg0);
+    put_le32(hdr + 8, arg1); put_le32(hdr + 12, (unsigned int)len);
+    put_le32(hdr + 16, sum); put_le32(hdr + 20, cmd ^ 0xFFFFFFFFu);
+    if (send_all(g_adb_sock, hdr, 24) < 0) return -1;
+    if (len > 0 && send_all(g_adb_sock, payload, len) < 0) return -1;
+    return 0;
+}
+static unsigned int get_le32(const unsigned char *p) {
+    return p[0] | (p[1] << 8) | ((unsigned int)p[2] << 16) |
+           ((unsigned int)p[3] << 24);
+}
+/* Read exactly n stream bytes before deadline; draws pairing-wait
+   frames + Circle-cancels while waiting (prompt wait only). */
+static int adb_read_exact(unsigned char *out, int n, long long deadline,
+                          const char *wait_label) {
+    int got = 0;
+    SceCtrlData pad0; memset(&pad0, 0, sizeof(pad0));
+    sceCtrlPeekBufferPositive(0, &pad0, 1);
+    int circle_was = (pad0.buttons & SCE_CTRL_CIRCLE) != 0;
+    long long last_draw = 0;
+    set_timeouts(g_adb_sock, 200);
+    while (got < n) {
+        if (g_adb_rlen > 0) {
+            int take = g_adb_rlen < n - got ? g_adb_rlen : n - got;
+            memcpy(out + got, g_adb_rbuf, take);
+            memmove(g_adb_rbuf, g_adb_rbuf + take, g_adb_rlen - take);
+            g_adb_rlen -= take;
+            got += take;
+            continue;
+        }
+        if (now_ms() >= deadline) return -1;
+        int r = sceNetRecv(g_adb_sock, g_adb_rbuf,
+                           sizeof(g_adb_rbuf), 0);
+        if (r > 0) { g_adb_rlen = r; continue; }
+        if (r == 0) return -1; /* closed */
+        if (wait_label) {
+            SceCtrlData pad; memset(&pad, 0, sizeof(pad));
+            sceCtrlPeekBufferPositive(0, &pad, 1);
+            int down = (pad.buttons & SCE_CTRL_CIRCLE) != 0;
+            if (down && !circle_was) return -2; /* cancelled */
+            circle_was = down;
+            if (now_ms() - last_draw > 500) {
+                last_draw = now_ms();
+                long long left = (deadline - now_ms()) / 1000;
+                set_status("%s %llds (Circle cancels)",
+                           wait_label, left < 0 ? 0 : left);
+                theme_anim_pump();
+                draw_screen();
+            }
+        }
+    }
+    return 0;
+}
+/* Receive one ADB packet. Payload malloc'd (caller frees), capped;
+   oversized payloads are drained and truncated. */
+static int adb_recv_packet(unsigned int *cmd, unsigned int *arg0,
+                           unsigned int *arg1, unsigned char **payload,
+                           int *plen, long long deadline,
+                           const char *wait_label) {
+    unsigned char hdr[24];
+    *payload = NULL; *plen = 0;
+    int r = adb_read_exact(hdr, 24, deadline, wait_label);
+    if (r < 0) return r;
+    *cmd = get_le32(hdr); *arg0 = get_le32(hdr + 4);
+    *arg1 = get_le32(hdr + 8);
+    unsigned int len = get_le32(hdr + 12);
+    if (get_le32(hdr + 20) != (*cmd ^ 0xFFFFFFFFu)) {
+        boot_log("adb bad magic cmd=0x%08x", *cmd);
+        return -1;
+    }
+    if (len > 1024 * 1024) {
+        boot_log("adb implausible payload len=%u cmd=0x%08x", len, *cmd);
+        return -1;
+    }
+    int keep = len > 65536 ? 65536 : (int)len;
+    unsigned char *buf = malloc(keep + 1);
+    if (!buf) return -1;
+    if (keep > 0 &&
+        adb_read_exact(buf, keep, deadline, wait_label) < 0) {
+        free(buf); return -1;
+    }
+    /* drain any truncated remainder */
+    unsigned int left = len - keep;
+    while (left > 0) {
+        unsigned char sink[4096];
+        int chunk = left > sizeof(sink) ? (int)sizeof(sink) : (int)left;
+        if (adb_read_exact(sink, chunk, deadline, wait_label) < 0) {
+            free(buf); return -1;
+        }
+        left -= chunk;
+    }
+    buf[keep] = 0;
+    *payload = buf; *plen = keep;
+    return 0;
+}
+/* Connect + AUTH handshake. Status/log narrate each stage so a
+   repeat prompt is diagnosable from boot.log alone. */
+/* A reused socket is only trusted if the kernel still thinks it
+   is connected: TV sleep / adbd restart / Wi-Fi drop leaves a
+   half-open socket that passes "sock >= 0" and then fails on the
+   first send. SO_ERROR + epoll HUP/ERR catch most of those. */
+static int adb_socket_alive(void) {
+    if (g_adb_sock < 0) return 0;
+    int soerr = 0; unsigned int el = sizeof(soerr);
+    if (sceNetGetsockopt(g_adb_sock, SCE_NET_SOL_SOCKET,
+                         SCE_NET_SO_ERROR, &soerr, &el) >= 0 && soerr) {
+        boot_log("adb stale socket so_error=0x%08x - closing", soerr);
+        return 0;
+    }
+    if (g_adb_epoll >= 0) {
+        SceNetEpollEvent ev; memset(&ev, 0, sizeof(ev));
+        if (sceNetEpollWait(g_adb_epoll, &ev, 1, 0) > 0 &&
+            (ev.events & (SCE_NET_EPOLLERR | SCE_NET_EPOLLHUP)) &&
+            !(ev.events & SCE_NET_EPOLLIN)) {
+            boot_log("adb stale socket epoll=0x%x - closing",
+                     ev.events);
+            return 0;
+        }
+    }
+    return 1;
+}
+static int adb_connect_once(int idx, int attempt) {
+    Device *d = &g_devs[idx];
+    if (g_adb_dev == idx && g_adb_sock >= 0) {
+        if (adb_socket_alive()) return 0;
+        adb_close();
+    } else adb_close();
+    if (adb_key_ensure(1) < 0) {
+        set_status("ADB key unavailable - see boot.log");
+        return -1;
+    }
+    boot_log("adb connect %s (%s) %s:%d fingerprint=%s",
+             d->name, PLATFORM_NAMES[d->platform], d->ip, ADB_PORT,
+             g_adb_fingerprint);
+    set_status("Connecting to %s (ADB)...", d->name);
+    draw_screen();
+    int s = tcp_connect_once(d->ip, ADB_PORT, 3000); /* wrapper retries whole handshake */
+    if (s < 0) {
+        boot_log("adb tcp failed stage=%d err=0x%08x",
+                 g_net_last_stage, g_net_last_err);
+        set_status("%s unreachable (ADB) - TV on? ADB debugging on? "
+                   "stage %d err 0x%08x", d->name,
+                   g_net_last_stage, g_net_last_err);
+        return -1;
+    }
+    g_adb_sock = s;
+    g_adb_rlen = 0;
+    static const char cnxn[] = "host::couchcommander";
+    if (adb_send_packet(ADB_CMD_CNXN, 0x01000000u, 256 * 1024,
+                        cnxn, sizeof(cnxn)) < 0) { /* incl. NUL */
+        boot_log("adb CNXN send failed attempt=%d stage=%d "
+                 "errno=0x%08x", attempt, g_net_last_stage,
+                 g_net_last_err);
+        adb_close();
+        set_status("ADB handshake failed sending CNXN "
+                   "(stage %d err 0x%08x)", g_net_last_stage,
+                   g_net_last_err);
+        return -1;
+    }
+    boot_log("adb CNXN sent");
+    long long deadline = now_ms() + 60000; /* human Allow prompt */
+    int auth_rounds = 0, sent_pubkey = 0, sent_sig = 0;
+    const char *path = "no-auth";
+    while (now_ms() < deadline) {
+        unsigned int cmd, a0, a1;
+        unsigned char *payload; int plen;
+        const char *wait = sent_pubkey
+            ? "On TV: tick Always allow, then Allow - waiting"
+            : NULL;
+        int r = adb_recv_packet(&cmd, &a0, &a1, &payload, &plen,
+                                deadline, wait);
+        if (r == -2) {
+            boot_log("adb handshake cancelled by user");
+            adb_close();
+            set_status("ADB pairing cancelled");
+            return -1;
+        }
+        if (r < 0) {
+            boot_log("adb handshake recv failed attempt=%d rounds=%d "
+                     "pubkey=%d errno=0x%08x", attempt, auth_rounds,
+                     sent_pubkey, net_errno());
+            adb_close();
+            set_status(sent_pubkey
+                ? "No Allow on TV - wake it, tick Always allow, retry"
+                : "%s ADB handshake timed out - TV awake?", d->name);
+            return -1;
+        }
+        if (cmd == ADB_CMD_CNXN) {
+            boot_log("adb CNXN from TV path=%s banner=%.48s",
+                     path, payload ? (char *)payload : "");
+            free(payload);
+            g_adb_dev = idx;
+            set_timeouts(g_adb_sock, 20000);
+            { int one = 1; /* small packets: kill Nagle delay */
+              sceNetSetsockopt(g_adb_sock, SCE_NET_IPPROTO_TCP,
+                               SCE_NET_TCP_NODELAY, &one, sizeof(one)); }
+            g_adb_epoll = sceNetEpollCreate("cc-adb", 0);
+            if (g_adb_epoll >= 0) {
+                SceNetEpollEvent ev; memset(&ev, 0, sizeof(ev));
+                ev.events = SCE_NET_EPOLLIN; ev.data.fd = g_adb_sock;
+                sceNetEpollControl(g_adb_epoll, SCE_NET_EPOLL_CTL_ADD,
+                                   g_adb_sock, &ev);
+            }
+            set_status(sent_pubkey ? "Paired with %s" :
+                       "Connected to %s", d->name);
+            return 0;
+        }
+        if (cmd == ADB_CMD_AUTH && a0 == 1) {
+            auth_rounds++;
+            boot_log("adb AUTH token round=%d len=%d sig_sent=%d "
+                     "pubkey_sent=%d", auth_rounds, plen, sent_sig,
+                     sent_pubkey);
+            if (auth_rounds > 4) {
+                free(payload);
+                boot_log("adb AUTH rounds exceeded");
+                adb_close();
+                set_status("ADB auth looping - revoke USB debugging "
+                           "authorizations on TV, then retry");
+                return -1;
+            }
+            if (!sent_sig) {
+                /* Signature FIRST, always. */
+                unsigned char sig[512];
+                int slen = adb_sign_token(payload, plen, sig,
+                                          sizeof(sig));
+                free(payload);
+                if (slen < 0) {
+                    boot_log("adb sign token failed");
+                    adb_close();
+                    set_status("ADB signing failed - see boot.log");
+                    return -1;
+                }
+                if (adb_send_packet(ADB_CMD_AUTH, 2, 0, sig, slen) < 0) {
+                    adb_close();
+                    set_status("ADB signature send failed");
+                    return -1;
+                }
+                sent_sig = 1;
+                path = "signature (no prompt)";
+                boot_log("adb signature sent (%d bytes)", slen);
+            } else if (!sent_pubkey) {
+                /* Second token: signature not recognized -> public
+                   key, TV shows Allow prompt. */
+                free(payload);
+                unsigned char pub[524];
+                if (adb_pubkey_binary(pub, sizeof(pub)) != 524) {
+                    adb_close();
+                    set_status("ADB public key build failed");
+                    return -1;
+                }
+                char b64[720];
+                b64_encode(pub, 524, b64);
+                char body[800];
+                int blen = snprintf(body, sizeof(body),
+                                    "%s couchcommander@vita", b64) + 1;
+                if (adb_send_packet(ADB_CMD_AUTH, 3, 0, body, blen) < 0) {
+                    adb_close();
+                    set_status("ADB public key send failed");
+                    return -1;
+                }
+                sent_pubkey = 1;
+                sent_sig = 0; /* re-sign fresh token after prompt */
+                path = "public key + Allow prompt";
+                boot_log("adb public key sent - waiting for Allow "
+                         "on TV (fingerprint %s)", g_adb_fingerprint);
+                set_status("On TV: tick Always allow, then Allow");
+                draw_screen();
+            } else {
+                /* Post-prompt re-challenge: sign again. */
+                unsigned char sig[512];
+                int slen = adb_sign_token(payload, plen, sig,
+                                          sizeof(sig));
+                free(payload);
+                if (slen < 0 ||
+                    adb_send_packet(ADB_CMD_AUTH, 2, 0, sig, slen) < 0) {
+                    adb_close();
+                    set_status("ADB re-sign after prompt failed");
+                    return -1;
+                }
+                sent_sig = 1;
+                boot_log("adb post-prompt signature sent");
+            }
+            continue;
+        }
+        boot_log("adb unexpected packet cmd=0x%08x a0=%u a1=%u len=%d",
+                 cmd, a0, a1, plen);
+        free(payload);
+    }
+    boot_log("adb handshake deadline exceeded rounds=%d pubkey=%d",
+             auth_rounds, sent_pubkey);
+    adb_close();
+    set_status("ADB pairing timed out - wake TV, Allow, retry");
+    return -1;
+}
+/* Robust connect: up to 3 handshake attempts with backoff.
+   adbd on Fire TV drops/refuses the first connection after sleep,
+   after a previous half-open socket, or while it is still tearing
+   down the last session -- a single attempt surfaced that as
+   "ADB handshake failed sending CNXN" even though the TV was fine
+   seconds later. Retrying is safe: signature-first AUTH means no
+   Allow prompt can repeat, and each attempt starts from a fully
+   closed socket. Cancel (Circle during pairing wait) is final. */
+static int adb_connect(int idx) {
+    if (g_adb_dev == idx && g_adb_sock >= 0 && adb_socket_alive())
+        return 0;
+    for (int attempt = 1; attempt <= 3; attempt++) {
+        if (adb_connect_once(idx, attempt) == 0) return 0;
+        /* Pairing-cancel / auth-loop statuses are user-actionable
+           finals; don't hammer the TV behind them. */
+        if (strstr(g_status, "cancelled") ||
+            strstr(g_status, "auth looping") ||
+            strstr(g_status, "key unavailable") ||
+            strstr(g_status, "signing failed") ||
+            strstr(g_status, "public key build") ||
+            strstr(g_status, "timed out") ||
+            strstr(g_status, "No Allow"))
+            return -1;
+        if (attempt < 3) {
+            boot_log("adb connect attempt %d failed - retrying", attempt);
+            set_status("Retrying ADB connection to %s (%d/3)...",
+                       g_devs[idx].name, attempt + 1);
+            draw_screen();
+            sceKernelDelayThread(attempt * 450 * 1000);
+        }
+    }
+    boot_log("adb connect failed after 3 attempts last_status=%s",
+             g_status);
+    return -1;
+}
+/* One shell command on the authenticated connection. Output (if
+   wanted) collected up to cap-1. Returns 0 on clean CLSE. */
+static int adb_shell_once(int idx, const char *cmd,
+                          char *out, int cap) {
+    if (out && cap > 0) out[0] = 0;
+    if (adb_connect(idx) < 0) return -1;
+    unsigned int local = g_adb_local_id++;
+    if (g_adb_local_id == 0) g_adb_local_id = 1;
+    char dest[1024];
+    int dlen = snprintf(dest, sizeof(dest), "shell:%s", cmd) + 1;
+    if (dlen > (int)sizeof(dest)) return -1;
+    /* Log the verb only: typed text stays out of boot.log. */
+    char verb[32];
+    snprintf(verb, sizeof(verb), "%s", cmd);
+    char *sp = strchr(verb, ' '); if (sp) *sp = 0;
+    boot_log("adb shell %s (local=%u, cmd_len=%d)", verb, local,
+             (int)strlen(cmd));
+    if (adb_send_packet(ADB_CMD_OPEN, local, 0, dest, dlen) < 0) {
+        boot_log("adb OPEN send failed errno=0x%08x", net_errno());
+        return -1;
+    }
+    unsigned int remote = 0;
+    int out_len = 0, opened = 0;
+    long long deadline = now_ms() + 15000;
+    while (now_ms() < deadline) {
+        unsigned int c, a0, a1;
+        unsigned char *payload; int plen;
+        if (adb_recv_packet(&c, &a0, &a1, &payload, &plen,
+                            deadline, NULL) < 0) {
+            boot_log("adb shell recv failed verb=%s opened=%d "
+                     "errno=0x%08x", verb, opened, net_errno());
+            return -1;
+        }
+        if (a1 != local && c != ADB_CMD_CNXN) {
+            /* Stale channel traffic: ack WRTE so adbd doesn't stall. */
+            if (c == ADB_CMD_WRTE)
+                adb_send_packet(ADB_CMD_OKAY, a1, a0, NULL, 0);
+            free(payload);
+            continue;
+        }
+        if (c == ADB_CMD_OKAY) {
+            remote = a0;
+            opened = 1;
+            free(payload);
+        } else if (c == ADB_CMD_WRTE) {
+            remote = a0;
+            opened = 1;
+            if (out && cap > 1 && plen > 0) {
+                int take = plen < cap - 1 - out_len
+                               ? plen : cap - 1 - out_len;
+                if (take > 0) {
+                    memcpy(out + out_len, payload, take);
+                    out_len += take;
+                    out[out_len] = 0;
+                }
+            }
+            free(payload);
+            if (adb_send_packet(ADB_CMD_OKAY, local, remote,
+                                NULL, 0) < 0)
+                return -1;
+        } else if (c == ADB_CMD_CLSE) {
+            free(payload);
+            adb_send_packet(ADB_CMD_CLSE, local, a0, NULL, 0);
+            boot_log("adb shell %s done opened=%d out_len=%d",
+                     verb, opened, out_len);
+            return opened ? 0 : -1;
+        } else {
+            boot_log("adb shell unexpected cmd=0x%08x", c);
+            free(payload);
+        }
+    }
+    boot_log("adb shell %s deadline exceeded", verb);
+    return -1;
+}
+/* Reused-connection failure: close, reconnect fresh ONCE, retry. */
+static int adb_shell(int idx, const char *cmd, char *out, int cap) {
+    int reused = (g_adb_dev == idx && g_adb_sock >= 0);
+    if (adb_shell_once(idx, cmd, out, cap) == 0) return 0;
+    if (!reused) { adb_close(); return -1; }
+    boot_log("adb reused connection failed - reconnecting once");
+    adb_close();
+    if (adb_shell_once(idx, cmd, out, cap) == 0) return 0;
+    adb_close();
+    return -1;
+}
+/* Nonblocking drain of shell-channel traffic (OKAY acks, shell
+   prompt/output WRTE, CLSE). Parses only complete packets from
+   the shared stream buffer; partial packets stay buffered for
+   adb_read_exact. Never blocks the UI. */
+static void adb_pump(void) {
+    if (g_adb_sock < 0 || g_adb_epoll < 0) return;
+    for (int iter = 0; iter < 8; iter++) {
+        SceNetEpollEvent ev;
+        if (sceNetEpollWait(g_adb_epoll, &ev, 1, 0) <= 0) break;
+        if (g_adb_rlen >= (int)sizeof(g_adb_rbuf)) break;
+        int r = sceNetRecv(g_adb_sock, g_adb_rbuf + g_adb_rlen,
+                           sizeof(g_adb_rbuf) - g_adb_rlen, 0);
+        if (r == 0) { boot_log("adb pump: connection closed by TV"); adb_close(); return; }
+        if (r < 0) {
+            int e = net_errno();
+            if (e != SCE_NET_EAGAIN && e != SCE_NET_EWOULDBLOCK &&
+                e != SCE_NET_EINPROGRESS) {
+                boot_log("adb pump: recv errno=0x%08x - closing", e);
+                adb_close();
+                return;
+            }
+            break;
+        }
+        g_adb_rlen += r;
+    }
+    while (g_adb_rlen >= 24) {
+        unsigned int cmd = get_le32(g_adb_rbuf);
+        unsigned int a0 = get_le32(g_adb_rbuf + 4);
+        unsigned int a1 = get_le32(g_adb_rbuf + 8);
+        unsigned int len = get_le32(g_adb_rbuf + 12);
+        if (len > 1024 * 1024) { boot_log("adb pump: bad len, closing"); adb_close(); return; }
+        if (g_adb_rlen < 24 + (int)len) break; /* partial: wait */
+        if (cmd == ADB_CMD_OKAY && a1 == g_adb_shell_local)
+            g_adb_shell_ready = 1;
+        else if (cmd == ADB_CMD_WRTE)
+            adb_send_packet(ADB_CMD_OKAY, a1, a0, NULL, 0);
+        else if (cmd == ADB_CMD_CLSE && a1 == g_adb_shell_local) {
+            g_adb_shell_local = g_adb_shell_remote = 0;
+            boot_log("adb shell channel closed by TV (will reopen)");
+        }
+        int used = 24 + (int)len;
+        memmove(g_adb_rbuf, g_adb_rbuf + used, g_adb_rlen - used);
+        g_adb_rlen -= used;
+    }
+}
+/* Open the persistent interactive shell once. Waits only for the
+   channel OKAY (one-time), never per key. */
+static int adb_shell_open(int idx) {
+    if (adb_connect(idx) < 0) return -1;
+    if (g_adb_shell_remote) return 0;
+    long long t0 = now_ms();
+    unsigned int local = g_adb_local_id++;
+    if (g_adb_local_id == 0) g_adb_local_id = 1;
+    if (adb_send_packet(ADB_CMD_OPEN, local, 0, "shell:", 7) < 0) return -1;
+    long long deadline = now_ms() + 4000;
+    while (now_ms() < deadline) {
+        unsigned int c, a0, a1; unsigned char *payload; int plen;
+        if (adb_recv_packet(&c, &a0, &a1, &payload, &plen, deadline, NULL) < 0)
+            return -1;
+        free(payload);
+        if (a1 != local) {
+            if (c == ADB_CMD_WRTE) adb_send_packet(ADB_CMD_OKAY, a1, a0, NULL, 0);
+            continue;
+        }
+        if (c == ADB_CMD_OKAY || c == ADB_CMD_WRTE) {
+            if (c == ADB_CMD_WRTE) adb_send_packet(ADB_CMD_OKAY, local, a0, NULL, 0);
+            g_adb_shell_local = local; g_adb_shell_remote = a0; g_adb_shell_ready = 1;
+            boot_log("adb persistent shell open in %lldms", now_ms() - t0);
+            return 0;
+        }
+        if (c == ADB_CMD_CLSE) return -1;
+    }
+    return -1;
+}
+/* Queue a keycode; flushed once per frame by adb_flush_keys().
+   Returns instantly - UI never waits on the TV. */
+static int adb_queue_key(int idx, int code) {
+    if (g_adb_dev != idx || g_adb_sock < 0) {
+        /* First use / pairing: synchronous connect + shell open. */
+        if (adb_shell_open(idx) < 0) return -1;
+    }
+    if (g_adb_keyq_dev != idx) { g_adb_keyq_n = 0; g_adb_keyq_dev = idx; }
+    if (g_adb_keyq_n >= 64) return 0; /* drop excess repeats */
+    if (g_adb_keyq_n == 0) g_adb_keyq_first_ms = now_ms();
+    g_adb_keyq[g_adb_keyq_n++] = code;
+    return 0;
+}
+static void adb_flush_keys(void) {
+    adb_pump();
+    if (g_adb_keyq_n == 0) return;
+    if (!g_adb_shell_ready && g_adb_shell_remote &&
+        now_ms() - g_adb_shell_sent_ms < 2000)
+        return; /* wait for OKAY; queue keeps coalescing */
+    int idx = g_adb_keyq_dev, n = g_adb_keyq_n;
+    int codes[64]; memcpy(codes, g_adb_keyq, n * sizeof(int));
+    g_adb_keyq_n = 0;
+    long long t0 = now_ms();
+    if (adb_shell_open(idx) < 0) {
+        /* One fresh reconnect attempt, then give up loudly. */
+        adb_close();
+        if (adb_shell_open(idx) < 0) {
+            set_status("%s ADB key failed - TV awake? ADB debugging on?",
+                       g_devs[idx].name);
+            return;
+        }
+    }
+    char line[512]; int o = snprintf(line, sizeof(line), "input keyevent");
+    for (int i = 0; i < n && o < (int)sizeof(line) - 8; i++)
+        o += snprintf(line + o, sizeof(line) - o, " %d", codes[i]);
+    line[o++] = '\n'; line[o] = 0;
+    g_adb_shell_ready = 0; g_adb_shell_sent_ms = now_ms();
+    if (adb_send_packet(ADB_CMD_WRTE, g_adb_shell_local,
+                        g_adb_shell_remote, line, o) < 0) {
+        boot_log("adb fast key WRTE failed errno=0x%08x - closing",
+                 net_errno());
+        adb_close();
+        set_status("%s ADB key failed - TV awake? ADB debugging on?",
+                   g_devs[idx].name);
+        return;
+    }
+    /* Timing log sampled: file IO per key was part of the lag. */
+    long long dt = now_ms() - t0;
+    g_adb_stat_flush_ms += dt; g_adb_stat_batches++;
+    if (dt > 50 || g_adb_stat_batches % 20 == 0)
+        boot_log("adb keys batch=%d queue_wait=%lldms flush=%lldms "
+                 "avg_flush=%lldms", n, t0 - g_adb_keyq_first_ms, dt,
+                 g_adb_stat_flush_ms / g_adb_stat_batches);
+}
+static int adb_keycode(const char *a) {
+    if (!strcmp(a, "power")) return 26;
+    if (!strcmp(a, "poweron")) return 224;   /* WAKEUP */
+    if (!strcmp(a, "poweroff")) return 223;  /* SLEEP */
+    if (!strcmp(a, "up")) return 19;
+    if (!strcmp(a, "down")) return 20;
+    if (!strcmp(a, "left")) return 21;
+    if (!strcmp(a, "right")) return 22;
+    if (!strcmp(a, "ok")) return 23;
+    if (!strcmp(a, "enter")) return 66;
+    if (!strcmp(a, "back")) return 4;
+    if (!strcmp(a, "home")) return 3;
+    if (!strcmp(a, "menu")) return 82;
+    if (!strcmp(a, "info")) return 165;
+    if (!strcmp(a, "guide")) return 172;
+    if (!strcmp(a, "volup")) return 24;
+    if (!strcmp(a, "voldown")) return 25;
+    if (!strcmp(a, "mute")) return 164;
+    if (!strcmp(a, "chup")) return 166;
+    if (!strcmp(a, "chdown")) return 167;
+    if (!strcmp(a, "play")) return 126;
+    if (!strcmp(a, "pause")) return 127;
+    if (!strcmp(a, "rew")) return 89;
+    if (!strcmp(a, "ff")) return 90;
+    if (!strcmp(a, "stop")) return 86;
+    if (!strcmp(a, "input")) return 178;
+    if (!strncmp(a, "digit", 5) && a[5] >= '0' && a[5] <= '9' && !a[6])
+        return 7 + (a[5] - '0');
+    return -1;
+}
+
+/* ---------------- TV actions ---------------- */
+static int tv_key(int idx, const char *action) {
+    Device *d = &g_devs[idx];
+    char buf[1024];
+    if (d->platform == PL_ROKU) {
+        const char *k = roku_key(action);
+        if (!k) return -1;
+        char path[128];
+        snprintf(path, sizeof(path), "/keypress/%s", k);
+        int st = 0;
+        int r = http_request(d->ip, 8060, "POST", path, "", buf, sizeof(buf), &st);
+        if (r < 0) { set_status("Roku unreachable at %s (stage %d err 0x%08x)", d->ip, g_net_last_stage, g_net_last_err); return -1; }
+        return 0;
+    }
+    if (d->platform == PL_LG) {
+        if (session_open(idx) < 0) return -1;
+        const char *uri = lg_ssap_uri(action);
+        if (uri) {
+            char req[512];
+            snprintf(req, sizeof(req),
+                     "{\"type\":\"request\",\"id\":\"k\",\"uri\":\"%s\"}", uri);
+            return ws_send_text(&g_ws, req);
+        }
+        const char *btn = lg_pointer_button(action);
+        if (btn && g_ws_ptr.sock >= 0) {
+            char m[96];
+            snprintf(m, sizeof(m), "type:button\nname:%s\n\n", btn);
+            return ws_send_text(&g_ws_ptr, m);
+        }
+        if (btn) set_status("LG pointer socket not ready yet...");
+        return -1;
+    }
+    if (d->platform == PL_SAMSUNG) {
+        if (session_open(idx) < 0) return -1;
+        const char *k = samsung_key(action);
+        if (!k) return -1;
+        char req[384];
+        snprintf(req, sizeof(req),
+            "{\"method\":\"ms.remote.control\",\"params\":{\"Cmd\":\"Click\","
+            "\"DataOfCmd\":\"%s\",\"Option\":\"false\","
+            "\"TypeOfRemote\":\"SendRemoteKey\"}}", k);
+        return ws_send_text(&g_ws, req);
+    }
+    if (platform_is_adb(d->platform)) {
+        int code = adb_keycode(action);
+        if (code < 0) return -1;
+        if (adb_queue_key(idx, code) < 0) {
+            if (!strstr(g_status, "ADB") && !strstr(g_status, "Allow"))
+                set_status("%s ADB key failed - TV awake? ADB debugging on?",
+                           d->name);
+            return -1;
+        }
+        return 0;
+    }
+    return -1;
+}
+static void tv_power_toggle(int idx) {
+    Device *d = &g_devs[idx];
+    if (d->assumed_on) {
+        if (tv_key(idx, "poweroff") == 0 || d->platform == PL_ROKU) {
+            /* Roku PowerOff may not exist on old models; fall back to Power */
+            d->assumed_on = 0; d->power_known = 1;
+            set_status("%s power off sent", d->name);
+        }
+    } else {
+        if (d->mac[0]) wol_send(d->mac);
+        if (d->platform == PL_LG) {
+            set_status(d->mac[0] ? "Wake-on-LAN sent to %s (LG has no network power-on)"
+                                 : "LG needs MAC for Wake-on-LAN (Triangle > Edit)", d->name);
+        } else if (platform_is_adb(d->platform)) {
+            if (tv_key(idx, "poweron") == 0)
+                set_status("%s wake sent", d->name);
+            else
+                set_status("%s didn't wake - deep sleep kills ADB%s",
+                           d->name,
+                           d->mac[0] ? " (WoL sent)" :
+                                       " (add MAC in Edit for WoL)");
+        } else {
+            tv_key(idx, "poweron");
+            set_status("%s power on sent", d->name);
+        }
+        d->assumed_on = 1; d->power_known = 1;
+    }
+    save_config();
+}
+static void tv_launch(int idx, int svc) {
+    Device *d = &g_devs[idx];
+    const Service *s = &SERVICES[svc];
+    char buf[1024], path[256];
+    if (d->platform == PL_ROKU) {
+        snprintf(path, sizeof(path), "/launch/%d", s->roku_id);
+        int st = 0;
+        if (http_request(d->ip, 8060, "POST", path, "", buf, sizeof(buf), &st) < 0)
+            set_status("Roku unreachable at %s (stage %d err 0x%08x)", d->ip, g_net_last_stage, g_net_last_err);
+        else set_status("Launching %s", s->name);
+    } else if (d->platform == PL_LG) {
+        if (session_open(idx) < 0) return;
+        char req[384];
+        snprintf(req, sizeof(req),
+            "{\"type\":\"request\",\"id\":\"launch\",\"uri\":"
+            "\"ssap://system.launcher/launch\",\"payload\":{\"id\":\"%s\"}}", s->lg_id);
+        ws_send_text(&g_ws, req);
+        set_status("Launching %s", s->name);
+    } else if (platform_is_adb(d->platform)) {
+        char cmd[256], out[512];
+        snprintf(cmd, sizeof(cmd),
+                 "monkey -p %s -c android.intent.category.LEANBACK_LAUNCHER 1",
+                 s->android_pkg);
+        if (adb_shell(idx, cmd, out, sizeof(out)) < 0)
+            set_status("Launch failed - %s ADB reachable?", d->name);
+        else if (strstr(out, "monkey aborted") ||
+                 strstr(out, "No activities found"))
+            set_status("%s not installed on %s", s->name, d->name);
+        else set_status("Launching %s", s->name);
+    } else if (d->platform == PL_SAMSUNG) {
+        snprintf(path, sizeof(path), "/api/v2/applications/%s", s->samsung_id);
+        int st = 0;
+        if (http_request(d->ip, 8001, "POST", path, "", buf, sizeof(buf), &st) < 0)
+            set_status("Samsung unreachable at %s (stage %d err 0x%08x)", d->ip, g_net_last_stage, g_net_last_err);
+        else set_status("Launching %s", s->name);
+    }
+}
+static void tv_search_title(int idx, const char *title) {
+    Device *d = &g_devs[idx];
+    if (platform_is_adb(d->platform)) {
+        char clean[160]; int o = 0;
+        for (const char *p = title; *p && o < (int)sizeof(clean) - 1; p++)
+            if (*p != '\'' && *p != '"' && *p != '`' && *p != '$' &&
+                *p != '\\' && *p != ';' && *p != '&' && *p != '|')
+                clean[o++] = *p;
+        clean[o] = 0;
+        char cmd[384];
+        snprintf(cmd, sizeof(cmd),
+                 "am start -a android.intent.action.WEB_SEARCH "
+                 "--es query '%s'", clean);
+        if (adb_shell(idx, cmd, NULL, 0) == 0)
+            set_status("Searching \"%s\" on %s", clean, d->name);
+        else set_status("Search failed - %s ADB reachable?", d->name);
+        return;
+    }
+    if (d->platform != PL_ROKU) {
+        set_status("Title search: Roku/Fire/Android (launch app, then type)");
+        return;
+    }
+    char enc[256], path[512], buf[512];
+    url_encode(title, enc, sizeof(enc));
+    snprintf(path, sizeof(path), "/search/browse?keyword=%s&launch=true", enc);
+    int st = 0;
+    if (http_request(d->ip, 8060, "POST", path, "", buf, sizeof(buf), &st) < 0)
+        set_status("Roku unreachable at %s (stage %d err 0x%08x)", d->ip, g_net_last_stage, g_net_last_err);
+    else set_status("Searching \"%s\"", title);
+}
+static void tv_type_text(int idx, const char *text) {
+    Device *d = &g_devs[idx];
+    if (d->platform == PL_ROKU) {
+        char buf[512];
+        for (const char *p = text; *p; p++) {
+            char path[64];
+            if (*p == ' ') snprintf(path, sizeof(path), "/keypress/Lit_%%20");
+            else snprintf(path, sizeof(path), "/keypress/Lit_%c", *p);
+            int st = 0;
+            http_request(d->ip, 8060, "POST", path, "", buf, sizeof(buf), &st);
+        }
+        set_status("Typed on Roku");
+    } else if (d->platform == PL_LG) {
+        if (session_open(idx) < 0) return;
+        char esc[256]; int o = 0;
+        for (const char *p = text; *p && o < 240; p++) {
+            if (*p == '"' || *p == '\\') esc[o++] = '\\';
+            esc[o++] = *p;
+        }
+        esc[o] = 0;
+        char req[512];
+        snprintf(req, sizeof(req),
+            "{\"type\":\"request\",\"id\":\"ime\",\"uri\":"
+            "\"ssap://com.webos.service.ime/insertText\",\"payload\":"
+            "{\"text\":\"%s\",\"replace\":0}}", esc);
+        ws_send_text(&g_ws, req);
+        set_status("Typed on LG");
+    } else if (platform_is_adb(d->platform)) {
+        /* Android adbTextCommand: strip shell metachars, spaces -> %s */
+        char clean[320]; int o = 0;
+        for (const char *p = text; *p && o < (int)sizeof(clean) - 3; p++) {
+            if (isalnum((unsigned char)*p) || strchr(".,_@-", *p))
+                clean[o++] = *p;
+            else if (*p == ' ') { clean[o++] = '%'; clean[o++] = 's'; }
+        }
+        clean[o] = 0;
+        if (!clean[0]) { set_status("Nothing typeable in that text"); return; }
+        char cmd[400];
+        snprintf(cmd, sizeof(cmd), "input text '%s'", clean);
+        if (adb_shell(idx, cmd, NULL, 0) == 0)
+            set_status("Typed on %s", d->name);
+        else set_status("Typing failed - %s ADB reachable?", d->name);
+    } else {
+        set_status("Text entry not supported on Samsung");
+    }
+}
+
+/* ---------------- Govee cloud (developer API) ----------------
+ * Same API as Android (GoveeProtocol.CLOUD_BASE): HTTPS
+ * https://openapi.api.govee.com, header Govee-API-Key (applied for
+ * in Govee Home: profile -> Settings -> Apply for API key; Govee
+ * emails the key). Dynamic scenes: POST /router/api/v1/device/scenes
+ * (lightScene), DIY scenes: POST .../device/diy-scenes (diyScene,
+ * user-created/saved in Govee Home; Share Space itself has no
+ * public API). Apply via POST .../device/control dynamic_scene.
+ * Vita TLS is old: if the handshake/cert check fails we log the
+ * sceHttp/sceHttps error and fall back to LAN control + local
+ * themes, which need no key at all. The key is never logged. */
+#define GOVEE_CLOUD_BASE "https://openapi.api.govee.com"
+static void save_config(void); /* fwd: defined with config persistence */
+static void light_apply(int idx, int op); /* fwd: defined below */
+static int govee_rediscover(int idx); /* fwd: defined with discovery */
+static int govee_broadcast_send(const char *body); /* fwd */
+static int g_cloud_ready = 0;  /* 0 uninit, 1 ready, -1 failed */
+static int g_cloud_last_err = 0;
+static long long g_cloud_last_cmd_ms = 0; /* rate-limit spacing */
+
+/* Shared HTTPS stack init (Govee cloud + GitHub update check).
+   Spinlock-guarded: the update worker thread and the main thread
+   (Govee) can both arrive here first. */
+static volatile int g_https_spin = 0;
+static int govee_cloud_init(void) {
+    spin_lock(&g_https_spin);
+    if (g_cloud_ready != 0) {
+        int ok = g_cloud_ready > 0 ? 0 : -1;
+        spin_unlock(&g_https_spin);
+        return ok;
+    }
+    int r = sceSysmoduleLoadModule(SCE_SYSMODULE_HTTPS);
+    boot_log("cloud sysmodule HTTPS load: 0x%08x", r);
+    r = sceSysmoduleLoadModule(SCE_SYSMODULE_HTTP);
+    boot_log("cloud sysmodule HTTP load: 0x%08x", r);
+    r = sceSslInit(512 * 1024);
+    boot_log("cloud sceSslInit: 0x%08x", r);
+    r = sceHttpInit(1024 * 1024);
+    boot_log("cloud sceHttpInit: 0x%08x", r);
+    if (r < 0 && r != SCE_HTTP_ERROR_ALREADY_INITED) {
+        g_cloud_ready = -1; g_cloud_last_err = r;
+        spin_unlock(&g_https_spin);
+        return -1;
+    }
+    /* Default CA list (no client cert). Log-only: some firmwares
+       return an error here yet still verify with built-in roots. */
+    r = sceHttpsLoadCert(0, NULL, NULL, NULL);
+    boot_log("cloud sceHttpsLoadCert(default): 0x%08x", r);
+    g_cloud_ready = 1;
+    spin_unlock(&g_https_spin);
+    return 0;
+}
+/* HTTPS request to Govee cloud. Returns body bytes or -1.
+   status_out gets HTTP status. Failures log stage + error code. */
+static int govee_cloud_request(const char *method, const char *path,
+                               const char *body, char *buf, int cap,
+                               int *status_out) {
+    if (status_out) *status_out = 0;
+    if (buf && cap > 0) buf[0] = 0;
+    if (!g_govee_key[0]) { g_cloud_last_err = 0; return -1; }
+    if (govee_cloud_init() < 0) return -1;
+    char url[256];
+    snprintf(url, sizeof(url), "%s%s", GOVEE_CLOUD_BASE, path);
+    int tmpl = sceHttpCreateTemplate(CC_USER_AGENT,
+                                     SCE_HTTP_VERSION_1_1, 0);
+    if (tmpl < 0) {
+        g_cloud_last_err = tmpl;
+        boot_log("cloud template failed 0x%08x", tmpl);
+        return -1;
+    }
+    sceHttpSetConnectTimeOut(tmpl, 8 * 1000 * 1000);
+    sceHttpSetSendTimeOut(tmpl, 10 * 1000 * 1000);
+    sceHttpSetRecvTimeOut(tmpl, 10 * 1000 * 1000);
+    sceHttpSetResolveTimeOut(tmpl, 5 * 1000 * 1000);
+    int conn = sceHttpCreateConnectionWithURL(tmpl, url, 0);
+    if (conn < 0) {
+        g_cloud_last_err = conn;
+        boot_log("cloud connection failed 0x%08x (%s)", conn, path);
+        sceHttpDeleteTemplate(tmpl);
+        return -1;
+    }
+    int blen = body ? (int)strlen(body) : 0;
+    int req = sceHttpCreateRequestWithURL(conn,
+        !strcmp(method, "GET") ? SCE_HTTP_METHOD_GET : SCE_HTTP_METHOD_POST,
+        url, blen);
+    if (req < 0) {
+        g_cloud_last_err = req;
+        boot_log("cloud request create failed 0x%08x (%s)", req, path);
+        sceHttpDeleteConnection(conn);
+        sceHttpDeleteTemplate(tmpl);
+        return -1;
+    }
+    sceHttpAddRequestHeader(req, "Govee-API-Key", g_govee_key,
+                            SCE_HTTP_HEADER_OVERWRITE);
+    sceHttpAddRequestHeader(req, "Content-Type", "application/json",
+                            SCE_HTTP_HEADER_OVERWRITE);
+    sceHttpAddRequestHeader(req, "Accept", "application/json",
+                            SCE_HTTP_HEADER_OVERWRITE);
+    int r = sceHttpSendRequest(req, body, blen);
+    if (r < 0) {
+        int ssl_err = 0; unsigned int ssl_detail = 0;
+        sceHttpsGetSslError(req, &ssl_err, &ssl_detail);
+        g_cloud_last_err = r;
+        boot_log("cloud %s %s send failed 0x%08x ssl_err=0x%08x detail=0x%x",
+                 method, path, r, ssl_err, ssl_detail);
+        sceHttpDeleteRequest(req);
+        sceHttpDeleteConnection(conn);
+        sceHttpDeleteTemplate(tmpl);
+        return -1;
+    }
+    int status = 0;
+    sceHttpGetStatusCode(req, &status);
+    if (status_out) *status_out = status;
+    int total = 0;
+    if (buf && cap > 1) {
+        while (total < cap - 1) {
+            int n = sceHttpReadData(req, buf + total, cap - 1 - total);
+            if (n < 0) {
+                boot_log("cloud %s %s read failed 0x%08x after %d bytes",
+                         method, path, n, total);
+                break;
+            }
+            if (n == 0) break;
+            total += n;
+        }
+        buf[total] = 0;
+    }
+    boot_log("cloud %s %s -> HTTP %d, %d bytes", method, path, status, total);
+    sceHttpDeleteRequest(req);
+    sceHttpDeleteConnection(conn);
+    sceHttpDeleteTemplate(tmpl);
+    return total;
+}
+static void json_esc(const char *in, char *out, int cap) {
+    int o = 0;
+    for (const char *p = in ? in : ""; *p && o < cap - 3; p++) {
+        if (*p == '"' || *p == '\\') out[o++] = '\\';
+        if ((unsigned char)*p < 0x20) continue;
+        out[o++] = *p;
+    }
+    out[o] = 0;
+}
+/* POST /device/control with a capability body; 0 ok, -1 fail.
+   Spaced >=1100ms apart like Android (Govee rate-limits per device). */
+static int govee_cloud_control_body(const char *body) {
+    long long wait = 1100 - (now_ms() - g_cloud_last_cmd_ms);
+    if (g_cloud_last_cmd_ms && wait > 0)
+        sceKernelDelayThread((unsigned int)wait * 1000);
+    g_cloud_last_cmd_ms = now_ms();
+    static char resp[4096];
+    int st = 0;
+    int n = govee_cloud_request("POST", "/router/api/v1/device/control",
+                                body, resp, sizeof(resp), &st);
+    if (n < 0) return -1;
+    if (st == 429) {
+        boot_log("cloud control rate limited (429)");
+        set_status("Govee cloud rate limit - wait a moment");
+        return -1;
+    }
+    if (st >= 400) {
+        boot_log("cloud control HTTP %d", st);
+        return -1;
+    }
+    /* Govee wraps errors in HTTP 200 with a non-200 "code" in the
+       body; counting that as success made the API look dead. */
+    int code = 0;
+    if (json_num(resp, "code", &code) && code != 200) {
+        boot_log("cloud control rejected code=%d resp=%.120s", code, resp);
+        g_cloud_last_err = code;
+        return -1;
+    }
+    return 0;
+}
+static void govee_req_id(char *out, int cap) {
+    snprintf(out, cap, "cc-%lld", now_ms());
+}
+/* Cloud power/brightness/color for a Govee device (LAN fallback /
+   no-IP path). sku = extra, cloud device id = token. */
+static int govee_cloud_match(int idx); /* fwd */
+static int govee_cloud_simple(int idx, int op) {
+    Device *d = &g_devs[idx];
+    if (!g_govee_key[0]) return -1;
+    if (govee_cloud_match(idx) < 0) return -1;
+    if (!d->extra[0] || !d->token[0]) return -1;
+    char sku[80], dev[200], req[32], body[640];
+    json_esc(d->extra, sku, sizeof(sku));
+    json_esc(d->token, dev, sizeof(dev));
+    govee_req_id(req, sizeof(req));
+    const char *type, *inst;
+    long value;
+    if (op == 0) {
+        type = "devices.capabilities.on_off"; inst = "powerSwitch";
+        value = d->assumed_on ? 1 : 0;
+    } else if (op == 1) {
+        type = "devices.capabilities.range"; inst = "brightness";
+        value = clampi(d->brightness, 1, 100);
+    } else {
+        type = "devices.capabilities.color_setting"; inst = "colorRgb";
+        value = ((long)clampi(d->r, 0, 255) << 16) |
+                ((long)clampi(d->g, 0, 255) << 8) | clampi(d->b, 0, 255);
+    }
+    snprintf(body, sizeof(body),
+        "{\"requestId\":\"%s\",\"payload\":{\"sku\":\"%s\",\"device\":\"%s\","
+        "\"capability\":{\"type\":\"%s\",\"instance\":\"%s\",\"value\":%ld}}}",
+        req, sku, dev, type, inst, value);
+    return govee_cloud_control_body(body);
+}
+/* Match this light on the Govee account (Android logic): exact
+   device id, else sku+name, else unique sku. Stores cloud id into
+   token (and sku into extra if blank). 0 ok. */
+static int govee_cloud_match(int idx) {
+    Device *d = &g_devs[idx];
+    if (!g_govee_key[0]) return -1;
+    if (d->extra[0] && d->token[0]) return 0; /* already matched */
+    static char resp[65536];
+    int st = 0;
+    int n = govee_cloud_request("GET", "/router/api/v1/user/devices",
+                                NULL, resp, sizeof(resp), &st);
+    if (n < 0 || st >= 400) {
+        boot_log("cloud match: devices fetch failed st=%d err=0x%08x",
+                 st, g_cloud_last_err);
+        return -1;
+    }
+    /* Split device objects by "sku" occurrences (Android parser). */
+    char best_dev[160] = "", best_sku[64] = "";
+    int sku_matches = 0, exact = 0;
+    const char *p = resp;
+    while ((p = strstr(p, "\"sku\"")) != NULL) {
+        const char *next = strstr(p + 5, "\"sku\"");
+        int chunk_len = next ? (int)(next - p) : (int)strlen(p);
+        static char chunk[8192];
+        if (chunk_len > (int)sizeof(chunk) - 1) chunk_len = sizeof(chunk) - 1;
+        memcpy(chunk, p, chunk_len); chunk[chunk_len] = 0;
+        char sku[64], dev[160], name[96];
+        sku[0] = dev[0] = name[0] = 0;
+        json_str(chunk, "sku", sku, sizeof(sku));
+        json_str(chunk, "device", dev, sizeof(dev));
+        json_str(chunk, "deviceName", name, sizeof(name));
+        p += 5;
+        if (!dev[0]) continue;
+        if (d->extra[0] && !strcmp(sku, d->extra)) sku_matches++;
+        int is_exact = (d->token[0] && !strcasecmp(dev, d->token)) ||
+                       (d->extra[0] && !strcmp(sku, d->extra) &&
+                        name[0] && !strcmp(name, d->name));
+        if (is_exact) {
+            copy_str(best_dev, sizeof(best_dev), dev);
+            copy_str(best_sku, sizeof(best_sku), sku);
+            exact = 1;
+        } else if (!exact && d->extra[0] && !strcmp(sku, d->extra) &&
+                   sku_matches == 1) {
+            copy_str(best_dev, sizeof(best_dev), dev);
+            copy_str(best_sku, sizeof(best_sku), sku);
+        }
+    }
+    if (!best_dev[0]) {
+        boot_log("cloud match: no match sku='%s' name='%s' sku_matches=%d",
+                 d->extra, d->name, sku_matches);
+        return -1;
+    }
+    copy_str(d->token, sizeof(d->token), best_dev);
+    if (!d->extra[0]) copy_str(d->extra, sizeof(d->extra), best_sku);
+    save_config();
+    boot_log("cloud match ok sku=%s exact=%d", d->extra, exact);
+    return 0;
+}
+/* Settings -> Test Govee key: GET user/devices, count + report. */
+static void govee_test_key(void) {
+    if (!g_govee_key[0]) {
+        set_status("No Govee API key saved - tap the key row first");
+        return;
+    }
+    set_status("Testing Govee key...");
+    static char resp[65536];
+    int st = 0;
+    int n = govee_cloud_request("GET", "/router/api/v1/user/devices",
+                                NULL, resp, sizeof(resp), &st);
+    if (n < 0) {
+        set_status("Govee cloud unreachable err 0x%08x (see boot.log)",
+                   g_cloud_last_err);
+        return;
+    }
+    if (st == 401 || st == 403) {
+        set_status("Govee rejected the key (HTTP %d) - check it", st);
+        return;
+    }
+    if (st >= 400) {
+        set_status("Govee cloud error HTTP %d", st);
+        return;
+    }
+    int count = 0;
+    const char *p = resp;
+    while ((p = strstr(p, "\"deviceName\"")) != NULL) { count++; p += 12; }
+    boot_log("cloud key test ok devices=%d", count);
+    set_status("Govee key works - %d device%s on account",
+               count, count == 1 ? "" : "s");
+}
+/* ---------------- GitHub release update check (v01.18) ----------------
+ * Settings > Check for updates, plus one auto-check ~40s after
+ * launch when the Settings toggle is on (default). All network
+ * work runs on a worker thread (sceKernelCreateThread) over the
+ * same sceHttp/SceHttps stack as Govee cloud, so the UI, theme
+ * pump, power probe and ADB never block on it. The worker only
+ * writes the g_upd_* result fields and flips g_upd_result_ready;
+ * the main loop polls that flag (update_pump) and does all UI,
+ * toasts and config saves itself.
+ *
+ * Endpoint: GET https://api.github.com/repos/<CC_GITHUB_REPO>/
+ * releases/latest with a User-Agent header (GitHub rejects
+ * requests without one). Tag compare is numeric per dotted
+ * component, leading "v" stripped: v01.19 and v1.19 are both
+ * newer than 01.18, v1.9 is not.
+ *
+ * Install step is manual on purpose: a .vpk is a zip of an app
+ * folder, not a signed .pkg. scePromoterUtilityPromoteImport
+ * promotes an already-extracted app directory (that is how
+ * VitaShell installs after unzipping); there is no safe,
+ * documented API to replace the currently running app in place,
+ * and hand-extracting over ux0:app/CCMD00001 while running risks
+ * a corrupt install. So we download to
+ * ux0:data/couchcommander/update.vpk and tell the user to open
+ * VitaShell and install it from there. Config/devices live in
+ * ux0:data/couchcommander and survive the reinstall.
+ *
+ * Failure policy: auto-check is silent on offline/error/404
+ * (404 until the repo + first release exist); manual check
+ * toasts the HTTP status or sceHttp error code. Every check and
+ * download is logged to boot.log (asset name/size only, never
+ * the signed download URL, never any key/token). */
+static int g_ime_active; /* tentative; defined with IME below */
+static int g_focus;      /* tentative; defined with UI state below */
+enum UpdResult {
+    UPD_RES_NONE = 0, UPD_RES_UPTODATE, UPD_RES_NEWER, UPD_RES_ERROR,
+    UPD_RES_DOWNLOADED, UPD_RES_DL_ERROR
+};
+enum UpdDialogMode {
+    UPD_DLG_OPTIONS = 0, UPD_DLG_URL, UPD_DLG_PROGRESS, UPD_DLG_DONE
+};
+static volatile int g_upd_busy = 0; /* 0 idle, 1 checking, 2 downloading */
+static volatile int g_upd_result_ready = 0;
+static volatile int g_upd_dl_percent = -1; /* -1 = total unknown */
+static volatile int g_upd_dl_kb_done = 0, g_upd_dl_kb_total = 0;
+static int g_upd_manual = 0;        /* current/last check was manual */
+static int g_upd_result = UPD_RES_NONE;
+static int g_upd_http_status = 0;
+static int g_upd_err = 0;           /* sceHttp error when no HTTP status */
+static char g_upd_new_version[32] = "";
+static char g_upd_notes[1024] = "";
+static char g_upd_release_url[256] = "";
+static char g_upd_asset_url[640] = "";
+static char g_upd_asset_name[128] = "";
+static int g_upd_asset_size = 0;
+static int g_upd_dialog_open = 0;
+static int g_upd_dialog_mode = UPD_DLG_OPTIONS;
+static int g_upd_saved_focus = 0;
+static long long g_launch_ms = 0;   /* set in main before the loop */
+static int g_upd_auto_done = 0;     /* auto-check fired (or manual did) */
+
+/* Parse a JSON string value; q points at its opening quote.
+   Unescapes \" \\ \/ \n \r \t \b \f and \uXXXX (non-ASCII becomes
+   '?': the PGF font has no emoji/CJK glyphs for release notes).
+   Raw UTF-8 sequences collapse to a single '?'. Truncates to cap. */
+static int json_parse_string_at(const char *q, char *out, int cap) {
+    if (!q || *q != '"' || cap < 2) return 0;
+    q++;
+    int o = 0;
+    while (*q && *q != '"') {
+        unsigned int cp;
+        if (*q == '\\' && q[1]) {
+            q++;
+            switch (*q) {
+            case 'n': cp = '\n'; q++; break;
+            case 'r': cp = '\r'; q++; break;
+            case 't': cp = ' '; q++; break;
+            case 'b': case 'f': cp = ' '; q++; break;
+            case 'u': {
+                unsigned int v = 0; int ok = 1;
+                for (int i = 1; i <= 4; i++) {
+                    char c = q[i]; v <<= 4;
+                    if (c >= '0' && c <= '9') v += c - '0';
+                    else if (c >= 'a' && c <= 'f') v += c - 'a' + 10;
+                    else if (c >= 'A' && c <= 'F') v += c - 'A' + 10;
+                    else { ok = 0; break; }
+                }
+                if (ok) {
+                    cp = v; q += 5;
+                    /* swallow a following low surrogate so an
+                       emoji becomes one '?', not two */
+                    if (v >= 0xD800 && v <= 0xDBFF &&
+                        q[0] == '\\' && q[1] == 'u') q += 6;
+                } else { cp = 'u'; q++; }
+                break;
+            }
+            default: cp = (unsigned char)*q; q++; break;
+            }
+        } else if ((unsigned char)*q >= 0x80) {
+            cp = '?';
+            while ((unsigned char)*q >= 0x80) q++;
+        } else {
+            cp = (unsigned char)*q++;
+        }
+        if (cp == '\r') continue;
+        if (cp != '\n' && cp < 0x20) cp = ' ';
+        if (cp >= 0x7F) cp = '?';
+        if (o < cap - 1) out[o++] = (char)cp;
+    }
+    out[o] = 0;
+    return 1;
+}
+/* Find "key" : "value" in json; returns pointer to opening quote. */
+static const char *json_value_quote(const char *json, const char *key) {
+    if (!json) return NULL;
+    char pat[64]; snprintf(pat, sizeof(pat), "\"%s\"", key);
+    const char *p = strstr(json, pat);
+    if (!p) return NULL;
+    p = strchr(p + strlen(pat), ':');
+    if (!p) return NULL;
+    p++;
+    while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') p++;
+    return *p == '"' ? p : NULL;
+}
+static int json_str_unescape(const char *json, const char *key,
+                             char *out, int cap) {
+    const char *q = json_value_quote(json, key);
+    if (!q) { if (cap > 0) out[0] = 0; return 0; }
+    return json_parse_string_at(q, out, cap);
+}
+/* Numeric dotted-version compare: tag "v01.19"/"1.19"/"v2" vs the
+   running CC_VERSION_MAJOR.MINOR. Returns 1 if tag is newer. */
+static int version_tag_is_newer(const char *tag) {
+    int cur[4] = { CC_VERSION_MAJOR, CC_VERSION_MINOR, 0, 0 };
+    int got[4] = { 0, 0, 0, 0 };
+    const char *p = tag ? tag : "";
+    while (*p == ' ' || *p == 'v' || *p == 'V') p++;
+    int n = 0;
+    while (*p && n < 4) {
+        if (!isdigit((unsigned char)*p)) break;
+        got[n++] = atoi(p);
+        while (isdigit((unsigned char)*p)) p++;
+        if (*p == '.') p++; else break;
+    }
+    if (n == 0) return 0;
+    for (int i = 0; i < 4; i++) {
+        if (got[i] != cur[i]) return got[i] > cur[i];
+    }
+    return 0;
+}
+/* Find the first .vpk asset in a release JSON: fills url/name/size.
+   Asset objects carry name/size before browser_download_url, so
+   those are searched backwards from the URL key (bounded). */
+static int find_vpk_asset(const char *json, char *url, int url_cap,
+                          char *name, int name_cap, int *size_out) {
+    const char *p = json;
+    *size_out = 0;
+    while ((p = strstr(p, "\"browser_download_url\"")) != NULL) {
+        const char *colon = strchr(p, ':');
+        const char *q = colon ? strchr(colon, '"') : NULL;
+        char cand[640];
+        if (q && json_parse_string_at(q, cand, sizeof(cand))) {
+            int len = strlen(cand);
+            if (len > 4 && !strcasecmp(cand + len - 4, ".vpk")) {
+                copy_str(url, url_cap, cand);
+                name[0] = 0;
+                const char *floor = p - json > 4096 ? p - 4096 : json;
+                const char *best = NULL, *s = floor;
+                while ((s = strstr(s, "\"name\"")) != NULL && s < p) {
+                    best = s; s += 6;
+                }
+                if (best) {
+                    const char *c2 = strchr(best, ':');
+                    const char *q2 = c2 ? strchr(c2, '"') : NULL;
+                    if (q2 && q2 < p)
+                        json_parse_string_at(q2, name, name_cap);
+                }
+                const char *bs = NULL; s = floor;
+                while ((s = strstr(s, "\"size\"")) != NULL && s < p) {
+                    bs = s; s += 6;
+                }
+                if (bs) {
+                    const char *c3 = strchr(bs, ':');
+                    if (c3 && c3 < p) *size_out = atoi(c3 + 1);
+                }
+                if (!name[0]) copy_str(name, name_cap, "CouchCommander-Vita.vpk");
+                return 1;
+            }
+        }
+        p += 22;
+    }
+    return 0;
+}
+static void https_close_ids(int tmpl, int conn, int req) {
+    if (req >= 0) sceHttpDeleteRequest(req);
+    if (conn >= 0) sceHttpDeleteConnection(conn);
+    if (tmpl >= 0) sceHttpDeleteTemplate(tmpl);
+}
+/* One HTTPS GET, sent and status read, body not yet read.
+   Returns 0 with tmpl/conn/req/status filled, or -1 with err set
+   to the sceHttp error. Caller reads via sceHttpReadData(req..)
+   and closes with https_close_ids. */
+static int https_get_open(const char *url, const char *accept,
+                          int recv_timeout_s,
+                          int *tmpl_out, int *conn_out, int *req_out,
+                          int *status_out, int *err_out) {
+    *tmpl_out = *conn_out = *req_out = -1;
+    *status_out = 0; *err_out = 0;
+    if (govee_cloud_init() < 0) { *err_out = g_cloud_last_err; return -1; }
+    int tmpl = sceHttpCreateTemplate(CC_USER_AGENT, SCE_HTTP_VERSION_1_1, 0);
+    if (tmpl < 0) { *err_out = tmpl; return -1; }
+    sceHttpSetConnectTimeOut(tmpl, 10 * 1000 * 1000);
+    sceHttpSetSendTimeOut(tmpl, 10 * 1000 * 1000);
+    sceHttpSetRecvTimeOut(tmpl, recv_timeout_s * 1000 * 1000);
+    sceHttpSetResolveTimeOut(tmpl, 8 * 1000 * 1000);
+    /* GitHub asset downloads 302 to a signed storage URL. */
+    sceHttpSetAutoRedirect(tmpl, SCE_HTTP_ENABLE);
+    sceHttpSetResponseHeaderMaxSize(tmpl, 16384);
+    int conn = sceHttpCreateConnectionWithURL(tmpl, url, 0);
+    if (conn < 0) { *err_out = conn; https_close_ids(tmpl, -1, -1); return -1; }
+    int req = sceHttpCreateRequestWithURL(conn, SCE_HTTP_METHOD_GET, url, 0);
+    if (req < 0) { *err_out = req; https_close_ids(tmpl, conn, -1); return -1; }
+    sceHttpAddRequestHeader(req, "User-Agent", CC_USER_AGENT,
+                            SCE_HTTP_HEADER_OVERWRITE);
+    if (accept)
+        sceHttpAddRequestHeader(req, "Accept", accept,
+                                SCE_HTTP_HEADER_OVERWRITE);
+    if (accept && strstr(accept, "github"))
+        sceHttpAddRequestHeader(req, "X-GitHub-Api-Version", "2022-11-28",
+                                SCE_HTTP_HEADER_OVERWRITE);
+    int r = sceHttpSendRequest(req, NULL, 0);
+    if (r < 0) {
+        int ssl_err = 0; unsigned int ssl_detail = 0;
+        sceHttpsGetSslError(req, &ssl_err, &ssl_detail);
+        boot_log("update https send failed 0x%08x ssl_err=0x%08x detail=0x%x",
+                 r, ssl_err, ssl_detail);
+        *err_out = r;
+        https_close_ids(tmpl, conn, req);
+        return -1;
+    }
+    sceHttpGetStatusCode(req, status_out);
+    *tmpl_out = tmpl; *conn_out = conn; *req_out = req;
+    return 0;
+}
+/* https_get_open + manual redirect following as a belt-and-braces
+   fallback if auto-redirect did not engage (absolute Location
+   URLs only, max 5 hops). The signed URL is never logged. */
+static int https_get_open_follow(const char *url, const char *accept,
+                                 int recv_timeout_s,
+                                 int *tmpl_out, int *conn_out, int *req_out,
+                                 int *status_out, int *err_out) {
+    /* Signed storage redirect URLs are long; give them room. */
+    static char cur[2048];
+    copy_str(cur, sizeof(cur), url);
+    for (int hop = 0; hop <= 5; hop++) {
+        int r = https_get_open(cur, accept, recv_timeout_s,
+                               tmpl_out, conn_out, req_out,
+                               status_out, err_out);
+        if (r < 0) return -1;
+        int st = *status_out;
+        if (st != 301 && st != 302 && st != 303 && st != 307 && st != 308)
+            return 0;
+        char *header = NULL; unsigned int hsize = 0;
+        const char *loc = NULL; unsigned int llen = 0;
+        if (sceHttpGetAllResponseHeaders(*req_out, &header, &hsize) < 0 ||
+            !header ||
+            sceHttpParseResponseHeader(header, hsize, "Location",
+                                       &loc, &llen) < 0 || !loc ||
+            llen == 0 || llen >= sizeof(cur)) {
+            boot_log("update https redirect HTTP %d without usable Location", st);
+            return 0; /* caller reports the 3xx status */
+        }
+        char next[2048];
+        snprintf(next, sizeof(next), "%.*s", (int)llen, loc);
+        /* header buffer intentionally not freed: ownership is
+           undocumented in VitaSDK and this runs at most a few
+           times per launch; leaking a few KB beats a bad free. */
+        if (strncmp(next, "https://", 8) && strncmp(next, "http://", 7)) {
+            boot_log("update https redirect to non-absolute URL, stopping");
+            return 0;
+        }
+        boot_log("update https following redirect HTTP %d (hop %d)", st, hop + 1);
+        https_close_ids(*tmpl_out, *conn_out, *req_out);
+        copy_str(cur, sizeof(cur), next);
+    }
+    boot_log("update https too many redirects");
+    *err_out = -1;
+    return -1;
+}
+static void update_finish(int result) {
+    g_upd_result = result;
+    __sync_synchronize();
+    g_upd_result_ready = 1; /* main loop clears this + g_upd_busy */
+}
+static int update_check_worker(SceSize args, void *argp) {
+    (void)args; (void)argp;
+    char url[256];
+    snprintf(url, sizeof(url),
+             "https://api.github.com/repos/%s/releases/latest",
+             CC_GITHUB_REPO);
+    boot_log("update check start manual=%d current=v%s url=%s",
+             g_upd_manual, CC_VERSION_STR, url);
+    static char resp[262144];
+    int tmpl, conn, req, status = 0, err = 0;
+    if (https_get_open_follow(url, "application/vnd.github+json", 15,
+                              &tmpl, &conn, &req, &status, &err) < 0) {
+        g_upd_http_status = 0; g_upd_err = err;
+        boot_log("update check failed err=0x%08x (offline or TLS?)", err);
+        update_finish(UPD_RES_ERROR);
+        return sceKernelExitDeleteThread(0);
+    }
+    int total = 0, read_err = 0;
+    while (total < (int)sizeof(resp) - 1) {
+        int n = sceHttpReadData(req, resp + total,
+                                sizeof(resp) - 1 - total);
+        if (n < 0) { read_err = n; break; }
+        if (n == 0) break;
+        total += n;
+    }
+    resp[total] = 0;
+    https_close_ids(tmpl, conn, req);
+    g_upd_http_status = status;
+    boot_log("update check HTTP %d, %d bytes%s", status, total,
+             read_err ? " (read error)" : "");
+    if (status != 200) {
+        g_upd_err = read_err;
+        if (status == 404)
+            boot_log("update check 404: repo/release not published yet (%s)",
+                     CC_GITHUB_REPO);
+        update_finish(UPD_RES_ERROR);
+        return sceKernelExitDeleteThread(0);
+    }
+    char tag[64] = "";
+    if (!json_str_unescape(resp, "tag_name", tag, sizeof(tag)) || !tag[0]) {
+        g_upd_err = read_err;
+        boot_log("update check: no tag_name in response");
+        update_finish(UPD_RES_ERROR);
+        return sceKernelExitDeleteThread(0);
+    }
+    const char *ver = tag;
+    while (*ver == ' ' || *ver == 'v' || *ver == 'V') ver++;
+    copy_str(g_upd_new_version, sizeof(g_upd_new_version), ver);
+    if (!json_str_unescape(resp, "html_url", g_upd_release_url,
+                           sizeof(g_upd_release_url)) ||
+        !g_upd_release_url[0])
+        snprintf(g_upd_release_url, sizeof(g_upd_release_url),
+                 "https://github.com/%s/releases", CC_GITHUB_REPO);
+    if (!version_tag_is_newer(tag)) {
+        boot_log("update check up to date: latest=%s current=v%s",
+                 tag, CC_VERSION_STR);
+        update_finish(UPD_RES_UPTODATE);
+        return sceKernelExitDeleteThread(0);
+    }
+    if (!json_str_unescape(resp, "body", g_upd_notes,
+                           sizeof(g_upd_notes)) || !g_upd_notes[0])
+        copy_str(g_upd_notes, sizeof(g_upd_notes), "(no release notes)");
+    g_upd_asset_url[0] = 0; g_upd_asset_name[0] = 0; g_upd_asset_size = 0;
+    int have_asset = find_vpk_asset(resp, g_upd_asset_url,
+                                    sizeof(g_upd_asset_url),
+                                    g_upd_asset_name,
+                                    sizeof(g_upd_asset_name),
+                                    &g_upd_asset_size);
+    boot_log("update available: %s (current v%s) vpk_asset=%s size=%d",
+             tag, CC_VERSION_STR,
+             have_asset ? g_upd_asset_name : "(none)", g_upd_asset_size);
+    update_finish(UPD_RES_NEWER);
+    return sceKernelExitDeleteThread(0);
+}
+static int update_download_worker(SceSize args, void *argp) {
+    (void)args; (void)argp;
+    boot_log("update download start asset=%s size=%d -> %s",
+             g_upd_asset_name, g_upd_asset_size, UPDATE_VPK_PATH);
+    int tmpl, conn, req, status = 0, err = 0;
+    if (https_get_open_follow(g_upd_asset_url, "application/octet-stream",
+                              30, &tmpl, &conn, &req, &status, &err) < 0) {
+        g_upd_http_status = 0; g_upd_err = err;
+        boot_log("update download failed err=0x%08x", err);
+        update_finish(UPD_RES_DL_ERROR);
+        return sceKernelExitDeleteThread(0);
+    }
+    g_upd_http_status = status;
+    if (status != 200) {
+        boot_log("update download HTTP %d", status);
+        https_close_ids(tmpl, conn, req);
+        update_finish(UPD_RES_DL_ERROR);
+        return sceKernelExitDeleteThread(0);
+    }
+    unsigned long long clen = 0;
+    if (sceHttpGetResponseContentLength(req, &clen) < 0) clen = 0;
+    long long expect = clen ? (long long)clen : g_upd_asset_size;
+    g_upd_dl_kb_total = (int)(expect / 1024);
+    sceIoMkdir("ux0:data", 0777);
+    sceIoMkdir(DATA_DIR, 0777);
+    sceIoRemove(UPDATE_PART_PATH);
+    SceUID fd = sceIoOpen(UPDATE_PART_PATH,
+                          SCE_O_WRONLY | SCE_O_CREAT | SCE_O_TRUNC, 0666);
+    if (fd < 0) {
+        g_upd_err = fd;
+        boot_log("update download cannot open %s err=0x%08x",
+                 UPDATE_PART_PATH, fd);
+        https_close_ids(tmpl, conn, req);
+        update_finish(UPD_RES_DL_ERROR);
+        return sceKernelExitDeleteThread(0);
+    }
+    static unsigned char chunk[32768];
+    long long done = 0;
+    int fail_err = 0;
+    for (;;) {
+        int n = sceHttpReadData(req, chunk, sizeof(chunk));
+        if (n < 0) { fail_err = n; break; }
+        if (n == 0) break;
+        int w = sceIoWrite(fd, chunk, n);
+        if (w != n) { fail_err = w < 0 ? w : -1; break; }
+        done += n;
+        g_upd_dl_kb_done = (int)(done / 1024);
+        g_upd_dl_percent = expect > 0
+            ? clampi((int)(done * 100 / expect), 0, 100) : -1;
+    }
+    sceIoClose(fd);
+    https_close_ids(tmpl, conn, req);
+    if (!fail_err && expect > 0 && done != expect) fail_err = -2;
+    if (!fail_err) { /* VPK is a zip: verify magic before offering it */
+        unsigned char magic[4] = { 0, 0, 0, 0 };
+        SceUID vf = sceIoOpen(UPDATE_PART_PATH, SCE_O_RDONLY, 0);
+        if (vf < 0 || sceIoRead(vf, magic, 4) != 4 ||
+            magic[0] != 'P' || magic[1] != 'K' ||
+            magic[2] != 3 || magic[3] != 4)
+            fail_err = -3;
+        if (vf >= 0) sceIoClose(vf);
+    }
+    if (fail_err) {
+        g_upd_err = fail_err;
+        sceIoRemove(UPDATE_PART_PATH);
+        boot_log("update download failed err=%d after %lld bytes "
+                 "(expected %lld), partial deleted",
+                 fail_err, done, expect);
+        update_finish(UPD_RES_DL_ERROR);
+        return sceKernelExitDeleteThread(0);
+    }
+    sceIoRemove(UPDATE_VPK_PATH);
+    int rr = sceIoRename(UPDATE_PART_PATH, UPDATE_VPK_PATH);
+    if (rr < 0) {
+        g_upd_err = rr;
+        boot_log("update download rename to %s failed 0x%08x",
+                 UPDATE_VPK_PATH, rr);
+        update_finish(UPD_RES_DL_ERROR);
+        return sceKernelExitDeleteThread(0);
+    }
+    g_upd_dl_percent = 100;
+    boot_log("update download complete: %lld bytes at %s "
+             "(install via VitaShell)", done, UPDATE_VPK_PATH);
+    update_finish(UPD_RES_DOWNLOADED);
+    return sceKernelExitDeleteThread(0);
+}
+static int update_start_thread(int downloading) {
+    if (g_upd_busy || g_upd_result_ready) return -1;
+    g_upd_busy = downloading ? 2 : 1;
+    g_upd_result = UPD_RES_NONE;
+    g_upd_http_status = 0; g_upd_err = 0;
+    g_upd_dl_percent = -1; g_upd_dl_kb_done = 0; g_upd_dl_kb_total = 0;
+    SceUID thid = sceKernelCreateThread(
+        "cc-update",
+        downloading ? update_download_worker : update_check_worker,
+        0x10000140, /* below main thread priority: UI stays smooth */
+        256 * 1024, 0, SCE_KERNEL_CPU_MASK_USER_ALL, NULL);
+    if (thid < 0) {
+        boot_log("update thread create failed 0x%08x", thid);
+        g_upd_busy = 0; g_upd_err = thid;
+        return -1;
+    }
+    int r = sceKernelStartThread(thid, 0, NULL);
+    if (r < 0) {
+        boot_log("update thread start failed 0x%08x", r);
+        sceKernelDeleteThread(thid);
+        g_upd_busy = 0; g_upd_err = r;
+        return -1;
+    }
+    return 0;
+}
+static void update_check_start(int manual) {
+    if (g_upd_busy || g_upd_result_ready) {
+        if (manual)
+            set_status(g_upd_busy == 2 ? "Update download in progress..." :
+                                         "Already checking for updates...");
+        return;
+    }
+    g_upd_manual = manual;
+    g_upd_auto_done = 1; /* a manual check satisfies the auto slot */
+    if (update_start_thread(0) < 0) {
+        if (manual)
+            set_status("Update check could not start err 0x%08x", g_upd_err);
+        return;
+    }
+    if (manual) set_status("Checking for updates...");
+}
+static void update_dialog_open(int mode) {
+    if (!g_upd_dialog_open) g_upd_saved_focus = g_focus;
+    g_upd_dialog_open = 1;
+    g_upd_dialog_mode = mode;
+    g_focus = mode == UPD_DLG_OPTIONS ? 900 : 902;
+}
+static void update_dialog_close(void) {
+    g_upd_dialog_open = 0;
+    g_focus = g_upd_saved_focus;
+}
+static void update_download_start(void) {
+    if (!g_upd_asset_url[0]) {
+        set_status("This release has no .vpk asset - use View URL");
+        boot_log("update download requested but release has no .vpk asset");
+        return;
+    }
+    if (update_start_thread(1) < 0) {
+        set_status("Download could not start err 0x%08x", g_upd_err);
+        return;
+    }
+    update_dialog_open(UPD_DLG_PROGRESS);
+}
+/* Main-loop poll: consume worker results, fire the delayed
+   auto-check. Never blocks; safe to call every frame. */
+static void update_pump(void) {
+    if (g_upd_result_ready && !g_ime_active) {
+        __sync_synchronize();
+        int result = g_upd_result;
+        g_upd_result_ready = 0;
+        g_upd_busy = 0;
+        if (result == UPD_RES_UPTODATE || result == UPD_RES_NEWER ||
+            result == UPD_RES_ERROR) {
+            long long now = (long long)time(NULL);
+            if (now > 0) g_last_update_check = now;
+            save_config();
+        }
+        switch (result) {
+        case UPD_RES_NEWER:
+            update_dialog_open(UPD_DLG_OPTIONS);
+            break;
+        case UPD_RES_UPTODATE:
+            if (g_upd_manual)
+                set_status("You're up to date (v%s)", CC_VERSION_STR);
+            break;
+        case UPD_RES_ERROR:
+            if (g_upd_manual) {
+                if (g_upd_http_status == 404)
+                    set_status("Update check failed: no release found "
+                               "(HTTP 404)");
+                else if (g_upd_http_status)
+                    set_status("Update check failed (HTTP %d)",
+                               g_upd_http_status);
+                else
+                    set_status("Update check failed err 0x%08x - "
+                               "offline? (see boot.log)", g_upd_err);
+            } /* auto-check errors stay silent */
+            break;
+        case UPD_RES_DOWNLOADED:
+            if (g_upd_dialog_open) update_dialog_open(UPD_DLG_DONE);
+            else set_status("Update downloaded - install %s in VitaShell",
+                            UPDATE_VPK_PATH);
+            break;
+        case UPD_RES_DL_ERROR:
+            if (g_upd_dialog_open)
+                update_dialog_open(UPD_DLG_OPTIONS);
+            if (g_upd_http_status && g_upd_http_status != 200)
+                set_status("Download failed (HTTP %d) - try again",
+                           g_upd_http_status);
+            else
+                set_status("Download failed err %d - try again "
+                           "(see boot.log)", g_upd_err);
+            break;
+        default: break;
+        }
+    }
+    if (g_auto_update && !g_upd_auto_done && g_launch_ms &&
+        !g_upd_busy && !g_upd_result_ready && !g_ime_active &&
+        !g_upd_dialog_open &&
+        now_ms() - g_launch_ms >= UPDATE_AUTO_DELAY_MS) {
+        boot_log("update auto-check firing (%ds after launch)",
+                 UPDATE_AUTO_DELAY_MS / 1000);
+        update_check_start(0);
+    }
+}
+/* "never" or local "YYYY-MM-DD HH:MM" for the Settings row. */
+static void update_last_checked_str(char *out, int cap) {
+    if (g_last_update_check <= 0) {
+        copy_str(out, cap, "never");
+        return;
+    }
+    time_t t = (time_t)g_last_update_check;
+    struct tm *tmv = localtime(&t);
+    if (!tmv || !strftime(out, cap, "%Y-%m-%d %H:%M", tmv))
+        copy_str(out, cap, "unknown");
+}
+
+/* ---- cloud scenes (dynamic lightScene + DIY diyScene) ---- */
+#define MAX_CLOUD_SCENES 64
+typedef struct {
+    char name[64];
+    char instance[16];   /* lightScene | diyScene */
+    char value[96];      /* {"id":..,"paramId":..} or plain id */
+} CloudScene;
+static CloudScene g_scenes[MAX_CLOUD_SCENES];
+static int g_nscenes = 0;
+static char g_scenes_note[160] = "";
+static int g_scenes_dev = -1;
+/* Parse one scenes response (Android parseCloudScenes, tolerant):
+   "name":"X" ... "value":{...}|123 within ~220 chars. */
+static void parse_cloud_scenes(const char *json, const char *instance) {
+    const char *p = json;
+    while (p && *p && g_nscenes < MAX_CLOUD_SCENES) {
+        const char *np = strstr(p, "\"name\"");
+        const char *sp = strstr(p, "\"sceneName\"");
+        const char *hit = NULL;
+        if (np && sp) hit = np < sp ? np : sp;
+        else hit = np ? np : sp;
+        if (!hit) break;
+        char name[64];
+        /* json_str needs the key at the hit; try both spellings */
+        if (!json_str(hit, "name", name, sizeof(name)) &&
+            !json_str(hit, "sceneName", name, sizeof(name))) {
+            p = hit + 6;
+            continue;
+        }
+        /* find value/sceneId within the next 220 chars, no [ or ] */
+        const char *vp = NULL, *vkey = NULL;
+        const char *cand1 = strstr(hit, "\"value\"");
+        const char *cand2 = strstr(hit, "\"sceneId\"");
+        if (cand1 && cand1 - hit < 220) { vp = cand1; vkey = "\"value\""; }
+        if (cand2 && cand2 - hit < 220 && (!vp || cand2 < vp)) {
+            vp = cand2; vkey = "\"sceneId\"";
+        }
+        p = hit + 6;
+        if (!vp) continue;
+        int bad = 0;
+        for (const char *q = hit; q < vp; q++)
+            if (*q == '[' || *q == ']') bad = 1;
+        if (bad || !name[0] || !strcmp(name, instance)) continue;
+        const char *v = strchr(vp + strlen(vkey), ':');
+        if (!v) continue;
+        v++;
+        while (*v == ' ' || *v == '\t') v++;
+        char value[96];
+        if (*v == '{') {
+            const char *e = strchr(v, '}');
+            if (!e || e - v > 90) continue;
+            snprintf(value, sizeof(value), "%.*s", (int)(e - v + 1), v);
+            if (!strstr(value, "\"id\"")) continue;
+        } else {
+            char *end = NULL;
+            long id = strtol(v, &end, 10);
+            if (end == v) continue;
+            snprintf(value, sizeof(value), "%ld", id);
+        }
+        int dup = 0;
+        for (int i = 0; i < g_nscenes; i++)
+            if (!strcmp(g_scenes[i].name, name) &&
+                !strcmp(g_scenes[i].value, value) &&
+                !strcmp(g_scenes[i].instance, instance)) dup = 1;
+        if (dup) continue;
+        CloudScene *sc = &g_scenes[g_nscenes++];
+        copy_str(sc->name, sizeof(sc->name), name);
+        copy_str(sc->instance, sizeof(sc->instance), instance);
+        copy_str(sc->value, sizeof(sc->value), value);
+    }
+}
+/* Load dynamic + DIY scenes for a Govee device. 0 ok (note set). */
+static int govee_load_scenes(int idx) {
+    g_nscenes = 0;
+    g_scenes_dev = idx;
+    g_scenes_note[0] = 0;
+    if (!g_govee_key[0]) {
+        copy_str(g_scenes_note, sizeof(g_scenes_note),
+                 "Add a Govee API key in Settings to load cloud scenes. "
+                 "Themes work over LAN with no key.");
+        return -1;
+    }
+    if (govee_cloud_match(idx) < 0) {
+        copy_str(g_scenes_note, sizeof(g_scenes_note),
+                 "Couldn't match this light on your Govee account - "
+                 "check the key (Settings > Test) and SKU in Edit.");
+        return -1;
+    }
+    Device *d = &g_devs[idx];
+    char sku[80], dev[200], req[32], body[512];
+    json_esc(d->extra, sku, sizeof(sku));
+    json_esc(d->token, dev, sizeof(dev));
+    govee_req_id(req, sizeof(req));
+    snprintf(body, sizeof(body),
+        "{\"requestId\":\"%s\",\"payload\":{\"sku\":\"%s\",\"device\":\"%s\"}}",
+        req, sku, dev);
+    static char resp[65536];
+    int st = 0;
+    int n = govee_cloud_request("POST", "/router/api/v1/device/scenes",
+                                body, resp, sizeof(resp), &st);
+    if (n < 0 || st >= 400) {
+        snprintf(g_scenes_note, sizeof(g_scenes_note),
+                 "Couldn't load scenes (HTTP %d err 0x%08x). LAN themes "
+                 "still work - see boot.log.", st, g_cloud_last_err);
+        boot_log("cloud scenes load failed st=%d err=0x%08x",
+                 st, g_cloud_last_err);
+        return -1;
+    }
+    parse_cloud_scenes(resp, "lightScene");
+    int dyn = g_nscenes;
+    n = govee_cloud_request("POST", "/router/api/v1/device/diy-scenes",
+                            body, resp, sizeof(resp), &st);
+    if (n >= 0 && st < 400) parse_cloud_scenes(resp, "diyScene");
+    else boot_log("cloud diy-scenes failed st=%d (dynamic kept)", st);
+    boot_log("cloud scenes loaded dynamic=%d total=%d", dyn, g_nscenes);
+    if (g_nscenes == 0)
+        copy_str(g_scenes_note, sizeof(g_scenes_note),
+                 "Govee returned no scenes for this light.");
+    return 0;
+}
+static void govee_apply_scene(int idx, int scene_idx) {
+    if (scene_idx < 0 || scene_idx >= g_nscenes) return;
+    CloudScene *sc = &g_scenes[scene_idx];
+    Device *d = &g_devs[idx];
+    set_status("Applying %s...", sc->name);
+    d->assumed_on = 1;
+    if (govee_cloud_simple(idx, 0) < 0) {
+        /* LAN fallback: at least turn it on locally */
+        if (d->ip[0]) light_apply(idx, 0);
+        set_status("Scene failed - cloud unreachable, LAN power sent");
+        return;
+    }
+    char sku[80], dev[200], req[32], body[768];
+    json_esc(d->extra, sku, sizeof(sku));
+    json_esc(d->token, dev, sizeof(dev));
+    govee_req_id(req, sizeof(req));
+    snprintf(body, sizeof(body),
+        "{\"requestId\":\"%s\",\"payload\":{\"sku\":\"%s\",\"device\":\"%s\","
+        "\"capability\":{\"type\":\"devices.capabilities.dynamic_scene\","
+        "\"instance\":\"%s\",\"value\":%s}}}",
+        req, sku, dev, sc->instance, sc->value);
+    if (govee_cloud_control_body(body) < 0) {
+        set_status("Scene failed: %s (see boot.log)", sc->name);
+        return;
+    }
+    save_config();
+    set_status("%s applied", sc->name);
+}
+
+/* ---------------- light actions (ported protocol builders) ---------------- */
+static int lifx_packet(unsigned char *p, int type, const unsigned char *target,
+                       const unsigned char *payload, int plen, int res_req) {
+    int size = 36 + plen;
+    memset(p, 0, size);
+    p[0] = size & 0xFF; p[1] = (size >> 8) & 0xFF;
+    int frame = 1024 | (1 << 12) | (target ? 0 : (1 << 13));
+    p[2] = frame & 0xFF; p[3] = (frame >> 8) & 0xFF;
+    unsigned int src = 0x434F5543; /* "COUC" */
+    memcpy(p + 4, &src, 4);
+    if (target) memcpy(p + 8, target, 6);
+    p[22] = res_req ? 1 : 0;
+    p[23] = 1;
+    p[32] = type & 0xFF; p[33] = (type >> 8) & 0xFF;
+    if (payload && plen) memcpy(p + 36, payload, plen);
+    return size;
+}
+static int hex_bytes(const char *hex, unsigned char *out, int max) {
+    int n = 0;
+    while (hex[0] && hex[1] && n < max) {
+        char tmp[3] = { hex[0], hex[1], 0 };
+        out[n++] = (unsigned char)strtol(tmp, NULL, 16);
+        hex += 2;
+    }
+    return n;
+}
+/* Exit Govee razer/DreamView streaming mode. A theme leaves the
+   light in razer mode, where it ignores manual turn/brightness/
+   colorwc commands (Android sends lanRazerDisable before color;
+   we send it before every manual op so control always works,
+   even after an app restart mid-theme). */
+static void govee_razer_disable(Device *d) {
+    if (!d->ip[0]) return;
+    unsigned char dis[] = {0xBB, 0, 1, 0xB1, 0, 0x0B};
+    char b64[32], body[128];
+    b64_encode(dis, 6, b64);
+    snprintf(body, sizeof(body),
+             "{\"msg\":{\"cmd\":\"razer\",\"data\":{\"pt\":\"%s\"}}}",
+             b64);
+    udp_send(d->ip, 4003, body, strlen(body), 0);
+}
+/* op: 0=power(on), 1=brightness(pct), 2=color(r,g,b + current brightness) */
+static void light_apply(int idx, int op) {
+    Device *d = &g_devs[idx];
+    char body[512], path[512], buf[2048];
+    int st = 0;
+    switch (d->platform) {
+    case PL_GOVEE: {
+        if (op == 0)
+            snprintf(body, sizeof(body),
+                "{\"msg\":{\"cmd\":\"turn\",\"data\":{\"value\":%d}}}", d->assumed_on ? 1 : 0);
+        else if (op == 1)
+            snprintf(body, sizeof(body),
+                "{\"msg\":{\"cmd\":\"brightness\",\"data\":{\"value\":%d}}}",
+                clampi(d->brightness, 1, 100));
+        else
+            snprintf(body, sizeof(body),
+                "{\"msg\":{\"cmd\":\"colorwc\",\"data\":{\"color\":{\"r\":%d,\"g\":%d,\"b\":%d},"
+                "\"colorTemInKelvin\":0}}}", d->r, d->g, d->b);
+        int lan_ok = 0;
+        if (d->ip[0]) {
+            govee_razer_disable(d);
+            sceKernelDelayThread(50 * 1000);
+            lan_ok = udp_send(d->ip, 4003, body, strlen(body), 0) == 0;
+            if (!lan_ok && (g_net_last_err == 64 || g_net_last_err == 65 ||
+                            g_net_last_err == 51 || g_net_last_err == 50)) {
+                /* EHOSTDOWN(64)/EHOSTUNREACH(65): stored IP is stale
+                   (DHCP moved the light) or host is off Wi-Fi.
+                   Rediscover by device id/sku and retry at the
+                   light's current IP before giving up on LAN. */
+                boot_log("govee manual host-down err=%d ip=%s - rediscovering",
+                         g_net_last_err, d->ip);
+                if (govee_rediscover(idx) >= 0) {
+                    govee_razer_disable(d);
+                    sceKernelDelayThread(50 * 1000);
+                    lan_ok = udp_send(d->ip, 4003, body, strlen(body), 0) == 0;
+                }
+                if (!lan_ok && govee_broadcast_send(body) == 0) {
+                    lan_ok = 1;
+                    boot_log("govee manual via broadcast fallback");
+                }
+            }
+            if (lan_ok) { /* UDP: repeat once for reliability */
+                sceKernelDelayThread(40 * 1000);
+                udp_send(d->ip, 4003, body, strlen(body), 0);
+            }
+            boot_log("govee manual op=%d ip=%s lan_ok=%d stage=%d err=0x%08x",
+                     op, d->ip, lan_ok, g_net_last_stage, g_net_last_err);
+        }
+        if (!lan_ok) {
+            /* LAN first (Android order); cloud API key as fallback */
+            if (govee_cloud_simple(idx, op) == 0)
+                set_status("Govee via cloud (LAN unreachable)");
+            else if (d->ip[0])
+                set_status("Govee send failed err 0x%08x (LAN Control on?)",
+                           g_net_last_err);
+            else
+                set_status("Govee needs LAN IP or API key (Settings)");
+        }
+        break;
+    }
+    case PL_WIZ: {
+        if (op == 0)
+            snprintf(body, sizeof(body),
+                "{\"id\":1,\"method\":\"setPilot\",\"params\":{\"state\":%s}}",
+                d->assumed_on ? "true" : "false");
+        else if (op == 1)
+            snprintf(body, sizeof(body),
+                "{\"id\":1,\"method\":\"setPilot\",\"params\":{\"state\":true,\"dimming\":%d}}",
+                clampi(d->brightness, 10, 100));
+        else
+            snprintf(body, sizeof(body),
+                "{\"id\":1,\"method\":\"setPilot\",\"params\":{\"state\":true,\"r\":%d,\"g\":%d,"
+                "\"b\":%d,\"c\":0,\"w\":0,\"dimming\":%d}}",
+                d->r, d->g, d->b, clampi(d->brightness, 10, 100));
+        if (udp_send(d->ip, 38899, body, strlen(body), 0) < 0)
+            set_status("WiZ send failed err 0x%08x", g_net_last_err);
+        break;
+    }
+    case PL_HUE: {
+        if (!d->token[0]) { set_status("Hue not paired - Triangle > Pair (press bridge button)"); return; }
+        const char *lid = d->extra[0] ? d->extra : "1";
+        snprintf(path, sizeof(path), "/api/%s/lights/%s/state", d->token, lid);
+        if (op == 0) snprintf(body, sizeof(body), "{\"on\":%s}", d->assumed_on ? "true" : "false");
+        else if (op == 1)
+            snprintf(body, sizeof(body), "{\"on\":true,\"bri\":%d}",
+                     clampi(d->brightness * 254 / 100, 1, 254));
+        else {
+            int h, s, v; rgb_to_hsv(d->r, d->g, d->b, &h, &s, &v);
+            snprintf(body, sizeof(body),
+                "{\"on\":true,\"bri\":%d,\"hue\":%d,\"sat\":%d}",
+                clampi(d->brightness * 254 / 100, 1, 254),
+                h * 65535 / 360, s * 254 / 100);
+        }
+        if (http_request(d->ip, 80, "PUT", path, body, buf, sizeof(buf), &st) < 0)
+            set_status("Hue unreachable at %s (stage %d err 0x%08x)", d->ip, g_net_last_stage, g_net_last_err);
+        break;
+    }
+    case PL_YEELIGHT: {
+        if (op == 0)
+            snprintf(body, sizeof(body),
+                "{\"id\":1,\"method\":\"set_power\",\"params\":[\"%s\",\"smooth\",300]}\r\n",
+                d->assumed_on ? "on" : "off");
+        else if (op == 1)
+            snprintf(body, sizeof(body),
+                "{\"id\":1,\"method\":\"set_bright\",\"params\":[%d,\"smooth\",300]}\r\n",
+                clampi(d->brightness, 1, 100));
+        else
+            snprintf(body, sizeof(body),
+                "{\"id\":1,\"method\":\"set_rgb\",\"params\":[%d,\"smooth\",300]}\r\n",
+                (d->r << 16) | (d->g << 8) | d->b);
+        int s = tcp_connect(d->ip, 55443, 2500);
+        if (s < 0) { set_status("Yeelight unreachable at %s err 0x%08x (LAN Control on?)", d->ip, g_net_last_err); break; }
+        if (send_all(s, body, strlen(body)) < 0)
+            set_status("Yeelight send failed err 0x%08x", net_errno());
+        sceNetSocketClose(s);
+        break;
+    }
+    case PL_NANOLEAF: {
+        if (!d->token[0]) { set_status("Nanoleaf not paired - hold power 5-7s, Triangle > Pair"); return; }
+        snprintf(path, sizeof(path), "/api/v1/%s/state", d->token);
+        if (op == 0) snprintf(body, sizeof(body), "{\"on\":{\"value\":%s}}",
+                              d->assumed_on ? "true" : "false");
+        else if (op == 1) snprintf(body, sizeof(body), "{\"brightness\":{\"value\":%d}}",
+                                   clampi(d->brightness, 0, 100));
+        else {
+            int h, s, v; rgb_to_hsv(d->r, d->g, d->b, &h, &s, &v);
+            snprintf(body, sizeof(body),
+                "{\"hue\":{\"value\":%d},\"sat\":{\"value\":%d},\"brightness\":{\"value\":%d}}",
+                h, s, clampi(d->brightness, 0, 100));
+        }
+        if (http_request(d->ip, 16021, "PUT", path, body, buf, sizeof(buf), &st) < 0)
+            set_status("Nanoleaf unreachable at %s (stage %d err 0x%08x)", d->ip, g_net_last_stage, g_net_last_err);
+        break;
+    }
+    case PL_LIFX: {
+        unsigned char target[6], pkt[64];
+        int have = hex_bytes(d->extra, target, 6) == 6;
+        int n;
+        if (op == 0) {
+            unsigned char pl[6] = {0};
+            unsigned short lvl = d->assumed_on ? 65535 : 0;
+            memcpy(pl, &lvl, 2);
+            unsigned int dur = 300; memcpy(pl + 2, &dur, 4);
+            n = lifx_packet(pkt, 117, have ? target : NULL, pl, 6, 0);
+        } else {
+            int h, s, v; rgb_to_hsv(d->r, d->g, d->b, &h, &s, &v);
+            unsigned char pl[13] = {0};
+            unsigned short hh = h * 65535 / 360, ss = s * 65535 / 100,
+                           bb = clampi(d->brightness, 0, 100) * 65535 / 100, kk = 3500;
+            memcpy(pl + 1, &hh, 2); memcpy(pl + 3, &ss, 2);
+            memcpy(pl + 5, &bb, 2); memcpy(pl + 7, &kk, 2);
+            unsigned int dur = 300; memcpy(pl + 9, &dur, 4);
+            n = lifx_packet(pkt, 102, have ? target : NULL, pl, 13, 0);
+        }
+        if (udp_send(d->ip, 56700, pkt, n, have ? 0 : 1) < 0)
+            set_status("LIFX send failed err 0x%08x", g_net_last_err);
+        break;
+    }
+    default: break;
+    }
+}
+/* ---------------- animated themes (Android ThemeProtocol port) ----
+ * All 14 built-ins, same palettes + animation math (tick ~8/sec at
+ * Normal speed). Govee RGBIC: segment frames over LAN razer
+ * streaming (H619A = 20 segments, Android knownLanSegments), or
+ * cloud segmentedColorRgb grouped by color when there's no LAN IP
+ * (slow + rate-limited, like Android). Other lights: single-color
+ * cycling. Cross plays; Circle just goes back and the theme KEEPS
+ * PLAYING (pump runs globally in the main loop + discovery loops).
+ * Stop: Triangle / Stop button (freeze colors), power toggle,
+ * manual color/brightness, or applying a cloud scene. */
+enum ThemeAnim { TA_STATIC, TA_FLOW, TA_CHASE, TA_PULSE, TA_TWINKLE, TA_ALTERNATE };
+typedef struct {
+    const char *name;
+    int anim;
+    int palette[6];
+    int npal;
+} CcTheme;
+static const CcTheme CC_THEMES[] = {
+    { "Christmas",    TA_ALTERNATE, {0xE02020,0x18B048,0xFFD23C,0xFFFFFF}, 4 },
+    { "Halloween",    TA_TWINKLE,   {0xFF6A00,0x7A1FD0,0x1AFF5A,0x200030}, 4 },
+    { "July 4th",     TA_CHASE,     {0xE02030,0xFFFFFF,0x2040E0}, 3 },
+    { "Valentine",    TA_PULSE,     {0xFF2A6A,0xFF7AB0,0xC00040}, 3 },
+    { "Rainbow Flow", TA_FLOW,      {0xFF0000,0xFF8000,0xFFD800,0x20D040,0x2080FF,0x8020FF}, 6 },
+    { "Ocean Waves",  TA_FLOW,      {0x0030A0,0x0080D0,0x20D0C8,0x80F0E0}, 4 },
+    { "Sunset Glow",  TA_STATIC,    {0xFF5A20,0xFF9040,0xFFC860,0xB03080}, 4 },
+    { "Aurora",       TA_FLOW,      {0x00E080,0x00B0A0,0x4060E0,0xA040E0}, 4 },
+    { "Party",        TA_CHASE,     {0xFF2080,0xFFD000,0x00E0FF,0x40FF40}, 4 },
+    { "Game Room",    TA_FLOW,      {0x30FF60,0x8020FF,0x102040}, 3 },
+    { "Fireplace",    TA_TWINKLE,   {0xFF4000,0xFF8000,0xFFC040,0x801000}, 4 },
+    { "Movie Night",  TA_STATIC,    {0x302050,0x483070,0x201838}, 3 },
+    { "Candy",        TA_ALTERNATE, {0xFF60B0,0x60E0FF,0xFFE060,0x90FF90}, 4 },
+    { "Ice",          TA_PULSE,     {0xA0E8FF,0x4080FF,0xE0FFFF}, 3 },
+};
+#define N_CC_THEMES 14
+static const char *theme_anim_name(int anim) {
+    switch (anim) {
+    case TA_FLOW: return "Flow";
+    case TA_CHASE: return "Chase";
+    case TA_PULSE: return "Pulse";
+    case TA_TWINKLE: return "Twinkle";
+    case TA_ALTERNATE: return "Alternate";
+    default: return "Static";
+    }
+}
+static int theme_lerp(int a, int b, double t) {
+    int r = (int)lround(((a >> 16) & 255) + (((b >> 16) & 255) - ((a >> 16) & 255)) * t);
+    int g = (int)lround(((a >> 8) & 255) + (((b >> 8) & 255) - ((a >> 8) & 255)) * t);
+    int bl = (int)lround((a & 255) + ((b & 255) - (a & 255)) * t);
+    return (r << 16) | (g << 8) | bl;
+}
+static int theme_scale(int c, double f) {
+    if (f < 0) f = 0; if (f > 1) f = 1;
+    return ((int)(((c >> 16) & 255) * f) << 16) |
+           ((int)(((c >> 8) & 255) * f) << 8) | (int)((c & 255) * f);
+}
+static int theme_gradient_at(const CcTheme *t, double pos, int wrap) {
+    if (t->npal == 1) return t->palette[0] & 0xFFFFFF;
+    double p = wrap ? fmod(fmod(pos, 1.0) + 1.0, 1.0)
+                    : (pos < 0 ? 0 : (pos > 1 ? 1 : pos));
+    double x = p * (wrap ? t->npal : t->npal - 1);
+    int i = (int)floor(x);
+    double f = x - i;
+    if (!wrap && i >= t->npal - 1) return t->palette[t->npal - 1] & 0xFFFFFF;
+    return theme_lerp(t->palette[i % t->npal],
+                      t->palette[(i + 1) % t->npal], f);
+}
+/* Segment colors for a theme at tick (exact Android frame()). */
+static void theme_frame(const CcTheme *t, int count, int tick, int *out) {
+    if (count <= 0) return;
+    for (int i = 0; i < count; i++) {
+        double pos = count == 1 ? 0 : (double)i / (count - 1);
+        switch (t->anim) {
+        case TA_FLOW:
+            out[i] = theme_gradient_at(t, (double)i / count + tick * 0.02, 1);
+            break;
+        case TA_CHASE: {
+            if (count == 1) { /* single light: cycle the palette */
+                out[i] = t->palette[(tick / 4) % t->npal] & 0xFFFFFF;
+                break;
+            }
+            int base = t->palette[i % t->npal];
+            int head = ((tick % count) + count) % count;
+            int dist = abs(i - head);
+            if (count - dist < dist) dist = count - dist;
+            out[i] = theme_scale(base, dist == 0 ? 1.0 : dist == 1 ? 0.55 : 0.22);
+            break;
+        }
+        case TA_PULSE: {
+            double f = 0.45 + 0.55 * (0.5 + 0.5 * sin(tick * 0.35));
+            out[i] = theme_scale(theme_gradient_at(t, pos, 0), f);
+            break;
+        }
+        case TA_TWINKLE: {
+            int base = t->palette[i % t->npal];
+            long long h = (long long)(i + 1) * 2654435761LL ^
+                          (long long)(tick / 2) * 40503LL;
+            double f = 0.25 + 0.75 * (((h >> 16) & 0xFF) / 255.0);
+            out[i] = theme_scale(base, f);
+            break;
+        }
+        case TA_ALTERNATE: {
+            int shift = (tick / 6) % t->npal;
+            out[i] = t->palette[(i + shift) % t->npal] & 0xFFFFFF;
+            break;
+        }
+        default:
+            out[i] = theme_gradient_at(t, pos, 0);
+            break;
+        }
+    }
+}
+static int govee_seg_count(Device *d) {
+    if (!strcasecmp(d->extra, "H619A") || !strcasecmp(d->extra, "H70B1"))
+        return 20;
+    if (!strcasecmp(d->extra, "H619D")) return 15;
+    return 15; /* unknown RGBIC: Android LAN default sections */
+}
+/* One razer streaming frame (Android lanRazerFrame). */
+static int govee_razer_send_dest(int idx, const int *colors, int n, int first,
+                                 const char *dest) {
+    Device *d = &g_devs[idx];
+    if (!dest) dest = d->ip;
+    char b64[512], body[1024];
+    if (first) {
+        unsigned char turn[] = {0};
+        (void)turn;
+        snprintf(body, sizeof(body),
+                 "{\"msg\":{\"cmd\":\"turn\",\"data\":{\"value\":1}}}");
+        udp_send(dest, 4003, body, strlen(body), 0);
+        sceKernelDelayThread(100 * 1000);
+        unsigned char en[] = {0xBB, 0, 1, 0xB1, 1, 0x0A};
+        b64_encode(en, 6, b64);
+        snprintf(body, sizeof(body),
+                 "{\"msg\":{\"cmd\":\"razer\",\"data\":{\"pt\":\"%s\"}}}", b64);
+        udp_send(dest, 4003, body, strlen(body), 0);
+        sceKernelDelayThread(60 * 1000);
+    }
+    unsigned char pkt[7 + 3 * 32];
+    if (n > 32) n = 32;
+    int len = 2 + 3 * n;
+    pkt[0] = 0xBB; pkt[1] = (len >> 8) & 0xFF; pkt[2] = len & 0xFF;
+    pkt[3] = 0xB0; pkt[4] = 1; pkt[5] = (unsigned char)n;
+    for (int i = 0; i < n; i++) {
+        pkt[6 + 3 * i] = (colors[i] >> 16) & 0xFF;
+        pkt[7 + 3 * i] = (colors[i] >> 8) & 0xFF;
+        pkt[8 + 3 * i] = colors[i] & 0xFF;
+    }
+    int xr = 0;
+    for (int i = 0; i < 6 + 3 * n; i++) xr ^= pkt[i];
+    pkt[6 + 3 * n] = (unsigned char)xr;
+    b64_encode(pkt, 7 + 3 * n, b64);
+    snprintf(body, sizeof(body),
+             "{\"msg\":{\"cmd\":\"razer\",\"data\":{\"pt\":\"%s\"}}}", b64);
+    return udp_send(dest, 4003, body, strlen(body), 0);
+}
+static int govee_razer_send(int idx, const int *colors, int n, int first) {
+    return govee_razer_send_dest(idx, colors, n, first, NULL);
+}
+/* Cloud segmented frame, grouped by color (Android goveeSegmentSend
+   cloud path). Slow: one rate-limited POST per distinct color. */
+static int govee_cloud_frame(int idx, const int *colors, int n, int first) {
+    Device *d = &g_devs[idx];
+    if (govee_cloud_match(idx) < 0) return -1;
+    if (first) {
+        d->assumed_on = 1;
+        if (govee_cloud_simple(idx, 0) < 0) return -1;
+    }
+    char sku[80], dev[200];
+    json_esc(d->extra, sku, sizeof(sku));
+    json_esc(d->token, dev, sizeof(dev));
+    int sent_any = 0;
+    for (int i = 0; i < n; i++) {
+        int c = colors[i] & 0xFFFFFF;
+        int seen = 0;
+        for (int j = 0; j < i; j++)
+            if ((colors[j] & 0xFFFFFF) == c) seen = 1;
+        if (seen) continue;
+        char segs[160] = "";
+        int o = 0;
+        for (int j = 0; j < n; j++) {
+            if ((colors[j] & 0xFFFFFF) != c) continue;
+            o += snprintf(segs + o, sizeof(segs) - o, "%s%d",
+                          o ? "," : "", j);
+            if (o > (int)sizeof(segs) - 8) break;
+        }
+        char req[32], body[768];
+        govee_req_id(req, sizeof(req));
+        snprintf(body, sizeof(body),
+            "{\"requestId\":\"%s\",\"payload\":{\"sku\":\"%s\","
+            "\"device\":\"%s\",\"capability\":{\"type\":"
+            "\"devices.capabilities.segment_color_setting\",\"instance\":"
+            "\"segmentedColorRgb\",\"value\":{\"segment\":[%s],\"rgb\":%d}}}}",
+            req, sku, dev, segs, c);
+        if (govee_cloud_control_body(body) == 0) sent_any = 1;
+        else return sent_any ? 0 : -1;
+    }
+    return sent_any ? 0 : -1;
+}
+/* Animation state: one playing theme at a time (Android token). */
+static int g_anim_dev = -1;
+static int g_anim_theme = -1;
+static int g_anim_tick = 0;
+static long long g_anim_next_ms = 0;
+static int g_anim_cloud = 0; /* LAN host-down: frames via cloud API */
+static int g_anim_bcast = 0; /* LAN host-down: frames via broadcast */
+/* Last frame actually sent, so stopping can freeze on it. */
+static int g_anim_last_colors[32];
+static int g_anim_last_n = 0;
+static int g_anim_last_valid = 0;
+static int g_theme_starting = 0; /* pump must not fire mid-start (rediscover) */
+static int theme_interval_ms(Device *d) {
+    static const int speeds[3] = { 280, 140, 70 }; /* Android: 140 */
+    int ms = speeds[clampi(g_theme_speed, 0, 2)];
+    if (d->platform == PL_GOVEE && (!d->ip[0] || g_anim_cloud)) return 1500; /* cloud */
+    if (d->platform == PL_HUE || d->platform == PL_NANOLEAF)
+        return ms < 500 ? 500 : ms;
+    if (d->platform == PL_YEELIGHT) return ms < 300 ? 300 : ms;
+    return ms;
+}
+/* Freeze the light on the theme's last frame.
+   Do NOT send razer-disable here: exiting DreamView/razer mode makes
+   the strip revert to whatever static color it had before the theme
+   started (Justin's Circle-stop bug). Android's Stop likewise just
+   stops sending frames and leaves the sections as they are. So we
+   re-send the final segment frame (twice, UDP has no ack) and leave
+   the light in razer mode holding it. The next manual power/color/
+   brightness command still works: light_apply() sends razer-disable
+   immediately before its own command. Cloud segmentedColorRgb and
+   single-color lights already persist their last state, so they
+   need no freeze packet. */
+static void theme_freeze_last(void) {
+    if (!g_anim_last_valid || g_anim_dev < 0 || g_anim_dev >= g_ndevs)
+        return;
+    Device *d = &g_devs[g_anim_dev];
+    if (d->platform != PL_GOVEE || g_anim_cloud || !d->ip[0]) return;
+    char dest[48];
+    copy_str(dest, sizeof(dest), d->ip);
+    if (g_anim_bcast) {
+        char *dot = strrchr(dest, '.');
+        if (dot) strcpy(dot + 1, "255");
+    }
+    for (int i = 0; i < 2; i++) {
+        govee_razer_send_dest(g_anim_dev, g_anim_last_colors,
+                              g_anim_last_n, 0, dest);
+        if (i == 0) sceKernelDelayThread(60 * 1000);
+    }
+    boot_log("theme freeze dev=%d segs=%d dest=%s (no razer-disable)",
+             g_anim_dev, g_anim_last_n, dest);
+}
+static void theme_stop(int announce) {
+    if (g_anim_theme < 0) return;
+    /* User-facing stop (Triangle / Stop button) freezes on the last
+       frame. Internal stops (manual color/power/brightness, scene,
+       new theme) skip the freeze packet because the command that
+       follows immediately replaces the light's state anyway -- but
+       they must not razer-disable either, or the strip flashes back
+       to its pre-theme color first. */
+    if (announce) theme_freeze_last();
+    boot_log("theme stop dev=%d theme=%s tick=%d freeze=%d", g_anim_dev,
+             CC_THEMES[g_anim_theme].name, g_anim_tick, announce);
+    if (announce)
+        set_status("%s stopped - colors frozen",
+                   CC_THEMES[g_anim_theme].name);
+    g_anim_theme = -1;
+    g_anim_dev = -1;
+    g_anim_cloud = 0;
+    g_anim_bcast = 0;
+    g_anim_last_valid = 0;
+    g_anim_last_n = 0;
+}
+static int theme_send_frame(int first) {
+    Device *d = &g_devs[g_anim_dev];
+    const CcTheme *t = &CC_THEMES[g_anim_theme];
+    if (d->platform == PL_GOVEE) {
+        int n = govee_seg_count(d);
+        int colors[32];
+        theme_frame(t, n, g_anim_tick, colors);
+        int rc;
+        if (g_anim_cloud) {
+            rc = govee_cloud_frame(g_anim_dev, colors, n, first);
+        } else if (g_anim_bcast) {
+            char bcast[48];
+            /* subnet broadcast of the stored IP */
+            copy_str(bcast, sizeof(bcast), d->ip);
+            char *dot = strrchr(bcast, '.');
+            if (dot) strcpy(dot + 1, "255");
+            rc = govee_razer_send_dest(g_anim_dev, colors, n, first, bcast);
+        } else if (d->ip[0]) {
+            rc = govee_razer_send(g_anim_dev, colors, n, first);
+        } else {
+            rc = govee_cloud_frame(g_anim_dev, colors, n, first);
+        }
+        if (rc == 0) {
+            memcpy(g_anim_last_colors, colors, sizeof(int) * n);
+            g_anim_last_n = n;
+            g_anim_last_valid = 1;
+        }
+        return rc;
+    }
+    int c = 0;
+    theme_frame(t, 1, g_anim_tick, &c);
+    g_anim_last_colors[0] = c;
+    g_anim_last_n = 1;
+    g_anim_last_valid = 1;
+    d->r = (c >> 16) & 255; d->g = (c >> 8) & 255; d->b = c & 255;
+    d->assumed_on = 1;
+    light_apply(g_anim_dev, 2);
+    return 0;
+}
+static void theme_start(int idx, int theme_idx) {
+    if (idx < 0 || idx >= g_ndevs || theme_idx < 0 ||
+        theme_idx >= N_CC_THEMES) return;
+    theme_stop(0);
+    g_theme_starting = 1;
+    g_anim_dev = idx;
+    g_anim_theme = theme_idx;
+    g_anim_tick = 0;
+    Device *d = &g_devs[idx];
+    d->assumed_on = 1;
+    const CcTheme *t = &CC_THEMES[theme_idx];
+    boot_log("theme start dev=%d %s anim=%s platform=%s ip=%s",
+             idx, t->name, theme_anim_name(t->anim),
+             PLATFORM_NAMES[d->platform], d->ip[0] ? d->ip : "(cloud)");
+    g_anim_cloud = 0;
+    g_anim_bcast = 0;
+    g_anim_last_valid = 0;
+    g_anim_last_n = 0;
+    int frame_rc = theme_send_frame(1);
+    if (frame_rc < 0 && d->platform == PL_GOVEE && d->ip[0] &&
+        (g_net_last_err == 64 || g_net_last_err == 65 ||
+         g_net_last_err == 51 || g_net_last_err == 50)) {
+        /* EHOSTDOWN: stale IP. Rediscover, retry; then broadcast;
+           then cloud API. Previously themes never fell back at all
+           when an IP was stored, so neither LAN nor API worked. */
+        boot_log("theme host-down err=%d ip=%s - rediscovering",
+                 g_net_last_err, d->ip);
+        if (govee_rediscover(idx) >= 0)
+            frame_rc = theme_send_frame(1);
+        if (frame_rc < 0) {
+            g_anim_bcast = 1;
+            frame_rc = theme_send_frame(1);
+            if (frame_rc < 0) g_anim_bcast = 0;
+            else boot_log("theme via broadcast fallback");
+        }
+        if (frame_rc < 0 && g_govee_key[0]) {
+            g_anim_cloud = 1;
+            frame_rc = theme_send_frame(1);
+            if (frame_rc < 0) g_anim_cloud = 0;
+            else boot_log("theme via cloud fallback");
+        }
+    }
+    if (frame_rc < 0) {
+        boot_log("theme start FAILED %s ip=%s stage=%d err=0x%08x net_ready=%d",
+                 t->name, d->ip, g_net_last_stage, g_net_last_err,
+                 g_net_ready);
+        set_status("%s failed - %s (stage %d err 0x%08x)", t->name,
+                   d->platform == PL_GOVEE && !d->ip[0]
+                       ? "cloud unreachable (key? boot.log)"
+                       : "light unreachable",
+                   g_net_last_stage, g_net_last_err);
+        g_anim_theme = -1; g_anim_dev = -1;
+        g_anim_cloud = 0; g_anim_bcast = 0;
+        g_anim_last_valid = 0; g_anim_last_n = 0;
+        g_theme_starting = 0;
+        return;
+    }
+    save_config();
+    if (t->anim == TA_STATIC) {
+        set_status("%s applied", t->name);
+        g_anim_theme = -1; g_anim_dev = -1;
+        g_anim_cloud = 0; g_anim_bcast = 0;
+        g_anim_last_valid = 0; g_anim_last_n = 0;
+        g_theme_starting = 0;
+        return;
+    }
+    g_theme_starting = 0;
+    g_anim_tick = 1;
+    g_anim_next_ms = now_ms() + theme_interval_ms(d);
+    set_status("Playing %s%s - Triangle stops, Circle back keeps playing", t->name,
+               g_anim_cloud ? " (cloud, slow)" :
+               g_anim_bcast ? " (broadcast)" : "");
+}
+/* Called every main-loop frame (any screen) and inside the blocking
+   discovery/rediscover/subnet loops, so a theme keeps playing while
+   navigating home, TVs, settings, add/search, etc. Only Triangle /
+   Stop, manual override, power, scene, or repeated send failure
+   stops it. */
+static void theme_anim_pump(void) {
+    if (g_anim_theme < 0 || g_theme_starting) return;
+    if (g_anim_dev < 0 || g_anim_dev >= g_ndevs ||
+        g_devs[g_anim_dev].kind != KIND_LIGHT) {
+        theme_stop(0);
+        return;
+    }
+    long long t = now_ms();
+    if (t < g_anim_next_ms) return;
+    if (theme_send_frame(0) < 0) {
+        static int strikes = 0;
+        if (++strikes < 3) {
+            g_anim_next_ms = now_ms() + 300;
+            return;
+        }
+        strikes = 0;
+        set_status("%s stopped - light unreachable (err 0x%08x)",
+                   CC_THEMES[g_anim_theme].name, g_net_last_err);
+        theme_stop(0);
+        return;
+    }
+    g_anim_tick++;
+    g_anim_next_ms = now_ms() + theme_interval_ms(&g_devs[g_anim_dev]);
+}
+static void light_power_toggle(int idx) {
+    if (g_anim_dev == idx) theme_stop(0);
+    Device *d = &g_devs[idx];
+    d->assumed_on = !d->assumed_on; d->power_known = 1;
+    light_apply(idx, 0);
+    set_status("%s %s", d->name, d->assumed_on ? "on" : "off");
+    save_config();
+}
+
+
+/* ---------------- real power-state fetch (async) ----------------
+ * On launch / entering Home / every 30s on Home / Select on Home,
+ * probe each device's REAL power state, one at a time, fully
+ * nonblocking (epoll slices in the main loop -- UI never waits).
+ * Until a probe answers, power_known=0 and the button is grey
+ * (unknown), never a stale red/green guess from config.
+ *   Roku:    GET :8060/query/device-info <power-mode>
+ *   Samsung: GET :8001/api/v2/ device.PowerState
+ *   LG:      only via an already-open registered session
+ *            (ssap tvpower getPowerState); otherwise TCP :3000
+ *            reachability alone can't tell standby from on, so
+ *            it stays unknown rather than guessing. Never pairs
+ *            just to check status.
+ *   Fire/Android: only over an already-authenticated ADB
+ *            connection (dumpsys power mWakefulness); otherwise
+ *            TCP :5555 reachability = unknown. Never triggers
+ *            the Allow prompt just to check status.
+ *   Govee:   LAN devStatus UDP :4003   WiZ: getPilot UDP :38899
+ *   LIFX:    Light GetPower(101) UDP :56700
+ *   Yeelight:TCP :55443 get_prop power/bright
+ *   Hue:     GET :80/api/<user>/lights/<id> state.on/bri
+ *   Nanoleaf:GET :16021/api/v1/<token>/state/on
+ * Unreachable/timeout keeps the last known state if we have one,
+ * else stays grey. Brightness/color refresh where reported. */
+static int g_screen; /* fwd: defined with UI state; SCR_HOME=0 */
+static int g_pwr_idx = -1;        /* device being probed, -1 idle */
+static int g_pwr_sock = -1;
+static int g_pwr_epoll = -1;
+static int g_pwr_stage = 0;       /* 0 connect 1 send 2 recv */
+static int g_pwr_udp = 0;
+static long long g_pwr_deadline = 0;
+static char g_pwr_req[1024];
+static int g_pwr_req_len = 0, g_pwr_sent = 0;
+static unsigned char g_pwr_buf[8192];
+static int g_pwr_len = 0;
+static long long g_pwr_last_sweep = 0;
+static int g_pwr_sweep_next = 0;  /* next device index to probe */
+static int g_pwr_sweeping = 0;
+
+static void pwr_close_sock(void) {
+    if (g_pwr_epoll >= 0) sceNetEpollDestroy(g_pwr_epoll);
+    if (g_pwr_sock >= 0) sceNetSocketClose(g_pwr_sock);
+    g_pwr_epoll = g_pwr_sock = -1;
+    g_pwr_idx = -1; g_pwr_len = 0; g_pwr_sent = 0;
+}
+static void pwr_finish(int known, int on) {
+    if (g_pwr_idx >= 0 && g_pwr_idx < g_ndevs) {
+        Device *d = &g_devs[g_pwr_idx];
+        d->power_checked_ms = now_ms();
+        if (known) {
+            if (!d->power_known || d->assumed_on != on)
+                boot_log("power %s (%s) = %s", d->name,
+                         PLATFORM_NAMES[d->platform], on ? "ON" : "OFF");
+            d->assumed_on = on; d->power_known = 1;
+        } else if (!d->power_known) {
+            boot_log("power %s (%s) = unknown (no answer)",
+                     d->name, PLATFORM_NAMES[d->platform]);
+        }
+    }
+    pwr_close_sock();
+}
+static void power_refresh_all(void) {
+    if (!g_net_ready || g_ndevs == 0) return;
+    g_pwr_sweeping = 1; g_pwr_sweep_next = 0;
+    g_pwr_last_sweep = now_ms();
+}
+/* Build probe for device; returns 1 TCP, 2 UDP, 0 = handled inline
+   (LG/ADB session state or nothing safe to ask). */
+static int pwr_build(Device *d) {
+    g_pwr_len = 0; g_pwr_sent = 0; g_pwr_stage = 0;
+    switch (d->platform) {
+    case PL_ROKU:
+        g_pwr_req_len = snprintf(g_pwr_req, sizeof(g_pwr_req),
+            "GET /query/device-info HTTP/1.0\r\nHost: %s:8060\r\n"
+            "Connection: close\r\n\r\n", d->ip);
+        return 1;
+    case PL_SAMSUNG:
+        g_pwr_req_len = snprintf(g_pwr_req, sizeof(g_pwr_req),
+            "GET /api/v2/ HTTP/1.0\r\nHost: %s:8001\r\n"
+            "Connection: close\r\n\r\n", d->ip);
+        return 1;
+    case PL_HUE: {
+        if (!d->token[0]) return 0;
+        const char *lid = d->extra[0] ? d->extra : "1";
+        g_pwr_req_len = snprintf(g_pwr_req, sizeof(g_pwr_req),
+            "GET /api/%s/lights/%s HTTP/1.0\r\nHost: %s:80\r\n"
+            "Connection: close\r\n\r\n", d->token, lid, d->ip);
+        return 1;
+    }
+    case PL_NANOLEAF:
+        if (!d->token[0]) return 0;
+        g_pwr_req_len = snprintf(g_pwr_req, sizeof(g_pwr_req),
+            "GET /api/v1/%s/state HTTP/1.0\r\nHost: %s:16021\r\n"
+            "Connection: close\r\n\r\n", d->token, d->ip);
+        return 1;
+    case PL_YEELIGHT:
+        g_pwr_req_len = snprintf(g_pwr_req, sizeof(g_pwr_req),
+            "{\"id\":9,\"method\":\"get_prop\",\"params\":"
+            "[\"power\",\"bright\"]}\r\n");
+        return 1;
+    case PL_GOVEE: {
+        const char *m = "{\"msg\":{\"cmd\":\"devStatus\",\"data\":{}}}";
+        g_pwr_req_len = (int)strlen(m);
+        memcpy(g_pwr_req, m, g_pwr_req_len);
+        return 2;
+    }
+    case PL_WIZ: {
+        const char *m = "{\"id\":9,\"method\":\"getPilot\",\"params\":{}}";
+        g_pwr_req_len = (int)strlen(m);
+        memcpy(g_pwr_req, m, g_pwr_req_len);
+        return 2;
+    }
+    case PL_LIFX: {
+        unsigned char target[6];
+        int have = hex_bytes(d->extra, target, 6) == 6;
+        g_pwr_req_len = lifx_packet((unsigned char *)g_pwr_req, 101,
+                                    have ? target : NULL, NULL, 0, 1);
+        return 2;
+    }
+    default:
+        return 0; /* LG / Fire / Android handled inline */
+    }
+}
+static int pwr_port(Device *d) {
+    switch (d->platform) {
+    case PL_ROKU: return 8060;
+    case PL_SAMSUNG: return 8001;
+    case PL_HUE: return 80;
+    case PL_NANOLEAF: return 16021;
+    case PL_YEELIGHT: return 55443;
+    case PL_GOVEE: return 4003;
+    case PL_WIZ: return 38899;
+    case PL_LIFX: return 56700;
+    default: return 0;
+    }
+}
+static int pwr_start(int idx) {
+    Device *d = &g_devs[idx];
+    g_pwr_idx = idx;
+    if (!d->ip[0]) { pwr_finish(0, 0); return 0; }
+    /* LG: ask over the live registered session if we have one;
+       the reply lands in session_pump (id "pwr"). No session =
+       unknown (standby still answers TCP, can't distinguish). */
+    if (d->platform == PL_LG) {
+        if (g_session_dev == idx && g_ws.sock >= 0 && g_session_ready)
+            ws_send_text(&g_ws,
+                "{\"type\":\"request\",\"id\":\"pwr\",\"uri\":"
+                "\"ssap://com.webos.service.tvpower/power/getPowerState\"}");
+        else d->power_checked_ms = now_ms();
+        g_pwr_idx = -1;
+        return 0;
+    }
+    /* Fire/Android: only over an already-authenticated ADB link;
+       never pop the Allow prompt for a status check. dumpsys is
+       a one-shot shell (fast, local) -- only when connected. */
+    if (platform_is_adb(d->platform)) {
+        /* Never probe over a live persistent shell / queued keys:
+           a one-shot dumpsys there consumed shell-channel packets
+           and, on failure, adb_shell() closed + reconnected --
+           surfacing as a CNXN handshake failure on the pad.
+           Keep the last known state instead. And use shell_once:
+           a status check must never trigger a reconnect. */
+        if (g_adb_dev == idx && g_adb_sock >= 0 &&
+            !g_adb_shell_remote && g_adb_keyq_n == 0 &&
+            adb_socket_alive()) {
+            char out[2048];
+            if (adb_shell_once(idx,
+                               "dumpsys power | grep mWakefulness",
+                               out, sizeof(out)) == 0) {
+                if (strstr(out, "Awake")) pwr_finish(1, 1);
+                else if (strstr(out, "Asleep") || strstr(out, "Dozing"))
+                    pwr_finish(1, 0);
+                else pwr_finish(0, 0);
+                return 0;
+            }
+        }
+        d->power_checked_ms = now_ms();
+        g_pwr_idx = -1;
+        return 0;
+    }
+    int kind = pwr_build(d);
+    if (!kind) { d->power_checked_ms = now_ms(); g_pwr_idx = -1; return 0; }
+    g_pwr_udp = (kind == 2);
+    int s = sceNetSocket("cc-pwr", SCE_NET_AF_INET,
+                         g_pwr_udp ? SCE_NET_SOCK_DGRAM : SCE_NET_SOCK_STREAM,
+                         g_pwr_udp ? SCE_NET_IPPROTO_UDP : SCE_NET_IPPROTO_TCP);
+    if (s < 0) { pwr_finish(0, 0); return 0; }
+    int one = 1;
+    sceNetSetsockopt(s, SCE_NET_SOL_SOCKET, SCE_NET_SO_NBIO, &one, sizeof(one));
+    sceNetSetsockopt(s, SCE_NET_SOL_SOCKET, SCE_NET_SO_BROADCAST, &one, sizeof(one));
+    g_pwr_sock = s;
+    g_pwr_deadline = now_ms() + 1800;
+    SceNetSockaddrIn a;
+    if (fill_addr(&a, d->ip, pwr_port(d)) < 0) { pwr_finish(0, 0); return 0; }
+    if (g_pwr_udp) {
+        if (d->platform == PL_GOVEE) {
+            /* Govee replies to sender:4002 (fixed), not ephemeral */
+            SceNetSockaddrIn ba;
+            if (fill_addr(&ba, "0.0.0.0", 4002) == 0)
+                sceNetBind(s, (SceNetSockaddr *)&ba, sizeof(ba));
+        }
+        sceNetSendto(s, g_pwr_req, g_pwr_req_len, 0,
+                     (SceNetSockaddr *)&a, sizeof(a));
+        g_pwr_stage = 2;
+    } else {
+        sceNetConnect(s, (SceNetSockaddr *)&a, sizeof(a));
+        g_pwr_stage = 0;
+    }
+    g_pwr_epoll = sceNetEpollCreate("cc-pwr", 0);
+    if (g_pwr_epoll >= 0) {
+        SceNetEpollEvent ev; memset(&ev, 0, sizeof(ev));
+        ev.events = SCE_NET_EPOLLIN | SCE_NET_EPOLLOUT |
+                    SCE_NET_EPOLLERR | SCE_NET_EPOLLHUP;
+        ev.data.fd = s;
+        sceNetEpollControl(g_pwr_epoll, SCE_NET_EPOLL_CTL_ADD, s, &ev);
+    }
+    return 1;
+}
+static void pwr_parse(void) {
+    Device *d = &g_devs[g_pwr_idx];
+    g_pwr_buf[g_pwr_len < (int)sizeof(g_pwr_buf) ? g_pwr_len
+                : (int)sizeof(g_pwr_buf) - 1] = 0;
+    const char *b = (const char *)g_pwr_buf;
+    int known = 0, on = 0, num;
+    switch (d->platform) {
+    case PL_ROKU:
+        if (strstr(b, "<power-mode>PowerOn")) { known = 1; on = 1; }
+        else if (strstr(b, "<power-mode>")) { known = 1; on = 0; }
+        if (known && !d->mac[0]) find_mac(b, d->mac, sizeof(d->mac));
+        break;
+    case PL_SAMSUNG: {
+        char ps[32];
+        if (json_str(b, "PowerState", ps, sizeof(ps))) {
+            known = 1; on = !strcasecmp(ps, "on");
+        } else if (strstr(b, "Samsung") || strstr(b, "samsung")) {
+            known = 1; on = 1; /* API answering, no PowerState field */
+        }
+        if (known && !d->mac[0]) find_mac(b, d->mac, sizeof(d->mac));
+        break;
+    }
+    case PL_HUE:
+        if (strstr(b, "\"on\":true")) { known = 1; on = 1; }
+        else if (strstr(b, "\"on\":false")) { known = 1; on = 0; }
+        if (json_num(b, "bri", &num) && num > 0)
+            d->brightness = clampi(num * 100 / 254, 1, 100);
+        break;
+    case PL_NANOLEAF: {
+        const char *p = strstr(b, "\"on\"");
+        if (p && strstr(p, "true") &&
+            (!strstr(p, "false") || strstr(p, "true") < strstr(p, "false")))
+            { known = 1; on = 1; }
+        else if (p && strstr(p, "false")) { known = 1; on = 0; }
+        const char *br = strstr(b, "\"brightness\"");
+        if (br && json_num(br, "value", &num))
+            d->brightness = clampi(num, 1, 100);
+        break;
+    }
+    case PL_YEELIGHT:
+        if (strstr(b, "\"on\"")) { known = 1; on = 1; }
+        else if (strstr(b, "\"off\"")) { known = 1; on = 0; }
+        break;
+    case PL_GOVEE:
+        if (json_num(b, "onOff", &num)) { known = 1; on = num != 0; }
+        if (json_num(b, "brightness", &num) && num > 0)
+            d->brightness = clampi(num, 1, 100);
+        break;
+    case PL_WIZ:
+        if (strstr(b, "\"state\":true")) { known = 1; on = 1; }
+        else if (strstr(b, "\"state\":false")) { known = 1; on = 0; }
+        if (json_num(b, "dimming", &num) && num > 0)
+            d->brightness = clampi(num, 1, 100);
+        break;
+    case PL_LIFX:
+        /* StatePower(107): payload power u16 at offset 36 */
+        if (g_pwr_len >= 38 && (g_pwr_buf[32] | (g_pwr_buf[33] << 8)) == 107) {
+            unsigned short lvl;
+            memcpy(&lvl, g_pwr_buf + 36, 2);
+            known = 1; on = lvl > 0;
+        }
+        break;
+    default: break;
+    }
+    pwr_finish(known, on);
+}
+/* Main-loop pump: advance the current probe, start the next. */
+static void power_pump(void) {
+    if (!g_net_ready) return;
+    long long t = now_ms();
+    /* periodic refresh while on Home */
+    if (g_screen == 0 /* SCR_HOME */ && !g_pwr_sweeping && g_pwr_idx < 0 &&
+        g_ndevs > 0 && t - g_pwr_last_sweep > 30000)
+        power_refresh_all();
+    if (g_pwr_idx < 0) {
+        if (!g_pwr_sweeping) return;
+        while (g_pwr_sweep_next < g_ndevs) {
+            int idx = g_pwr_sweep_next++;
+            if (pwr_start(idx)) return; /* async probe running */
+        }
+        g_pwr_sweeping = 0;
+        return;
+    }
+    if (t > g_pwr_deadline) { if (g_pwr_len > 0) pwr_parse(); else pwr_finish(0, 0); return; }
+    SceNetEpollEvent ev;
+    int n = g_pwr_epoll >= 0 ? sceNetEpollWait(g_pwr_epoll, &ev, 1, 0) : 0;
+    if (g_pwr_stage == 0) {           /* TCP connecting */
+        if (n <= 0) return;
+        int soerr = 0; unsigned int el = sizeof(soerr);
+        sceNetGetsockopt(g_pwr_sock, SCE_NET_SOL_SOCKET,
+                         SCE_NET_SO_ERROR, &soerr, &el);
+        if (soerr) { pwr_finish(0, 0); return; }
+        if (ev.events & SCE_NET_EPOLLOUT) g_pwr_stage = 1;
+        return;
+    }
+    if (g_pwr_stage == 1) {           /* sending request */
+        int r = sceNetSend(g_pwr_sock, g_pwr_req + g_pwr_sent,
+                           g_pwr_req_len - g_pwr_sent, 0);
+        if (r > 0) {
+            g_pwr_sent += r;
+            if (g_pwr_sent >= g_pwr_req_len) g_pwr_stage = 2;
+        } else if (r < 0 && net_errno() != SCE_NET_EAGAIN &&
+                   net_errno() != SCE_NET_EWOULDBLOCK) {
+            pwr_finish(0, 0);
+        }
+        return;
+    }
+    /* stage 2: receiving */
+    if (n <= 0 && !(ev.events & SCE_NET_EPOLLIN)) {
+        /* epoll may miss UDP; try a recv anyway each frame */
+    }
+    int r = sceNetRecv(g_pwr_sock, g_pwr_buf + g_pwr_len,
+                       sizeof(g_pwr_buf) - 1 - g_pwr_len, 0);
+    if (r > 0) {
+        g_pwr_len += r;
+        /* UDP = one datagram, done. TCP: parse once body looks
+           complete or peer closes; Roku/Samsung/Hue close (1.0). */
+        if (g_pwr_udp) { pwr_parse(); return; }
+        if (g_devs[g_pwr_idx].platform == PL_YEELIGHT &&
+            memchr(g_pwr_buf, '\n', g_pwr_len)) { pwr_parse(); return; }
+        if (g_pwr_len >= (int)sizeof(g_pwr_buf) - 1) { pwr_parse(); return; }
+        return;
+    }
+    if (r == 0) {                     /* peer closed */
+        if (g_pwr_len > 0) pwr_parse();
+        else pwr_finish(0, 0);
+        return;
+    }
+    /* r<0: would-block = wait for deadline; hard error = finish */
+    int e = net_errno();
+    if (e != SCE_NET_EAGAIN && e != SCE_NET_EWOULDBLOCK &&
+        e != SCE_NET_EINPROGRESS) {
+        if (g_pwr_len > 0) pwr_parse();
+        else pwr_finish(0, 0);
+    }
+}
+
+/* ---------------- pairing helpers ---------------- */
+static void pair_device(int idx) {
+    Device *d = &g_devs[idx];
+    char buf[4096]; int st = 0;
+    if (d->platform == PL_HUE) {
+        if (http_request(d->ip, 80, "POST", "/api",
+                         "{\"devicetype\":\"couchcommander#vita\"}",
+                         buf, sizeof(buf), &st) < 0) {
+            set_status("Hue unreachable at %s (stage %d err 0x%08x)", d->ip, g_net_last_stage, g_net_last_err);
+            return;
+        }
+        char user[160];
+        if (json_str(http_body(buf), "username", user, sizeof(user))) {
+            copy_str(d->token, sizeof(d->token), user);
+            save_config();
+            set_status("Hue paired! Add lights via Discover or set light id in Edit");
+        } else {
+            set_status("Press the bridge link button, then Pair again within 30s");
+        }
+    } else if (d->platform == PL_NANOLEAF) {
+        if (http_request(d->ip, 16021, "POST", "/api/v1/new", "",
+                         buf, sizeof(buf), &st) < 0) {
+            set_status("Nanoleaf unreachable at %s (stage %d err 0x%08x)", d->ip, g_net_last_stage, g_net_last_err);
+            return;
+        }
+        char tok[160];
+        if (json_str(http_body(buf), "auth_token", tok, sizeof(tok))) {
+            copy_str(d->token, sizeof(d->token), tok);
+            save_config();
+            set_status("Nanoleaf paired!");
+        } else {
+            set_status("Hold Nanoleaf power 5-7s until LED flashes, then Pair");
+        }
+    } else if (platform_is_adb(d->platform)) {
+        adb_close();
+        set_status(d->platform == PL_FIRE
+            ? "Fire TV: ADB debugging ON, then tick Always allow + Allow"
+            : "Android TV: ADB debugging ON, then tick Always allow + Allow");
+        draw_screen();
+        if (adb_connect(idx) == 0)
+            set_status("Paired with %s - key %s", d->name,
+                       g_adb_fingerprint);
+        /* failure status already set by adb_connect */
+    } else if (d->platform == PL_LG || d->platform == PL_SAMSUNG) {
+        session_close();
+        d->token[0] = 0;
+        save_config();
+        session_open(idx);
+        set_status("Pairing reset - approve on TV");
+    } else {
+        set_status("No pairing needed for %s", PLATFORM_NAMES[d->platform]);
+    }
+}
+
+/* ---------------- discovery ---------------- */
+typedef struct {
+    char name[64];
+    char ip[48];
+    int platform;
+    char extra[64];
+    char token[160];
+} Found;
+static Found g_found[MAX_FOUND];
+static int g_nfound = 0;
+
+static void found_add(const char *name, const char *ip, int platform,
+                      const char *extra, const char *token) {
+    if (!ip || !*ip) return;
+    for (int i = 0; i < g_nfound; i++)
+        if (!strcmp(g_found[i].ip, ip) && g_found[i].platform == platform
+            && !strcmp(g_found[i].extra, extra ? extra : ""))
+            return;
+    if (g_nfound >= MAX_FOUND) return;
+    Found *f = &g_found[g_nfound++];
+    copy_str(f->name, sizeof(f->name), name && *name ? name : PLATFORM_NAMES[platform]);
+    copy_str(f->ip, sizeof(f->ip), ip);
+    f->platform = platform;
+    copy_str(f->extra, sizeof(f->extra), extra ? extra : "");
+    copy_str(f->token, sizeof(f->token), token ? token : "");
+}
+static long long now_ms(void) {
+    return (long long)(sceKernelGetSystemTimeWide() / 1000);
+}
+static int net_errno(void) {
+    int *e = sceNetErrnoLoc();
+    return e ? *e : 0;
+}
+static int udp_listen_socket(int port, int broadcast) {
+    if (!g_net_ready) return -1;
+    int s = sceNetSocket("cc-disc", SCE_NET_AF_INET, SCE_NET_SOCK_DGRAM, SCE_NET_IPPROTO_UDP);
+    if (s < 0) {
+        boot_log("discovery socket failed rc=%d errno=0x%08x", s, net_errno());
+        return -1;
+    }
+    int one = 1;
+    /* Android sets reuse+broadcast on Govee and broadcast on the rest.
+       SO_NBIO is the important Vita difference: never let recvfrom park
+       the UI thread waiting for a reply that may not come. */
+    sceNetSetsockopt(s, SCE_NET_SOL_SOCKET, SCE_NET_SO_REUSEADDR, &one, sizeof(one));
+    sceNetSetsockopt(s, SCE_NET_SOL_SOCKET, SCE_NET_SO_REUSEPORT, &one, sizeof(one));
+    if (broadcast)
+        sceNetSetsockopt(s, SCE_NET_SOL_SOCKET, SCE_NET_SO_BROADCAST, &one, sizeof(one));
+    int nb = sceNetSetsockopt(s, SCE_NET_SOL_SOCKET, SCE_NET_SO_NBIO, &one, sizeof(one));
+    SceNetSockaddrIn a;
+    memset(&a, 0, sizeof(a));
+    a.sin_len = sizeof(a);
+    a.sin_family = SCE_NET_AF_INET;
+    a.sin_port = sceNetHtons((unsigned short)port);
+    a.sin_addr.s_addr = 0; /* INADDR_ANY */
+    int br = sceNetBind(s, (SceNetSockaddr *)&a, sizeof(a));
+    boot_log("discovery socket=%d bind port=%d rc=%d errno=0x%08x nbio rc=%d",
+             s, port, br, net_errno(), nb);
+    if (br < 0 && port != 0) {
+        /* A fixed reply port (Govee 4002 / mDNS 5353) is part of the
+           protocol; continuing unbound would silently miss replies. */
+        sceNetSocketClose(s);
+        return -1;
+    }
+    return s;
+}
+static int join_multicast(int s, const char *group) {
+    if (s < 0 || !g_net_ready) return -1;
+    SceNetIpMreq mreq;
+    memset(&mreq, 0, sizeof(mreq));
+    sceNetInetPton(SCE_NET_AF_INET, group, &mreq.imr_multiaddr);
+    /* Prefer the Wi-Fi interface explicitly; INADDR_ANY can pick a
+       dead interface on Vita and multicast then goes nowhere. */
+    if (g_local_ip[0])
+        sceNetInetPton(SCE_NET_AF_INET, g_local_ip, &mreq.imr_interface);
+    else
+        mreq.imr_interface.s_addr = 0;
+    int r = sceNetSetsockopt(s, SCE_NET_IPPROTO_IP, SCE_NET_IP_ADD_MEMBERSHIP,
+                             &mreq, sizeof(mreq));
+    boot_log("discovery join %s via %s rc=%d errno=0x%08x", group,
+             g_local_ip[0] ? g_local_ip : "0.0.0.0", r, net_errno());
+    return r;
+}
+static int disc_send(int sock, const char *ip, int port, const void *data, int len,
+                     const char *what) {
+    if (sock < 0) return -1;
+    SceNetSockaddrIn a; fill_addr(&a, ip, port);
+    int r = sceNetSendto(sock, data, len, 0, (SceNetSockaddr *)&a, sizeof(a));
+    boot_log("discovery send %s -> %s:%d len=%d rc=%d errno=0x%08x",
+             what, ip, port, len, r, net_errno());
+    return r;
+}
+static void subnet_broadcast(char *out, int cap) {
+    copy_str(out, cap, "255.255.255.255");
+    if (g_local_ip[0]) {
+        copy_str(out, cap, g_local_ip);
+        char *dot = strrchr(out, '.');
+        if (dot) strcpy(dot + 1, "255");
+    }
+}
+/* Android mergeTv(): one row per IP; a specific platform beats generic. */
+static void found_merge_tv(const char *name, const char *ip, int platform) {
+    for (int i = 0; i < g_nfound; i++) {
+        if (!strcmp(g_found[i].ip, ip)) {
+            /* Specific platform beats the generic "(ADB)" subnet guess,
+               exactly like Android mergeTv(). */
+            int old_generic = strstr(g_found[i].name, "(ADB)") != NULL;
+            int new_generic = strstr(name, "(ADB)") != NULL;
+            if ((old_generic && !new_generic) ||
+                (old_generic == new_generic &&
+                 strlen(name) > strlen(g_found[i].name))) {
+                copy_str(g_found[i].name, sizeof(g_found[i].name), name);
+                g_found[i].platform = platform;
+            }
+            return;
+        }
+    }
+    found_add(name, ip, platform, "", "");
+}
+/* Parse SSDP reply. TV classification/order ported from Android
+   discoverSsdp(); Hue/Nanoleaf/Yeelight parsing from SmartLightProtocol. */
+static void ssdp_handle(int want_platform, const char *resp, const char *sender_ip) {
+    char low[4096];
+    snprintf(low, sizeof(low), "%s", resp);
+    for (char *p = low; *p; p++) *p = tolower((unsigned char)*p);
+    if (platform_is_tv(want_platform)) {
+        if (strstr(low, "roku")) found_merge_tv("Roku TV", sender_ip, PL_ROKU);
+        else if (strstr(low, "samsung")) found_merge_tv("Samsung TV", sender_ip, PL_SAMSUNG);
+        else if (strstr(low, "webos") || strstr(low, "lge"))
+            found_merge_tv("LG TV", sender_ip, PL_LG);
+        else if (strstr(low, "fire tv") || strstr(low, "amazon") ||
+                 strstr(low, "insignia"))
+            found_merge_tv("Fire TV", sender_ip, PL_FIRE);
+        else if (strstr(low, "android") || strstr(low, "google"))
+            found_merge_tv("Android TV", sender_ip, PL_ANDROID);
+        return;
+    }
+    switch (want_platform) {
+    case PL_HUE:
+        if (strstr(low, "hue") || strstr(low, "ipbridge"))
+            found_add("Hue Bridge", sender_ip, PL_HUE, "1", "");
+        break;
+    case PL_NANOLEAF:
+        if (strstr(low, "nanoleaf"))
+            found_add("Nanoleaf", sender_ip, PL_NANOLEAF, "", "");
+        break;
+    case PL_YEELIGHT: {
+        const char *p = strstr(resp, "yeelight://");
+        if (p) {
+            char ip[48] = "", model[64] = "", id[64] = "", name[64] = "";
+            sscanf(p + 11, "%47[0-9.]", ip);
+            const char *h;
+            if ((h = strcasestr(resp, "\nmodel:"))) sscanf(h + 7, " %63[^\r\n]", model);
+            if ((h = strcasestr(resp, "\nid:"))) sscanf(h + 4, " %63[^\r\n]", id);
+            if ((h = strcasestr(resp, "\nname:"))) sscanf(h + 6, " %63[^\r\n]", name);
+            char label[64];
+            snprintf(label, sizeof(label), "%s", name[0] ? name :
+                     (model[0] ? model : "Yeelight"));
+            if (!name[0] && model[0]) {
+                char tmp[64]; snprintf(tmp, sizeof(tmp), "Yeelight %s", model);
+                copy_str(label, sizeof(label), tmp);
+            }
+            found_add(label, ip[0] ? ip : sender_ip, PL_YEELIGHT, model, id);
+        }
+        break;
+    }
+    default: break;
+    }
+}
+/* mDNS PTR query + classification ported from Android StreamingProtocol. */
+static int mdns_query(const char *service, unsigned char *out, int cap) {
+    int o = 0;
+    if (cap < 32) return 0;
+    memset(out, 0, 12); o = 12;
+    out[5] = 1; /* QDCOUNT */
+    const char *p = service;
+    while (*p) {
+        const char *dot = strchr(p, '.');
+        int len = dot ? (int)(dot - p) : (int)strlen(p);
+        if (o + 1 + len + 5 > cap) return 0;
+        out[o++] = (unsigned char)len;
+        memcpy(out + o, p, len); o += len;
+        if (!dot) break;
+        p = dot + 1;
+    }
+    out[o++] = 0;
+    out[o++] = 0; out[o++] = 12; /* PTR */
+    out[o++] = 0; out[o++] = 1;  /* IN */
+    return o;
+}
+static void mdns_handle(const unsigned char *buf, int len, const char *sender_ip) {
+    char text[4096];
+    int n = len < (int)sizeof(text) - 1 ? len : (int)sizeof(text) - 1;
+    memcpy(text, buf, n); text[n] = 0;
+    for (int i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)text[i];
+        text[i] = (c >= 32 && c < 127) ? tolower(c) : ' ';
+    }
+    if (strstr(text, "_amzn-wplay") || strstr(text, "amzn"))
+        found_merge_tv("Fire TV", sender_ip, PL_FIRE);
+    else if (strstr(text, "_androidtvremote"))
+        found_merge_tv("Android TV", sender_ip, PL_ANDROID);
+    else if (strstr(text, "_googlecast"))
+        found_merge_tv("Chromecast / Google TV", sender_ip, PL_ANDROID);
+    else if (strstr(text, "_roku"))
+        found_merge_tv("Roku TV", sender_ip, PL_ROKU);
+}
+static void draw_scanning(const char *label, float frac, int found);
+/* Short nonblocking HTTP identity probe (Android httpProbe timeouts). */
+static int http_probe_nb(const char *ip, int port, const char *path,
+                         char *buf, int cap, int timeout_ms) {
+    buf[0] = 0;
+    if (!g_net_ready) return -1;
+    int s = sceNetSocket("cc-probe", SCE_NET_AF_INET, SCE_NET_SOCK_STREAM, SCE_NET_IPPROTO_TCP);
+    if (s < 0) return -1;
+    int one = 1;
+    sceNetSetsockopt(s, SCE_NET_SOL_SOCKET, SCE_NET_SO_NBIO, &one, sizeof(one));
+    SceNetSockaddrIn a;
+    if (fill_addr(&a, ip, port) < 0) {
+        g_net_last_stage = 2;
+        boot_log("tcp bad ip '%s':%d", ip ? ip : "(null)", port);
+        sceNetSocketClose(s);
+        return -1;
+    }
+    long long deadline = now_ms() + timeout_ms;
+    int cr = sceNetConnect(s, (SceNetSockaddr *)&a, sizeof(a));
+    int eid = sceNetEpollCreate("cc-probe", 0);
+    if (eid >= 0) {
+        SceNetEpollEvent ev; memset(&ev, 0, sizeof(ev));
+        ev.events = SCE_NET_EPOLLOUT | SCE_NET_EPOLLERR | SCE_NET_EPOLLHUP;
+        ev.data.fd = s;
+        sceNetEpollControl(eid, SCE_NET_EPOLL_CTL_ADD, s, &ev);
+    }
+    while (cr < 0 && now_ms() < deadline) {
+        if (eid >= 0) {
+            SceNetEpollEvent ev;
+            if (sceNetEpollWait(eid, &ev, 1, 50) > 0) break;
+        } else sceKernelDelayThread(10 * 1000);
+        int err = 0; unsigned int elen = sizeof(err);
+        if (sceNetGetsockopt(s, SCE_NET_SOL_SOCKET, SCE_NET_SO_ERROR, &err, &elen) >= 0 && err)
+            break;
+    }
+    int err = 0; unsigned int elen = sizeof(err);
+    sceNetGetsockopt(s, SCE_NET_SOL_SOCKET, SCE_NET_SO_ERROR, &err, &elen);
+    if (cr < 0 && err != 0) {
+        if (eid >= 0) sceNetEpollDestroy(eid);
+        sceNetSocketClose(s);
+        return -1;
+    }
+    char req[512];
+    int rn = snprintf(req, sizeof(req), "GET %s HTTP/1.0\r\nHost: %s\r\n\r\n", path, ip);
+    int sent = 0, total = 0;
+    while (now_ms() < deadline && total < cap - 1) {
+        if (sent < rn) {
+            int r = sceNetSend(s, req + sent, rn - sent, SCE_NET_MSG_DONTWAIT);
+            if (r > 0) sent += r;
+        } else {
+            int r = sceNetRecv(s, buf + total, cap - 1 - total, SCE_NET_MSG_DONTWAIT);
+            if (r > 0) { total += r; buf[total] = 0; continue; }
+            if (r == 0) break;
+        }
+        if (eid >= 0) {
+            SceNetEpollEvent ev;
+            sceNetEpollWait(eid, &ev, 1, 50);
+        } else sceKernelDelayThread(10 * 1000);
+    }
+    buf[total] = 0;
+    if (eid >= 0) sceNetEpollDestroy(eid);
+    sceNetSocketClose(s);
+    return total;
+}
+/* Android discoverSubnet() fallback, Vita-sized: batches of nonblocking
+   TCP connects (250ms, as Android portOpen) to the preferred TV port,
+   then the same HTTP identity probes. Only runs if UDP found nothing,
+   so the common case stays at Android's 3.5s SSDP window. */
+static int subnet_scan_tv(int platform, int *cancelled) {
+    if (!g_local_ip[0]) return 0;
+    char prefix[48]; copy_str(prefix, sizeof(prefix), g_local_ip);
+    char *dot = strrchr(prefix, '.');
+    if (!dot) return 0;
+    *dot = 0;
+    int port = platform == PL_ROKU ? 8060 :
+               platform == PL_SAMSUNG ? 8001 :
+               platform_is_adb(platform) ? ADB_PORT : 3000;
+    boot_log("discovery subnet scan %s.0/24 port=%d", prefix, port);
+    SceCtrlData pad0; memset(&pad0, 0, sizeof(pad0));
+    sceCtrlPeekBufferPositive(0, &pad0, 1);
+    int circle_was_down = (pad0.buttons & SCE_CTRL_CIRCLE) != 0;
+    for (int base = 1; base <= 254 && !*cancelled; base += 32) {
+        int socks[32]; char ips[32][48]; int ns = 0;
+        int eid = sceNetEpollCreate("cc-subnet", 0);
+        for (int i = 0; i < 32 && base + i <= 254; i++) {
+            snprintf(ips[ns], sizeof(ips[ns]), "%s.%d", prefix, base + i);
+            if (!strcmp(ips[ns], g_local_ip)) continue;
+            int s = sceNetSocket("cc-scan", SCE_NET_AF_INET, SCE_NET_SOCK_STREAM,
+                                 SCE_NET_IPPROTO_TCP);
+            if (s < 0) continue;
+            int one = 1;
+            sceNetSetsockopt(s, SCE_NET_SOL_SOCKET, SCE_NET_SO_NBIO, &one, sizeof(one));
+            SceNetSockaddrIn a; fill_addr(&a, ips[ns], port);
+            sceNetConnect(s, (SceNetSockaddr *)&a, sizeof(a));
+            if (eid >= 0) {
+                SceNetEpollEvent ev; memset(&ev, 0, sizeof(ev));
+                ev.events = SCE_NET_EPOLLOUT | SCE_NET_EPOLLERR | SCE_NET_EPOLLHUP;
+                ev.data.fd = s;
+                sceNetEpollControl(eid, SCE_NET_EPOLL_CTL_ADD, s, &ev);
+            }
+            socks[ns++] = s;
+        }
+        long long deadline = now_ms() + 250;
+        while (now_ms() < deadline) {
+            SceCtrlData pad; memset(&pad, 0, sizeof(pad));
+            sceCtrlPeekBufferPositive(0, &pad, 1);
+            int down = (pad.buttons & SCE_CTRL_CIRCLE) != 0;
+            if (down && !circle_was_down) { *cancelled = 1; break; }
+            circle_was_down = down;
+            char label[96];
+            snprintf(label, sizeof(label), "Checking TV ports on %s.0/24...", prefix);
+            theme_anim_pump();
+            draw_scanning(label, (base - 1) / 254.0f, g_nfound);
+            if (eid >= 0) {
+                SceNetEpollEvent evs[32];
+                sceNetEpollWait(eid, evs, 32, 50);
+            } else sceKernelDelayThread(20 * 1000);
+        }
+        for (int i = 0; i < ns; i++) {
+            int err = 1; unsigned int elen = sizeof(err);
+            sceNetGetsockopt(socks[i], SCE_NET_SOL_SOCKET, SCE_NET_SO_ERROR, &err, &elen);
+            sceNetSocketClose(socks[i]);
+            if (*cancelled || err != 0) continue;
+            char body[8192];
+            if (platform == PL_ROKU) {
+                int n = http_probe_nb(ips[i], 8060, "/query/device-info",
+                                      body, sizeof(body), 700);
+                char low[8192]; snprintf(low, sizeof(low), "%s", body);
+                for (char *p = low; *p; p++) *p = tolower((unsigned char)*p);
+                if (n > 0 && (strstr(low, "device-info") || strstr(low, "roku"))) {
+                    char name[64] = "";
+                    const char *t = strstr(body, "<user-device-name>");
+                    if (t) sscanf(t + 18, "%63[^<]", name);
+                    char label[96];
+                    snprintf(label, sizeof(label), "%s%s%s", "Roku TV",
+                             name[0] ? " (" : "", name[0] ? name : "");
+                    if (name[0]) strncat(label, ")", sizeof(label) - strlen(label) - 1);
+                    found_merge_tv(label, ips[i], PL_ROKU);
+                    boot_log("discovery subnet hit %s %s", ips[i], label);
+                }
+            } else if (platform == PL_SAMSUNG) {
+                int n = http_probe_nb(ips[i], 8001, "/api/v2/", body, sizeof(body), 700);
+                char low[8192]; snprintf(low, sizeof(low), "%s", body);
+                for (char *p = low; *p; p++) *p = tolower((unsigned char)*p);
+                if (n > 0 && (strstr(low, "samsung") || strstr(low, "tizen")
+                              || strstr(body, "\"device\""))) {
+                    char name[64] = ""; json_str(body, "name", name, sizeof(name));
+                    char label[96];
+                    snprintf(label, sizeof(label), "Samsung TV%s%s%s",
+                             name[0] ? " (" : "", name, name[0] ? ")" : "");
+                    found_merge_tv(label, ips[i], PL_SAMSUNG);
+                    boot_log("discovery subnet hit %s %s", ips[i], label);
+                }
+            } else if (platform_is_adb(platform)) {
+                /* Open 5555 = Fire/Android with ADB debugging on.
+                   No identity probe: connecting would start AUTH and
+                   could pop the Allow prompt during a mere scan.
+                   Platform is a guess -- prefer what the user picked. */
+                const char *label = platform == PL_FIRE
+                    ? "Fire TV (ADB)" : "Android / Fire TV (ADB)";
+                found_merge_tv(label, ips[i], platform);
+                boot_log("discovery subnet hit %s %s", ips[i], label);
+            } else if (platform == PL_LG) {
+                int n = http_probe_nb(ips[i], 3000, "/", body, sizeof(body), 700);
+                char low[8192]; snprintf(low, sizeof(low), "%s", body);
+                for (char *p = low; *p; p++) *p = tolower((unsigned char)*p);
+                if (n >= 0 && (strstr(low, "webos") || strstr(low, "lg") || n == 0)) {
+                    found_merge_tv("LG TV", ips[i], PL_LG);
+                    boot_log("discovery subnet hit %s LG TV", ips[i]);
+                }
+            }
+        }
+        if (eid >= 0) sceNetEpollDestroy(eid);
+    }
+    boot_log("discovery subnet done found=%d cancelled=%d", g_nfound, *cancelled);
+    return g_nfound;
+}
+/* Discovery ported from Android: same probes, ports, payloads, parse
+   rules and 3.5s window (mDNS 4s), adapted to Vita nonblocking sockets
+   + sceNetEpollWait so the UI never parks in recvfrom. */
+static int discover(int platform) {
+    g_nfound = 0;
+    boot_log("discovery start platform=%s net_ready=%d",
+             PLATFORM_NAMES[platform], g_net_ready);
+    if (!g_net_ready) return 0;
+    net_refresh_ip();
+    char bcast[48]; subnet_broadcast(bcast, sizeof(bcast));
+    boot_log("discovery local_ip=%s subnet_bcast=%s",
+             g_local_ip[0] ? g_local_ip : "(none)", bcast);
+    int is_tv = platform_is_tv(platform);
+    int sock = -1, mdns_sock = -1;
+    if (platform == PL_GOVEE) sock = udp_listen_socket(4002, 1);
+    else sock = udp_listen_socket(0, 1);
+    if (sock < 0) return 0;
+    if (platform == PL_GOVEE) join_multicast(sock, "239.255.255.250");
+    if (is_tv) {
+        mdns_sock = udp_listen_socket(5353, 1);
+        if (mdns_sock >= 0) join_multicast(mdns_sock, "224.0.0.251");
+    }
+    int eid = sceNetEpollCreate("cc-disc", 0);
+    boot_log("discovery epoll=%d errno=0x%08x", eid, net_errno());
+    if (eid >= 0) {
+        SceNetEpollEvent ev; memset(&ev, 0, sizeof(ev));
+        ev.events = SCE_NET_EPOLLIN | SCE_NET_EPOLLERR | SCE_NET_EPOLLHUP;
+        ev.data.fd = sock;
+        boot_log("discovery epoll add main rc=%d",
+                 sceNetEpollControl(eid, SCE_NET_EPOLL_CTL_ADD, sock, &ev));
+        if (mdns_sock >= 0) {
+            ev.data.fd = mdns_sock;
+            boot_log("discovery epoll add mdns rc=%d",
+                     sceNetEpollControl(eid, SCE_NET_EPOLL_CTL_ADD, mdns_sock, &ev));
+        }
+    }
+    /* Probe payloads, exactly as Android builds them. */
+    char msg[1024];
+    unsigned char lifx_pkt[36]; int lifx_len = 0;
+    if (platform == PL_LIFX) lifx_len = lifx_packet(lifx_pkt, 2, NULL, NULL, 0, 0);
+    long long start = now_ms();
+    long long deadline = start + (is_tv ? 4000 : 3500); /* Android windows */
+    int sends = 0;
+    long long next_send = start;
+    int cancelled = 0, replies = 0;
+    SceCtrlData pad0; memset(&pad0, 0, sizeof(pad0));
+    sceCtrlPeekBufferPositive(0, &pad0, 1);
+    int circle_was_down = (pad0.buttons & SCE_CTRL_CIRCLE) != 0;
+    char label[96];
+    snprintf(label, sizeof(label), "Searching for %s...", PLATFORM_NAMES[platform]);
+    while (now_ms() < deadline && !cancelled) {
+        long long now = now_ms();
+        /* Android resends light probes up to 3x inside the window;
+           SSDP/mDNS get a second burst halfway for packet loss. */
+        int want_sends = is_tv ? 2 : 3;
+        if (sends < want_sends && now >= next_send) {
+            if (platform == PL_GOVEE) {
+                const char *scan = "{\"msg\":{\"cmd\":\"scan\",\"data\":{\"account_topic\":\"reserve\"}}}";
+                disc_send(sock, "239.255.255.250", 4001, scan, strlen(scan), "govee-scan");
+                disc_send(sock, "255.255.255.255", 4001, scan, strlen(scan), "govee-scan-bcast");
+            } else if (platform == PL_WIZ) {
+                const char *q = "{\"id\":1,\"method\":\"getPilot\",\"params\":{}}";
+                disc_send(sock, "255.255.255.255", 38899, q, strlen(q), "wiz-getPilot");
+                if (strcmp(bcast, "255.255.255.255"))
+                    disc_send(sock, bcast, 38899, q, strlen(q), "wiz-getPilot-subnet");
+            } else if (platform == PL_LIFX) {
+                disc_send(sock, "255.255.255.255", 56700, lifx_pkt, lifx_len, "lifx-GetService");
+                if (strcmp(bcast, "255.255.255.255"))
+                    disc_send(sock, bcast, 56700, lifx_pkt, lifx_len, "lifx-GetService-subnet");
+            } else if (platform == PL_YEELIGHT) {
+                const char *q = "M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1982\r\n"
+                                "MAN: \"ssdp:discover\"\r\nST: wifi_bulb\r\n\r\n";
+                disc_send(sock, "239.255.255.250", 1982, q, strlen(q), "yeelight-search");
+                disc_send(sock, "255.255.255.255", 1982, q, strlen(q), "yeelight-search-bcast");
+            } else if (is_tv) {
+                static const char *sts[] = {
+                    "roku:ecp", "urn:dial-multiscreen-org:service:dial:1",
+                    "urn:schemas-upnp-org:device:MediaRenderer:1", "ssdp:all"
+                };
+                for (int i = 0; i < 4; i++) {
+                    snprintf(msg, sizeof(msg),
+                        "M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\n"
+                        "MAN: \"ssdp:discover\"\r\nMX: 2\r\nST: %s\r\n\r\n", sts[i]);
+                    disc_send(sock, "239.255.255.250", 1900, msg, strlen(msg), "ssdp");
+                    disc_send(sock, "255.255.255.255", 1900, msg, strlen(msg), "ssdp-bcast");
+                }
+                if (mdns_sock >= 0) {
+                    static const char *svcs[] = {
+                        "_amzn-wplay._tcp.local", "_androidtvremote2._tcp.local",
+                        "_googlecast._tcp.local", "_roku._tcp.local"
+                    };
+                    for (int i = 0; i < 4; i++) {
+                        unsigned char q[128];
+                        int qn = mdns_query(svcs[i], q, sizeof(q));
+                        if (qn) disc_send(mdns_sock, "224.0.0.251", 5353, q, qn, "mdns");
+                    }
+                }
+            } else { /* Hue / Nanoleaf SSDP (Vita addition; Android is manual/cloud) */
+                const char *st = platform == PL_HUE
+                    ? "urn:schemas-upnp-org:device:Basic:1" : "nanoleaf_aurora:light";
+                snprintf(msg, sizeof(msg),
+                    "M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\n"
+                    "MAN: \"ssdp:discover\"\r\nMX: 2\r\nST: %s\r\n\r\n", st);
+                disc_send(sock, "239.255.255.250", 1900, msg, strlen(msg), "ssdp");
+                disc_send(sock, "255.255.255.255", 1900, msg, strlen(msg), "ssdp-bcast");
+            }
+            sends++;
+            next_send = now + (is_tv ? 1750 : 700);
+        }
+        theme_anim_pump();
+        draw_scanning(label, (float)(now - start) / (float)(deadline - start), g_nfound);
+        SceCtrlData pad; memset(&pad, 0, sizeof(pad));
+        sceCtrlPeekBufferPositive(0, &pad, 1);
+        int down = (pad.buttons & SCE_CTRL_CIRCLE) != 0;
+        if (down && !circle_was_down) { cancelled = 1; break; }
+        circle_was_down = down;
+        if (eid >= 0) {
+            SceNetEpollEvent evs[4];
+            int er = sceNetEpollWait(eid, evs, 4, 50);
+            if (er < 0) sceKernelDelayThread(16 * 1000);
+        } else sceKernelDelayThread(16 * 1000);
+        /* Drain everything queued on both sockets, nonblocking. */
+        for (int which = 0; which < 2; which++) {
+            int s = which == 0 ? sock : mdns_sock;
+            if (s < 0) continue;
+            for (;;) {
+                unsigned char buf[4096];
+                SceNetSockaddrIn from; unsigned int fromlen = sizeof(from);
+                memset(&from, 0, sizeof(from));
+                int r = sceNetRecvfrom(s, buf, sizeof(buf) - 1,
+                                       SCE_NET_MSG_DONTWAIT,
+                                       (SceNetSockaddr *)&from, &fromlen);
+                if (r <= 0) break;
+                buf[r] = 0;
+                replies++;
+                unsigned int ipn = from.sin_addr.s_addr;
+                char sender[48];
+                snprintf(sender, sizeof(sender), "%u.%u.%u.%u",
+                         ipn & 0xFF, (ipn >> 8) & 0xFF,
+                         (ipn >> 16) & 0xFF, (ipn >> 24) & 0xFF);
+                boot_log("discovery reply %s from %s len=%d found=%d",
+                         which ? "mdns" : "main", sender, r, g_nfound);
+                if (which == 1) { mdns_handle(buf, r, sender); continue; }
+                if (platform == PL_GOVEE) {
+                    if (!strstr((char *)buf, "\"scan\"")) continue;
+                    char sku[32] = "", ip[48] = "", devid[64] = "";
+                    json_str((char *)buf, "sku", sku, sizeof(sku));
+                    json_str((char *)buf, "ip", ip, sizeof(ip));
+                    json_str((char *)buf, "device", devid, sizeof(devid));
+                    if (!ip[0] && !sku[0]) continue;
+                    char name[64];
+                    snprintf(name, sizeof(name), "Govee %s", sku[0] ? sku : "light");
+                    found_add(name, ip[0] ? ip : sender, PL_GOVEE, sku, devid);
+                } else if (platform == PL_WIZ) {
+                    if (strstr((char *)buf, "getPilot")) {
+                        char mac[32] = "";
+                        json_str((char *)buf, "mac", mac, sizeof(mac));
+                        found_add("WiZ light", sender, PL_WIZ, "", mac);
+                    }
+                } else if (platform == PL_LIFX) {
+                    if (r >= 36) {
+                        int type = buf[32] | (buf[33] << 8);
+                        if (type == 3) {
+                            unsigned char pkt[36];
+                            int n = lifx_packet(pkt, 101, buf + 8, NULL, 0, 1);
+                            disc_send(sock, sender, 56700, pkt, n, "lifx-GetColor");
+                            char serial[16];
+                            snprintf(serial, sizeof(serial), "%02x%02x%02x%02x%02x%02x",
+                                     buf[8], buf[9], buf[10], buf[11], buf[12], buf[13]);
+                            found_add("LIFX light", sender, PL_LIFX, "", serial);
+                        } else if (type == 107 && r >= 36 + 52) {
+                            char serial[16], lbl[33];
+                            snprintf(serial, sizeof(serial), "%02x%02x%02x%02x%02x%02x",
+                                     buf[8], buf[9], buf[10], buf[11], buf[12], buf[13]);
+                            memcpy(lbl, buf + 36 + 20, 32); lbl[32] = 0;
+                            for (int i = 0; i < g_nfound; i++)
+                                if (!strcmp(g_found[i].token, serial) && lbl[0])
+                                    copy_str(g_found[i].name, sizeof(g_found[i].name), lbl);
+                        }
+                    }
+                } else {
+                    ssdp_handle(platform, (char *)buf, sender);
+                }
+            }
+        }
+    }
+    if (eid >= 0) sceNetEpollDestroy(eid);
+    sceNetSocketClose(sock);
+    if (mdns_sock >= 0) sceNetSocketClose(mdns_sock);
+    boot_log("discovery udp done replies=%d found=%d cancelled=%d elapsed=%lldms",
+             replies, g_nfound, cancelled, now_ms() - start);
+    if (is_tv && !cancelled) {
+        int have_want = 0;
+        for (int i = 0; i < g_nfound; i++)
+            if (g_found[i].platform == platform ||
+                (platform_is_adb(platform) &&
+                 platform_is_adb(g_found[i].platform)))
+                have_want = 1;
+        if (!have_want)
+            subnet_scan_tv(platform, &cancelled);
+    }
+    boot_log("discovery done platform=%s found=%d cancelled=%d",
+             PLATFORM_NAMES[platform], g_nfound, cancelled);
+    if (cancelled) set_status("Search cancelled - %d found", g_nfound);
+    return g_nfound;
+}
+
+/* Broadcast a Govee LAN payload to subnet + global broadcast.
+   Fallback when the stored IP is host-down (stale DHCP) but the
+   light is alive on this LAN at a new address. */
+static int govee_broadcast_send(const char *body) {
+    net_refresh_ip();
+    char bcast[48]; subnet_broadcast(bcast, sizeof(bcast));
+    int ok = udp_send(bcast, 4003, body, strlen(body), 1);
+    if (strcmp(bcast, "255.255.255.255"))
+        udp_send("255.255.255.255", 4003, body, strlen(body), 1);
+    boot_log("govee broadcast send via %s rc=%d", bcast, ok);
+    return ok;
+}
+/* Re-scan for one Govee light and update its stored IP if DHCP
+   moved it. Match by device id (token) first, else unique sku.
+   Returns 0 if found (IP updated/saved), -1 if not seen. */
+static long long g_last_rediscover_ms[MAX_DEVICES];
+static int govee_rediscover(int idx) {
+    if (idx < 0 || idx >= g_ndevs || !g_net_ready) return -1;
+    long long now = now_ms();
+    if (g_last_rediscover_ms[idx] &&
+        now - g_last_rediscover_ms[idx] < 20000) {
+        boot_log("govee rediscover skipped (cooldown) dev=%d", idx);
+        return -1;
+    }
+    g_last_rediscover_ms[idx] = now;
+    Device *d = &g_devs[idx];
+    net_refresh_ip();
+    char bcast[48]; subnet_broadcast(bcast, sizeof(bcast));
+    boot_log("govee rediscover dev=%d name=%s sku=%s old_ip=%s local=%s",
+             idx, d->name, d->extra, d->ip,
+             g_local_ip[0] ? g_local_ip : "(none)");
+    int sock = udp_listen_socket(4002, 1);
+    if (sock < 0) return -1;
+    join_multicast(sock, "239.255.255.250");
+    const char *scan = "{\"msg\":{\"cmd\":\"scan\",\"data\":{\"account_topic\":\"reserve\"}}";
+    char found_ip[48] = "", sku_ip[48] = "";
+    int sku_hits = 0;
+    long long start = now_ms(), deadline = start + 2800, next_send = start;
+    while (now_ms() < deadline && !found_ip[0]) {
+        long long t = now_ms();
+        if (t >= next_send) {
+            disc_send(sock, "239.255.255.250", 4001, scan, strlen(scan), "govee-rescan");
+            disc_send(sock, "255.255.255.255", 4001, scan, strlen(scan), "govee-rescan-bcast");
+            if (strcmp(bcast, "255.255.255.255"))
+                disc_send(sock, bcast, 4001, scan, strlen(scan), "govee-rescan-subnet");
+            next_send = t + 700;
+        }
+        theme_anim_pump();
+        draw_scanning("Re-finding light...", (float)(t - start) / 2800.0f, 0);
+        unsigned char buf[4096];
+        SceNetSockaddrIn from; unsigned int fromlen = sizeof(from);
+        memset(&from, 0, sizeof(from));
+        int r = sceNetRecvfrom(sock, buf, sizeof(buf) - 1,
+                               SCE_NET_MSG_DONTWAIT,
+                               (SceNetSockaddr *)&from, &fromlen);
+        if (r <= 0) { sceKernelDelayThread(30 * 1000); continue; }
+        buf[r] = 0;
+        if (!strstr((char *)buf, "\"scan\"")) continue;
+        char sku[32] = "", ip[48] = "", devid[160] = "";
+        json_str((char *)buf, "sku", sku, sizeof(sku));
+        json_str((char *)buf, "ip", ip, sizeof(ip));
+        json_str((char *)buf, "device", devid, sizeof(devid));
+        if (!ip[0]) {
+            unsigned int ipn = from.sin_addr.s_addr;
+            snprintf(ip, sizeof(ip), "%u.%u.%u.%u", ipn & 0xFF,
+                     (ipn >> 8) & 0xFF, (ipn >> 16) & 0xFF, (ipn >> 24) & 0xFF);
+        }
+        boot_log("govee rediscover reply sku=%s ip=%s dev_match=%d",
+                 sku, ip, (d->token[0] && devid[0] &&
+                           !strcasecmp(devid, d->token)) ? 1 : 0);
+        if (d->token[0] && devid[0] && !strcasecmp(devid, d->token)) {
+            copy_str(found_ip, sizeof(found_ip), ip);
+            if (!d->extra[0] && sku[0])
+                copy_str(d->extra, sizeof(d->extra), sku);
+        } else if (d->extra[0] && sku[0] && !strcasecmp(sku, d->extra)) {
+            sku_hits++;
+            copy_str(sku_ip, sizeof(sku_ip), ip);
+            if (!d->token[0] && devid[0])
+                copy_str(d->token, sizeof(d->token), devid);
+        }
+    }
+    sceNetSocketClose(sock);
+    if (!found_ip[0] && sku_hits == 1)
+        copy_str(found_ip, sizeof(found_ip), sku_ip);
+    if (!found_ip[0]) {
+        boot_log("govee rediscover: not seen (sku_hits=%d) - light off Wi-Fi or LAN Control off?",
+                 sku_hits);
+        return -1;
+    }
+    if (strcmp(d->ip, found_ip)) {
+        boot_log("govee rediscover: IP %s -> %s", d->ip, found_ip);
+        copy_str(d->ip, sizeof(d->ip), found_ip);
+        set_status("%s moved to %s - updated", d->name, d->ip);
+    } else {
+        boot_log("govee rediscover: same IP %s (host down at ARP layer)", d->ip);
+    }
+    save_config();
+    return 0;
+}
+
+/* ---------------- config persistence ---------------- */
+static void sanitize_field(char *s) {
+    for (char *p = s; *p; p++)
+        if (*p == '\t' || *p == '\n' || *p == '\r') *p = ' ';
+}
+static void save_config(void) {
+    sceIoMkdir(DATA_DIR, 0777);
+    SceUID fd = sceIoOpen(CONFIG_PATH, SCE_O_WRONLY | SCE_O_CREAT | SCE_O_TRUNC, 0666);
+    if (fd < 0) return;
+    char line[1024];
+    /* Trailing auto_update + last_update_check fields (v01.18):
+       older builds ignore them, older configs default ON/never. */
+    int n = snprintf(line, sizeof(line),
+                     "settings\t%d\t%d\t%d\t%d\t%d\t%d\t%lld\n",
+                     g_theme, g_accent, g_animations, g_theme_speed,
+                     g_lr_mode, g_auto_update, g_last_update_check);
+    sceIoWrite(fd, line, n);
+    if (g_govee_key[0]) {
+        sanitize_field(g_govee_key);
+        n = snprintf(line, sizeof(line), "govee_key\t%s\n", g_govee_key);
+        if (n > (int)sizeof(line)) n = sizeof(line);
+        if (n > 0) sceIoWrite(fd, line, n);
+    }
+    for (int i = 0; i < g_ndevs; i++) {
+        Device *d = &g_devs[i];
+        if (d->platform < 0 || d->platform >= PL_COUNT) continue;
+        sanitize_field(d->name); sanitize_field(d->room);
+        sanitize_field(d->ip); sanitize_field(d->extra);
+        sanitize_field(d->token); sanitize_field(d->mac);
+        n = snprintf(line, sizeof(line),
+            "device\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%d\t%d\t%d\t%d\t%d\n",
+            PLATFORM_KEYS[d->platform], d->name, d->ip, d->room, d->extra,
+            d->token, d->mac, d->assumed_on, d->brightness, d->r, d->g, d->b);
+        if (n > (int)sizeof(line)) n = sizeof(line);
+        if (n > 0) sceIoWrite(fd, line, n);
+    }
+    sceIoClose(fd);
+}
+static int platform_from_key(const char *k) {
+    for (int i = 0; i < PL_COUNT; i++)
+        if (!strcmp(k, PLATFORM_KEYS[i])) return i;
+    return -1;
+}
+static void load_config(void) {
+    SceUID fd = sceIoOpen(CONFIG_PATH, SCE_O_RDONLY, 0);
+    if (fd < 0) return;
+    static char buf[65536];
+    int total = 0, r;
+    while (total < (int)sizeof(buf) - 1 &&
+           (r = sceIoRead(fd, buf + total, sizeof(buf) - 1 - total)) > 0)
+        total += r;
+    buf[total] = 0;
+    sceIoClose(fd);
+    char *saveptr = NULL;
+    for (char *line = strtok_r(buf, "\n", &saveptr); line;
+         line = strtok_r(NULL, "\n", &saveptr)) {
+        /* Manual tab split preserving empty fields: strtok_r would
+           collapse consecutive tabs, shifting room/extra/token/mac
+           whenever a field is blank (the common case). */
+        char *f[16]; int nf = 0;
+        f[nf++] = line;
+        for (char *q = line; *q && nf < 16; q++) {
+            if (*q == '\t') { *q = 0; f[nf++] = q + 1; }
+        }
+        if (nf >= 3 && !strcmp(f[0], "settings")) {
+            g_theme = clampi(atoi(f[1]), 0, 2);
+            g_accent = clampi(atoi(f[2]), 0, N_ACCENTS - 1);
+            if (nf >= 4) g_animations = atoi(f[3]) ? 1 : 0;
+            if (nf >= 5) g_theme_speed = clampi(atoi(f[4]), 0, 2);
+            if (nf >= 6) g_lr_mode = clampi(atoi(f[5]), 0, 3);
+            if (nf >= 7) g_auto_update = atoi(f[6]) ? 1 : 0;
+            if (nf >= 8) g_last_update_check = atoll(f[7]);
+        } else if (nf >= 2 && !strcmp(f[0], "govee_key")) {
+            copy_str(g_govee_key, sizeof(g_govee_key), f[1]);
+        } else if (nf >= 8 && !strcmp(f[0], "device") && g_ndevs < MAX_DEVICES) {
+            int p = platform_from_key(f[1]);
+            if (p < 0) continue;
+            Device *d = &g_devs[g_ndevs];
+            memset(d, 0, sizeof(*d));
+            d->platform = p;
+            d->kind = platform_is_tv(p) ? KIND_TV : KIND_LIGHT;
+            copy_str(d->name, sizeof(d->name), f[2]);
+            copy_str(d->ip, sizeof(d->ip), f[3]);
+            copy_str(d->room, sizeof(d->room), f[4]);
+            copy_str(d->extra, sizeof(d->extra), f[5]);
+            copy_str(d->token, sizeof(d->token), f[6]);
+            copy_str(d->mac, sizeof(d->mac), f[7]);
+            d->assumed_on = nf > 8 ? atoi(f[8]) : 0;
+            d->brightness = nf > 9 ? clampi(atoi(f[9]), 1, 100) : 100;
+            d->r = nf > 10 ? atoi(f[10]) : 255;
+            d->g = nf > 11 ? atoi(f[11]) : 255;
+            d->b = nf > 12 ? atoi(f[12]) : 255;
+            g_ndevs++;
+        }
+    }
+}
+static int add_device(int platform, const char *name, const char *ip,
+                      const char *extra, const char *token) {
+    if (g_ndevs >= MAX_DEVICES) { set_status("Device list full"); return -1; }
+    Device *d = &g_devs[g_ndevs];
+    memset(d, 0, sizeof(*d));
+    d->platform = platform;
+    d->kind = platform_is_tv(platform) ? KIND_TV : KIND_LIGHT;
+    copy_str(d->name, sizeof(d->name), name);
+    copy_str(d->ip, sizeof(d->ip), ip);
+    copy_str(d->extra, sizeof(d->extra), extra ? extra : "");
+    copy_str(d->token, sizeof(d->token), token ? token : "");
+    d->brightness = 100; d->r = d->g = d->b = 255;
+    int idx = g_ndevs++;
+    /* learn MAC for WoL where cheap */
+    if (platform == PL_ROKU) {
+        char buf[4096]; int st = 0;
+        if (http_request(ip, 8060, "GET", "/query/device-info", "",
+                         buf, sizeof(buf), &st) > 0) {
+            find_mac(http_body(buf), d->mac, sizeof(d->mac));
+            char nm[64];
+            if (json_str(http_body(buf), "user-device-name", nm, sizeof(nm)) && nm[0])
+                copy_str(d->name, sizeof(d->name), nm);
+            /* device-info is XML: <user-device-name>..</...> */
+            const char *p = strstr(buf, "<user-device-name>");
+            if (p) {
+                p += 18;
+                const char *e = strchr(p, '<');
+                if (e && e > p) snprintf(d->name, sizeof(d->name), "%.*s", (int)(e - p), p);
+            }
+        }
+    } else if (platform == PL_SAMSUNG) {
+        char buf[4096]; int st = 0;
+        if (http_request(ip, 8001, "GET", "/api/v2/", "",
+                         buf, sizeof(buf), &st) > 0)
+            find_mac(http_body(buf), d->mac, sizeof(d->mac));
+    }
+    save_config();
+    set_status("Added %s", d->name);
+    return idx;
+}
+
+/* ---------------- UI framework (immediate mode) ---------------- */
+static vita2d_pgf *g_font = NULL;
+enum Screen {
+    SCR_HOME, SCR_ADD_PLATFORM, SCR_ADD_METHOD, SCR_FOUND,
+    SCR_PAD, SCR_LIGHT, SCR_SETTINGS, SCR_EDIT, SCR_KEYBOARD, SCR_ABOUT,
+    SCR_THEMES, SCR_SCENES
+};
+static int g_screen = SCR_HOME;
+static int g_focus = 0;          /* focused button id within screen list */
+static int g_sel_dev = -1;       /* device open in pad/light/edit */
+static int g_add_platform = PL_ROKU;
+static char g_room_filter[32] = "";   /* "" = All */
+static int g_scroll = 0;
+
+/* ---- animation state (all time-based; vsync-paced by vita2d swap) ---- */
+static int g_anim_screen = -1;
+static long long g_screen_start = 0;
+static int g_transition_dir = 1;
+static long long g_room_start = 0;
+static int g_press_id = -1, g_press_screen = -1;
+static long long g_press_start = 0;
+static int g_draw_dx = 0, g_draw_dy = 0;      /* whole-screen push offset */
+static int g_local_dx = 0, g_local_dy = 0;    /* per-card/chip cascade offset */
+static int g_local_alpha = 255;
+static float clampf01(float v) { return v < 0 ? 0 : (v > 1 ? 1 : v); }
+static float ease_out(float t) { t = clampf01(t); float u = 1 - t; return 1 - u * u * u; }
+static unsigned int color_alpha(unsigned int c, int alpha) {
+    int a = (int)((c >> 24) & 0xFF) * clampi(alpha, 0, 255) / 255;
+    return (c & 0x00FFFFFFu) | ((unsigned int)a << 24);
+}
+static void drect(int x, int y, int w, int h, unsigned int color) {
+    if (w <= 0 || h <= 0) return;
+    vita2d_draw_rectangle(x + g_draw_dx + g_local_dx,
+                          y + g_draw_dy + g_local_dy, w, h,
+                          color_alpha(color, g_local_alpha));
+}
+static void dcircle(int x, int y, int r, unsigned int color) {
+    if (r <= 0) return;
+    vita2d_draw_fill_circle(x + g_draw_dx + g_local_dx,
+                            y + g_draw_dy + g_local_dy, r,
+                            color_alpha(color, g_local_alpha));
+}
+static int screen_depth(int scr) {
+    switch (scr) {
+    case SCR_HOME: return 0;
+    case SCR_ADD_PLATFORM: case SCR_SETTINGS: return 1;
+    case SCR_FOUND: case SCR_KEYBOARD: return 3;
+    default: return 2;
+    }
+}
+static float press_dip(int id) {
+    if (!g_animations || id != g_press_id || g_screen != g_press_screen) return 0;
+    float t = (float)(now_ms() - g_press_start) / 170.0f;
+    if (t < 0 || t >= 1) return 0;
+    return sinf(t * 3.14159265f);
+}
+
+/* buttons registered during draw; input uses previous frame's list */
+typedef struct { int x, y, w, h, id; } Btn;
+static Btn g_btns[128];
+static int g_nbtns = 0;
+static Btn g_prev_btns[128];
+static int g_prev_nbtns = 0;
+static void btn_reg(int x, int y, int w, int h, int id) {
+    if (g_nbtns < 128) {
+        g_btns[g_nbtns].x = x; g_btns[g_nbtns].y = y;
+        g_btns[g_nbtns].w = w; g_btns[g_nbtns].h = h;
+        g_btns[g_nbtns].id = id;
+        g_nbtns++;
+    }
+}
+static void rrect(int x, int y, int w, int h, int rad, unsigned int color) {
+    drect(x + rad, y, w - 2 * rad, h, color);
+    drect(x, y + rad, w, h - 2 * rad, color);
+    dcircle(x + rad, y + rad, rad, color);
+    dcircle(x + w - rad, y + rad, rad, color);
+    dcircle(x + rad, y + h - rad, rad, color);
+    dcircle(x + w - rad, y + h - rad, rad, color);
+}
+static void text_at(int x, int y, unsigned int color, float scale, const char *s) {
+    if (g_font && s) vita2d_pgf_draw_text(g_font, x + g_draw_dx + g_local_dx,
+        y + g_draw_dy + g_local_dy, color_alpha(color, g_local_alpha), scale, s);
+}
+static int text_w(float scale, const char *s) {
+    if (!g_font || !s) return 0;
+    return vita2d_pgf_text_width(g_font, scale, s);
+}
+static void text_center(int cx, int y, unsigned int color, float scale, const char *s) {
+    text_at(cx - text_w(scale, s) / 2, y, color, scale, s);
+}
+/* draw a focusable button; id used for focus/touch; returns nothing */
+static void rrect_outline(int x, int y, int w, int h, int rad,
+                          int thick, unsigned int color, unsigned int inner) {
+    rrect(x, y, w, h, rad, color);
+    if (w > thick * 2 && h > thick * 2)
+        rrect(x + thick, y + thick, w - thick * 2, h - thick * 2,
+              rad > thick ? rad - thick : 1, inner);
+}
+static void ui_button(int x, int y, int w, int h, int id, const char *label,
+                      int filled_accent) {
+    Palette p = pal();
+    int focused = (g_focus == id);
+    float dip = press_dip(id);
+    int inset = (int)(4 * dip);
+    x += inset; y += inset; w -= inset * 2; h -= inset * 2;
+    unsigned int bg = filled_accent ? accent() : (focused ? p.card2 : p.card);
+    /* No separate bg rrect: rrect_outline's inner fill covers it.
+       Saves a third of the vertices on button-heavy screens
+       (keyboard/pad), which matters for the vita2d temp pool. */
+    if (focused) {
+        int pulse = g_animations ?
+            190 + (int)(45 * sinf((float)now_ms() / 260.0f)) : 235;
+        rrect_outline(x, y, w, h, 14, 3, color_alpha(accent(), pulse), bg);
+    } else {
+        rrect_outline(x, y, w, h, 14, 1, p.line, bg);
+    }
+    unsigned int ink = filled_accent ? RGBA8(0x08, 0x10, 0x08, 0xFF) : p.ink;
+    if (filled_accent && g_theme == 2) ink = RGBA8(0xFF, 0xFF, 0xFF, 0xFF);
+    float scale = h >= 64 ? 1.15f : 1.0f;
+    text_center(x + w / 2, y + h / 2 + 8, ink, scale, label);
+    btn_reg(x - inset, y - inset, w + inset * 2, h + inset * 2, id);
+}
+
+/* ---- Android-style pad widgets: drawn icons only, no emoji glyphs ---- */
+enum PadIcon {
+    PI_NONE, PI_POWER, PI_INPUT, PI_MUTE, PI_HOME, PI_BACK, PI_MENU,
+    PI_INFO, PI_GUIDE, PI_REW, PI_PLAY, PI_PAUSE, PI_FF, PI_STOP,
+    PI_SEARCH, PI_TYPE, PI_NUMBERS
+};
+static void draw_triangle(int cx, int cy, int size, int dir,
+                          unsigned int color) {
+    /* dir: 0 up, 1 down, 2 left, 3 right; scanline-filled */
+    for (int i = 0; i <= size; i++) {
+        int half = i * size / (size ? size : 1) / 2 + 1;
+        if (dir == 0) drect(cx - half, cy + size / 2 - i, half * 2, 1, color);
+        else if (dir == 1) drect(cx - half, cy - size / 2 + i, half * 2, 1, color);
+        else if (dir == 2) drect(cx + size / 2 - i, cy - half, 1, half * 2, color);
+        else drect(cx - size / 2 + i, cy - half, 1, half * 2, color);
+    }
+}
+static void draw_pad_icon(int icon, int cx, int cy, unsigned int ink,
+                          unsigned int bg) {
+    switch (icon) {
+    case PI_POWER:
+        dcircle(cx, cy + 2, 10, ink); dcircle(cx, cy + 2, 7, bg);
+        drect(cx - 2, cy - 12, 4, 13, ink);
+        break;
+    case PI_INPUT: /* arrow into a bracket, like Android input icon */
+        drect(cx + 8, cy - 11, 3, 22, ink);
+        drect(cx - 2, cy - 11, 13, 3, ink);
+        drect(cx - 2, cy + 8, 13, 3, ink);
+        drect(cx - 13, cy - 2, 15, 4, ink);
+        draw_triangle(cx + 5, cy, 13, 3, ink);
+        break;
+    case PI_MUTE: /* speaker + x */
+        drect(cx - 13, cy - 4, 6, 8, ink);
+        draw_triangle(cx - 3, cy, 17, 3, ink);
+        for (int i = 0; i < 11; i++) {
+            drect(cx + 4 + i, cy - 6 + i, 3, 3, ink);
+            drect(cx + 4 + i, cy + 4 - i, 3, 3, ink);
+        }
+        break;
+    case PI_HOME:
+        draw_triangle(cx, cy - 6, 15, 0, ink);
+        drect(cx - 9, cy - 4, 18, 13, ink);
+        drect(cx - 3, cy + 2, 6, 7, bg);
+        break;
+    case PI_BACK:
+        drect(cx - 4, cy - 2, 17, 4, ink);
+        draw_triangle(cx - 8, cy, 15, 2, ink);
+        break;
+    case PI_MENU:
+        drect(cx - 11, cy - 9, 22, 3, ink);
+        drect(cx - 11, cy - 1, 22, 3, ink);
+        drect(cx - 11, cy + 7, 22, 3, ink);
+        break;
+    case PI_INFO:
+        dcircle(cx, cy, 11, ink); dcircle(cx, cy, 8, bg);
+        dcircle(cx, cy - 5, 2, ink);
+        drect(cx - 2, cy - 1, 4, 8, ink);
+        break;
+    case PI_GUIDE:
+        for (int r = 0; r < 3; r++) {
+            drect(cx - 12, cy - 10 + r * 8, 7, 5, ink);
+            drect(cx - 2, cy - 10 + r * 8, 14, 5, ink);
+        }
+        break;
+    case PI_REW:
+        draw_triangle(cx - 7, cy, 16, 2, ink);
+        draw_triangle(cx + 7, cy, 16, 2, ink);
+        break;
+    case PI_FF:
+        draw_triangle(cx - 7, cy, 16, 3, ink);
+        draw_triangle(cx + 7, cy, 16, 3, ink);
+        break;
+    case PI_PLAY:
+        draw_triangle(cx + 1, cy, 19, 3, ink);
+        break;
+    case PI_PAUSE:
+        drect(cx - 9, cy - 10, 6, 20, ink);
+        drect(cx + 3, cy - 10, 6, 20, ink);
+        break;
+    case PI_STOP:
+        drect(cx - 9, cy - 9, 18, 18, ink);
+        break;
+    case PI_SEARCH:
+        dcircle(cx - 3, cy - 3, 9, ink); dcircle(cx - 3, cy - 3, 6, bg);
+        for (int i = 0; i < 9; i++) drect(cx + 3 + i, cy + 3 + i, 4, 4, ink);
+        break;
+    case PI_TYPE: /* keyboard */
+        rrect_outline(cx - 14, cy - 9, 28, 18, 4, 2, ink, bg);
+        for (int r = 0; r < 2; r++)
+            for (int c = 0; c < 4; c++)
+                drect(cx - 10 + c * 6, cy - 5 + r * 6, 3, 3, ink);
+        drect(cx - 7, cy + 5, 14, 3, ink);
+        break;
+    case PI_NUMBERS:
+        for (int r = 0; r < 3; r++)
+            for (int c = 0; c < 3; c++)
+                dcircle(cx - 9 + c * 9, cy - 9 + r * 9, 3, ink);
+        break;
+    default: break;
+    }
+}
+/* style: 0 card, 1 red power, 2 accent filled */
+static void pad_button(int x, int y, int w, int h, int id,
+                       const char *label, int icon, int style) {
+    Palette p = pal();
+    int focused = (g_focus == id);
+    int dip = (int)(3 * press_dip(id));
+    x += dip; y += dip; w -= dip * 2; h -= dip * 2;
+    unsigned int bg = style == 1 ? p.red :
+                      style == 2 ? accent() :
+                      focused ? p.card2 : p.card;
+    unsigned int ink = style == 1 ? RGBA8(255,255,255,255) :
+                       style == 2 ? RGBA8(8,16,8,255) : p.ink;
+    if (style == 2 && g_theme == 2) ink = RGBA8(255,255,255,255);
+    int rad = h / 2 < 16 ? h / 2 : 16;
+    if (focused) {
+        int pulse = g_animations ?
+            195 + (int)(45 * sinf((float)now_ms() / 260.0f)) : 240;
+        rrect_outline(x, y, w, h, rad, 3, color_alpha(accent(), pulse), bg);
+    } else {
+        rrect_outline(x, y, w, h, rad, 1, style ? bg : p.line, bg);
+    }
+    float scale = h >= 52 ? 1.08f : 0.98f;
+    int tw = label ? text_w(scale, label) : 0;
+    int total = tw + (icon != PI_NONE ? (label ? 42 : 0) : 0);
+    int start = x + (w - total) / 2;
+    if (icon != PI_NONE)
+        draw_pad_icon(icon, label ? start + 14 : x + w / 2, y + h / 2, ink, bg);
+    if (label)
+        text_at(start + (icon != PI_NONE ? 42 : 0), y + h / 2 + 8,
+                ink, scale, label);
+    btn_reg(x - dip, y - dip, w + dip * 2, h + dip * 2, id);
+}
+/* Android VOL/CH rocker: one tall pill, + top, label middle, - bottom */
+static void pad_rocker(int x, int y, int w, int h,
+                       int up_id, int down_id, const char *label) {
+    Palette p = pal();
+    rrect_outline(x, y, w, h, 22, 1, p.line, p.card);
+    int half = h / 2;
+    int ids[2] = { up_id, down_id };
+    for (int i = 0; i < 2; i++) {
+        int by = y + i * half;
+        int focused = (g_focus == ids[i]);
+        int dip = (int)(3 * press_dip(ids[i]));
+        if (focused) {
+            int pulse = g_animations ?
+                195 + (int)(45 * sinf((float)now_ms() / 260.0f)) : 240;
+            rrect_outline(x + 3 + dip, by + 3 + dip,
+                          w - 6 - dip * 2, half - 6 - dip * 2, 18, 3,
+                          color_alpha(accent(), pulse), p.card2);
+        }
+        int cy = by + (i == 0 ? half / 2 - 12 : half / 2 + 14);
+        drect(x + w / 2 - 11, cy - 2, 22, 5, p.ink);
+        if (i == 0) drect(x + w / 2 - 2, cy - 11, 5, 22, p.ink);
+        btn_reg(x, by, w, half, ids[i]);
+    }
+    drect(x + 14, y + half - 1, w - 28, 2, p.line);
+    /* label sits on a card-colored pill so the divider doesn't strike through it */
+    {
+        int lw = text_w(0.95f, label) + 18;
+        rrect(x + (w - lw) / 2, y + half - 13, lw, 26, 13, p.card);
+    }
+    text_center(x + w / 2, y + half + 8, p.sub, 0.95f, label);
+}
+/* Circular D-pad with OK center, Android geometry adapted to landscape */
+static void pad_dpad(int cx, int cy, int r) {
+    Palette p = pal();
+    dcircle(cx, cy, r + 4, p.line);
+    dcircle(cx, cy, r, p.card);
+    dcircle(cx, cy, r - 14, p.card2);
+    dcircle(cx, cy, r - 17, p.card);
+    static const int dirs[4] = { 8, 12, 9, 11 }; /* up down left right ids */
+    static const int tri[4] = { 0, 1, 2, 3 };
+    static const int ox[4] = { 0, 0, -1, 1 };
+    static const int oy[4] = { -1, 1, 0, 0 };
+    for (int i = 0; i < 4; i++) {
+        int ix = cx + ox[i] * (r - 34), iy = cy + oy[i] * (r - 34);
+        int focused = (g_focus == dirs[i]);
+        int dip = (int)(3 * press_dip(dirs[i]));
+        if (focused) {
+            int pulse = g_animations ?
+                150 + (int)(55 * sinf((float)now_ms() / 260.0f)) : 205;
+            dcircle(ix, iy, 30 - dip, color_alpha(accent(), pulse));
+            dcircle(ix, iy, 27 - dip, p.card2);
+        }
+        draw_triangle(ix, iy, 24 - dip, tri[i],
+                      focused ? accent() : p.ink);
+    }
+    /* touch/focus regions (registered before OK so OK wins the center) */
+    btn_reg(cx - 44, cy - r, 88, r - 34, 8);          /* up */
+    btn_reg(cx - 44, cy + 34, 88, r - 34, 12);        /* down */
+    btn_reg(cx - r, cy - 44, r - 34, 88, 9);          /* left */
+    btn_reg(cx + 34, cy - 44, r - 34, 88, 11);        /* right */
+    int ok_focused = (g_focus == 10);
+    int ok_dip = (int)(3 * press_dip(10));
+    if (ok_focused) {
+        int pulse = g_animations ?
+            170 + (int)(55 * sinf((float)now_ms() / 260.0f)) : 225;
+        dcircle(cx, cy, 43 - ok_dip, color_alpha(accent(), pulse));
+    }
+    dcircle(cx, cy, 39 - ok_dip, accent());
+    unsigned int ok_ink = g_theme == 2 ? RGBA8(255,255,255,255)
+                                       : RGBA8(8,16,8,255);
+    text_center(cx, cy + 9, ok_ink, 1.25f, "OK");
+    btn_reg(cx - 42, cy - 42, 84, 84, 10);
+}
+static int g_pad_numbers = 0; /* bottom panel: 0 streaming, 1 numbers */
+static void draw_header(const char *title, const char *subtitle) {
+    Palette p = pal();
+    long long t = now_ms();
+    int bob = g_animations ? (int)(2.0f * sinf((float)t / 520.0f)) : 0;
+    /* hero glow + couch-buddy mark (drawn, no emoji glyphs) */
+    if (g_animations)
+        dcircle(52, 48 + bob, 34,
+                color_alpha(accent(), 34 + (int)(18 * sinf((float)t / 420.0f))));
+    dcircle(52, 48 + bob, 30, p.card2);
+    dcircle(52, 48 + bob, 27, p.bg);
+    rrect(38, 34 + bob, 28, 20, 6, accent());      /* couch back */
+    rrect(34, 48 + bob, 36, 14, 6, accent());      /* couch seat */
+    rrect(30, 42 + bob, 10, 18, 5, accent());      /* armrests */
+    rrect(64, 42 + bob, 10, 18, 5, accent());
+    rrect(47, 24 + bob, 10, 26, 4, p.ink);         /* remote */
+    dcircle(52, 31 + bob, 3, p.red);               /* power dot */
+    dcircle(52, 41 + bob, 3, accent());
+    if (!strcmp(title, "Couch Commander")) {
+        text_at(96, 46, p.ink, 1.7f, "Couch");
+        text_at(96 + text_w(1.7f, "Couch "), 46, accent(), 1.7f, "Commander");
+    } else {
+        text_at(96, 46, p.ink, 1.7f, title);
+    }
+    if (subtitle) {
+        int w = text_w(0.92f, subtitle) + 28;
+        rrect(96, 56, w, 28, 14, p.card);
+        rrect_outline(96, 56, w, 28, 14, 1, p.line, p.card);
+        text_at(110, 76, p.sub, 0.92f, subtitle);
+    }
+    /* accent gradient rule under the hero */
+    for (int i = 0; i < 24; i++)
+        drect(32 + i * 12, 90, 12, 3,
+              color_alpha(accent(), 255 - i * 9));
+}
+static void draw_footer(const char *hints) {
+    Palette p = pal();
+    /* Opaque footer band (unshifted) so hint text never ghosts over
+       content above it during the push transition. */
+    {
+        int save_dx = g_draw_dx, save_dy = g_draw_dy;
+        int save_lx = g_local_dx, save_ly = g_local_dy, save_a = g_local_alpha;
+        g_draw_dx = g_draw_dy = g_local_dx = g_local_dy = 0; g_local_alpha = 255;
+        drect(0, SCR_H - 42, SCR_W, 42, p.bg);
+        g_draw_dx = save_dx; g_draw_dy = save_dy;
+        g_local_dx = save_lx; g_local_dy = save_ly; g_local_alpha = save_a;
+    }
+    drect(0, SCR_H - 40, SCR_W, 1, p.line);
+    text_center(SCR_W / 2, SCR_H - 14, p.sub, 0.9f, hints);
+    if (g_status_ttl > 0 && g_status[0]) {
+        int w = text_w(0.95f, g_status) + 36;
+        rrect((SCR_W - w) / 2, SCR_H - 92, w, 40, 20, p.card2);
+        text_center(SCR_W / 2, SCR_H - 66, p.ink, 0.95f, g_status);
+    }
+}
+static void draw_scanning(const char *label, float frac, int found) {
+    Palette p = pal();
+    if (frac < 0) frac = 0;
+    if (frac > 1) frac = 1;
+    vita2d_set_clear_color(p.bg);
+    vita2d_start_drawing();
+    vita2d_clear_screen();
+    /* Opaque full-screen background every frame: vita2d is double
+       buffered and clear alone left the previous screen ghosting
+       through translucent transition elements. */
+    vita2d_draw_rectangle(0, 0, SCR_W, SCR_H, p.bg);
+    draw_header("Couch Commander", "Discovering on your Wi-Fi");
+    /* rotating dotted spinner + expanding pulse rings */
+    {
+        long long t = now_ms();
+        float spin = g_animations ? (float)(t % 1100) / 1100.0f * 6.2831853f : 0;
+        if (g_animations) {
+            for (int ring = 0; ring < 2; ring++) {
+                float ph = (float)((t + ring * 650) % 1300) / 1300.0f;
+                int rr = 42 + (int)(34 * ph);
+                int aa = (int)(110 * (1 - ph));
+                for (int i = 0; i < 36; i++) {
+                    float a = i * 6.2831853f / 36.0f;
+                    dcircle(SCR_W / 2 + (int)(rr * cosf(a)),
+                            158 + (int)(rr * sinf(a)), 2,
+                            color_alpha(accent(), aa));
+                }
+            }
+        }
+        for (int i = 0; i < 12; i++) {
+            float a = spin + i * 6.2831853f / 12.0f;
+            int alpha = g_animations ? 45 + i * 18 : 180;
+            dcircle(SCR_W / 2 + (int)(34 * cosf(a)),
+                    158 + (int)(34 * sinf(a)), 3 + i / 5,
+                    color_alpha(accent(), alpha));
+        }
+        dcircle(SCR_W / 2, 158, 7, accent());
+    }
+    text_center(SCR_W / 2, 232, p.ink, 1.3f, label);
+    rrect(280, 252, 400, 16, 8, p.card2);
+    if (frac > 0) {
+        if (g_animations)
+            rrect(276, 248, (int)(400 * frac) + 8, 24, 12,
+                  color_alpha(accent(), 55));
+        rrect(280, 252, (int)(400 * frac), 16, 8, accent());
+    }
+    char line[96];
+    snprintf(line, sizeof(line), "%d found so far", found);
+    text_center(SCR_W / 2, 306, accent(), 1.1f, line);
+    for (int i = 0; i < g_nfound && i < 4; i++) {
+        snprintf(line, sizeof(line), "%s  %s", g_found[i].name, g_found[i].ip);
+        text_center(SCR_W / 2, 342 + i * 34, p.ink, 1.0f, line);
+    }
+    text_center(SCR_W / 2, 486, p.sub, 1.0f,
+                "Same Wi-Fi, device on  -  Circle cancels");
+    vita2d_end_drawing();
+    vita2d_swap_buffers();
+}
+
+/* input state */
+typedef struct {
+    unsigned int pressed;   /* newly pressed buttons */
+    unsigned int held;
+    int touch_x, touch_y, touch_tapped, touch_down, touch_released;
+    int lstick_x, lstick_y, rstick_x, rstick_y; /* -1/0/1 with repeat */
+} Input;
+static unsigned int g_prev_buttons = 0;
+static int g_touch_was_down = 0;
+static int g_stick_cooldown = 0, g_rstick_cooldown = 0;
+static Input poll_input(void) {
+    Input in;
+    memset(&in, 0, sizeof(in));
+    SceCtrlData pad;
+    memset(&pad, 0, sizeof(pad));
+    sceCtrlPeekBufferPositive(0, &pad, 1);
+    in.held = pad.buttons;
+    in.pressed = pad.buttons & ~g_prev_buttons;
+    g_prev_buttons = pad.buttons;
+    /* left stick navigate with repeat */
+    int lx = pad.lx - 128, ly = pad.ly - 128;
+    if (g_stick_cooldown > 0) g_stick_cooldown--;
+    if (g_stick_cooldown == 0) {
+        if (lx < -70) in.lstick_x = -1;
+        else if (lx > 70) in.lstick_x = 1;
+        if (ly < -70) in.lstick_y = -1;
+        else if (ly > 70) in.lstick_y = 1;
+        if (in.lstick_x || in.lstick_y) g_stick_cooldown = 14;
+    }
+    int rx = pad.rx - 128, ry = pad.ry - 128;
+    if (g_rstick_cooldown > 0) g_rstick_cooldown--;
+    if (g_rstick_cooldown == 0) {
+        if (rx < -70) in.rstick_x = -1;
+        else if (rx > 70) in.rstick_x = 1;
+        if (ry < -70) in.rstick_y = -1;
+        else if (ry > 70) in.rstick_y = 1;
+        if (in.rstick_x || in.rstick_y) g_rstick_cooldown = 16;
+    }
+    SceTouchData touch;
+    memset(&touch, 0, sizeof(touch));
+    sceTouchPeek(SCE_TOUCH_PORT_FRONT, &touch, 1);
+    int down = touch.reportNum > 0;
+    in.touch_down = down;
+    if (down) {
+        in.touch_x = touch.report[0].x / 2;
+        in.touch_y = touch.report[0].y / 2;
+        if (!g_touch_was_down) in.touch_tapped = 1;
+    } else if (g_touch_was_down) {
+        in.touch_released = 1;
+    }
+    g_touch_was_down = down;
+    return in;
+}
+/* id of tapped button from previous frame, or -1 */
+static int tapped_id(const Input *in) {
+    if (!in->touch_tapped) return -1;
+    for (int i = g_prev_nbtns - 1; i >= 0; i--) {
+        Btn *b = &g_prev_btns[i];
+        if (in->touch_x >= b->x && in->touch_x < b->x + b->w &&
+            in->touch_y >= b->y && in->touch_y < b->y + b->h)
+            return b->id;
+    }
+    return -1;
+}
+/* move focus within prev buttons by direction (nearest center) */
+static void focus_move(int dx, int dy) {
+    if (g_prev_nbtns == 0) return;
+    Btn *cur = NULL;
+    for (int i = 0; i < g_prev_nbtns; i++)
+        if (g_prev_btns[i].id == g_focus) cur = &g_prev_btns[i];
+    if (!cur) { g_focus = g_prev_btns[0].id; return; }
+    int cx = cur->x + cur->w / 2, cy = cur->y + cur->h / 2;
+    int best = -1; long long best_score = 1LL << 60;
+    for (int i = 0; i < g_prev_nbtns; i++) {
+        Btn *b = &g_prev_btns[i];
+        if (b->id == g_focus) continue;
+        int bx = b->x + b->w / 2, by = b->y + b->h / 2;
+        int ddx = bx - cx, ddy = by - cy;
+        if (dx > 0 && ddx <= 8) continue;
+        if (dx < 0 && ddx >= -8) continue;
+        if (dy > 0 && ddy <= 8) continue;
+        if (dy < 0 && ddy >= -8) continue;
+        long score = (long)(dx ? llabs(ddx) * 1 + llabs(ddy) * 3
+                                : llabs(ddy) * 1 + llabs(ddx) * 3);
+        if (score < best_score) { best_score = score; best = b->id; }
+    }
+    if (best >= 0) g_focus = best;
+}
+
+/* Update dialog input: while the panel is open it owns input
+   (underlying screen buttons are inert). D-pad/stick Left/Right/
+   Up/Down cycles Download/View URL/Later (ids 900/901/902),
+   Cross or touch activates, Circle = Later (from View URL it
+   steps back to the options; during download it just hides the
+   panel, the download keeps running). */
+static void update_dialog_input(Input *in) {
+    int tap = tapped_id(in);
+    int activate = -1;
+    if (tap >= 900 && tap <= 902) { g_focus = tap; activate = tap; }
+    if (in->pressed & SCE_CTRL_CROSS) activate = g_focus;
+    if (activate >= 900 && activate <= 902) {
+        g_press_id = activate;
+        g_press_screen = g_screen;
+        g_press_start = now_ms();
+    }
+    int dx = 0, dy = 0;
+    if (in->pressed & SCE_CTRL_LEFT) dx = -1;
+    if (in->pressed & SCE_CTRL_RIGHT) dx = 1;
+    if (in->pressed & SCE_CTRL_UP) dy = -1;
+    if (in->pressed & SCE_CTRL_DOWN) dy = 1;
+    if (in->lstick_x) dx = in->lstick_x;
+    if (in->lstick_y) dy = in->lstick_y;
+    if (g_upd_dialog_mode == UPD_DLG_OPTIONS && (dx || dy)) {
+        int idx = clampi(g_focus - 900, 0, 2);
+        idx = (idx + (dx ? dx : dy) + 3) % 3;
+        g_focus = 900 + idx;
+    }
+    if (in->pressed & SCE_CTRL_CIRCLE) {
+        if (g_upd_dialog_mode == UPD_DLG_URL) {
+            g_upd_dialog_mode = UPD_DLG_OPTIONS;
+            g_focus = 901;
+        } else {
+            update_dialog_close(); /* Later */
+        }
+        return;
+    }
+    if (activate < 900 || activate > 902) return;
+    switch (g_upd_dialog_mode) {
+    case UPD_DLG_OPTIONS:
+        if (activate == 900) update_download_start();
+        else if (activate == 901) {
+            g_upd_dialog_mode = UPD_DLG_URL;
+            g_focus = 902;
+        } else update_dialog_close();
+        break;
+    case UPD_DLG_URL:
+        g_upd_dialog_mode = UPD_DLG_OPTIONS;
+        g_focus = 901;
+        break;
+    default: /* progress (Later) / done (Close) */
+        update_dialog_close();
+        break;
+    }
+}
+
+/* ---------------- on-screen keyboard ---------------- */
+enum KbPurpose {
+    KB_MANUAL_IP, KB_MANUAL_NAME, KB_RENAME, KB_ROOM, KB_MAC,
+    KB_SEARCH, KB_TYPE, KB_EXTRA, KB_TOKEN, KB_GOVEE_KEY
+};
+static int g_kb_purpose = KB_MANUAL_IP;
+static char g_kb_buf[160] = "";
+static char g_kb_title[96] = "";
+static int g_kb_return = SCR_HOME;
+static int g_kb_numeric = 0;
+static int g_kb_frame_logged = 0;
+static void kb_done(void); /* fwd: IME result lands here */
+
+/* ---- Vita system IME keyboard (sceImeDialog) ----
+ * Justin asked for the Vita's regular keyboard instead of the in-app
+ * one. The in-app keyboard stays ONLY as a fallback if IME init
+ * fails. While the dialog is open the main loop keeps drawing the
+ * underlying screen and calls vita2d_common_dialog_update() between
+ * vita2d_end_drawing() and vita2d_swap_buffers() each frame, which
+ * is what composites the system dialog over our frame. */
+static int g_ime_active = 0;
+static int g_ime_module_loaded = 0;
+static SceWChar16 g_ime_title[SCE_IME_DIALOG_MAX_TITLE_LENGTH];
+static SceWChar16 g_ime_initial[512];
+static SceWChar16 g_ime_input[512];
+
+/* UTF-8 -> UTF-16 (with surrogate pairs), NUL-terminated, cap units. */
+static void utf8_to_utf16(const char *src, SceWChar16 *dst, int cap) {
+    int o = 0;
+    const unsigned char *p = (const unsigned char *)(src ? src : "");
+    while (*p && o < cap - 1) {
+        unsigned int cp;
+        if (*p < 0x80) { cp = *p++; }
+        else if ((*p & 0xE0) == 0xC0 && (p[1] & 0xC0) == 0x80) {
+            cp = ((*p & 0x1F) << 6) | (p[1] & 0x3F); p += 2;
+        } else if ((*p & 0xF0) == 0xE0 && (p[1] & 0xC0) == 0x80 &&
+                   (p[2] & 0xC0) == 0x80) {
+            cp = ((*p & 0x0F) << 12) | ((p[1] & 0x3F) << 6) | (p[2] & 0x3F);
+            p += 3;
+        } else if ((*p & 0xF8) == 0xF0 && (p[1] & 0xC0) == 0x80 &&
+                   (p[2] & 0xC0) == 0x80 && (p[3] & 0xC0) == 0x80) {
+            cp = ((*p & 0x07) << 18) | ((p[1] & 0x3F) << 12) |
+                 ((p[2] & 0x3F) << 6) | (p[3] & 0x3F);
+            p += 4;
+        } else { cp = '?'; p++; }
+        if (cp >= 0x10000) {
+            if (o >= cap - 2) break;
+            cp -= 0x10000;
+            dst[o++] = (SceWChar16)(0xD800 + (cp >> 10));
+            dst[o++] = (SceWChar16)(0xDC00 + (cp & 0x3FF));
+        } else dst[o++] = (SceWChar16)cp;
+    }
+    dst[o] = 0;
+}
+/* UTF-16 -> UTF-8, NUL-terminated, cap bytes. */
+static void utf16_to_utf8(const SceWChar16 *src, char *dst, int cap) {
+    int o = 0;
+    for (int i = 0; src && src[i] && o < cap - 1; i++) {
+        unsigned int cp = src[i];
+        if (cp >= 0xD800 && cp <= 0xDBFF &&
+            src[i + 1] >= 0xDC00 && src[i + 1] <= 0xDFFF) {
+            cp = 0x10000 + ((cp - 0xD800) << 10) + (src[i + 1] - 0xDC00);
+            i++;
+        }
+        char enc[4]; int n;
+        if (cp < 0x80) { enc[0] = (char)cp; n = 1; }
+        else if (cp < 0x800) {
+            enc[0] = (char)(0xC0 | (cp >> 6));
+            enc[1] = (char)(0x80 | (cp & 0x3F)); n = 2;
+        } else if (cp < 0x10000) {
+            enc[0] = (char)(0xE0 | (cp >> 12));
+            enc[1] = (char)(0x80 | ((cp >> 6) & 0x3F));
+            enc[2] = (char)(0x80 | (cp & 0x3F)); n = 3;
+        } else {
+            enc[0] = (char)(0xF0 | (cp >> 18));
+            enc[1] = (char)(0x80 | ((cp >> 12) & 0x3F));
+            enc[2] = (char)(0x80 | ((cp >> 6) & 0x3F));
+            enc[3] = (char)(0x80 | (cp & 0x3F)); n = 4;
+        }
+        if (o + n > cap - 1) break;
+        memcpy(dst + o, enc, n); o += n;
+    }
+    dst[o] = 0;
+}
+
+/* Per-purpose IME flavour: max length mirrors the destination field. */
+static int ime_max_len(int purpose) {
+    switch (purpose) {
+    case KB_MANUAL_IP: return 47;
+    case KB_MANUAL_NAME: case KB_RENAME: case KB_EXTRA: return 63;
+    case KB_ROOM: return 31;
+    case KB_MAC: return 23;
+    default: return 159; /* KB_TOKEN / KB_SEARCH / KB_TYPE */
+    }
+}
+static int ime_try_open(void) {
+    if (!g_ime_module_loaded) {
+        int mr = sceSysmoduleLoadModule(SCE_SYSMODULE_IME);
+        boot_log("ime sysmodule load: 0x%08x", mr);
+        if (mr < 0 && mr != SCE_SYSMODULE_LOADED) return mr;
+        SceCommonDialogConfigParam cfg;
+        sceCommonDialogConfigParamInit(&cfg);
+        int cr = sceCommonDialogSetConfigParam(&cfg);
+        boot_log("ime common dialog config: 0x%08x", cr);
+        g_ime_module_loaded = 1;
+    }
+    utf8_to_utf16(g_kb_title, g_ime_title,
+                  SCE_IME_DIALOG_MAX_TITLE_LENGTH);
+    utf8_to_utf16(g_kb_buf, g_ime_initial, 512);
+    utf8_to_utf16(g_kb_buf, g_ime_input, 512);
+    SceImeDialogParam param;
+    sceImeDialogParamInit(&param);
+    param.supportedLanguages = SCE_IME_LANGUAGE_ENGLISH;
+    param.languagesForced = SCE_FALSE;
+    param.type = g_kb_numeric ? SCE_IME_TYPE_EXTENDED_NUMBER
+               : (g_kb_purpose == KB_MAC || g_kb_purpose == KB_TOKEN ||
+                  g_kb_purpose == KB_EXTRA || g_kb_purpose == KB_GOVEE_KEY)
+                     ? SCE_IME_TYPE_BASIC_LATIN
+                     : SCE_IME_TYPE_DEFAULT;
+    param.option = (g_kb_numeric || g_kb_purpose == KB_MAC ||
+                    g_kb_purpose == KB_TOKEN || g_kb_purpose == KB_EXTRA ||
+                    g_kb_purpose == KB_GOVEE_KEY)
+                       ? (SCE_IME_OPTION_NO_AUTO_CAPITALIZATION |
+                          SCE_IME_OPTION_NO_ASSISTANCE)
+                       : 0;
+    param.dialogMode = SCE_IME_DIALOG_DIALOG_MODE_WITH_CANCEL;
+    param.textBoxMode = SCE_IME_DIALOG_TEXTBOX_MODE_WITH_CLEAR;
+    param.title = g_ime_title;
+    param.maxTextLength = (SceUInt32)ime_max_len(g_kb_purpose);
+    param.initialText = g_ime_initial;
+    param.inputTextBuffer = g_ime_input;
+    param.enterLabel = g_kb_purpose == KB_SEARCH ? SCE_IME_ENTER_LABEL_SEARCH
+                     : g_kb_purpose == KB_TYPE   ? SCE_IME_ENTER_LABEL_SEND
+                                                 : SCE_IME_ENTER_LABEL_DEFAULT;
+    int r = sceImeDialogInit(&param);
+    boot_log("ime dialog init purpose=%d type=%u max=%u: 0x%08x",
+             g_kb_purpose, param.type, param.maxTextLength, r);
+    return r;
+}
+/* Called every frame while the dialog is up (input is gated off). */
+static void ime_poll(void) {
+    SceCommonDialogStatus st = sceImeDialogGetStatus();
+    if (st != SCE_COMMON_DIALOG_STATUS_FINISHED) return;
+    SceImeDialogResult res;
+    memset(&res, 0, sizeof(res));
+    int gr = sceImeDialogGetResult(&res);
+    int tr = sceImeDialogTerm();
+    g_ime_active = 0;
+    boot_log("ime finished getresult=0x%08x result=%d button=%d term=0x%08x",
+             gr, res.result, res.button, tr);
+    if (res.button == SCE_IME_DIALOG_BUTTON_ENTER &&
+        res.result == SCE_COMMON_DIALOG_RESULT_OK) {
+        utf16_to_utf8(g_ime_input, g_kb_buf, sizeof(g_kb_buf));
+        boot_log("ime enter buflen=%d", (int)strlen(g_kb_buf));
+        kb_done(); /* may chain-open the next IME (IP -> name) */
+    } else {
+        boot_log("ime cancelled, back to screen %d", g_kb_return);
+        g_screen = g_kb_return;
+    }
+}
+
+static void kb_open(int purpose, const char *title, const char *initial,
+                    int numeric, int return_screen) {
+    g_kb_purpose = purpose;
+    copy_str(g_kb_title, sizeof(g_kb_title), title);
+    copy_str(g_kb_buf, sizeof(g_kb_buf), initial ? initial : "");
+    g_kb_numeric = numeric;
+    g_kb_return = return_screen;
+    g_screen = SCR_KEYBOARD;
+    g_focus = 0;
+    g_kb_frame_logged = 0;
+    boot_log("kb_open purpose=%d title='%s' sel=%d ndevs=%d buflen=%d numeric=%d return=%d",
+             purpose, g_kb_title, g_sel_dev, g_ndevs,
+             (int)strlen(g_kb_buf), numeric, return_screen);
+    /* System keyboard first; in-app keyboard only if IME init fails. */
+    g_ime_active = (ime_try_open() >= 0);
+    if (!g_ime_active)
+        boot_log("ime unavailable, falling back to in-app keyboard");
+}
+static char g_manual_ip[48] = "";
+static int sel_valid(void) { return g_sel_dev >= 0 && g_sel_dev < g_ndevs; }
+static void kb_done(void) {
+    boot_log("kb_done purpose=%d sel=%d ndevs=%d buflen=%d",
+             g_kb_purpose, g_sel_dev, g_ndevs, (int)strlen(g_kb_buf));
+    char *b = g_kb_buf;
+    while (*b == ' ') b++;
+    switch (g_kb_purpose) {
+    case KB_MANUAL_IP:
+        copy_str(g_manual_ip, sizeof(g_manual_ip), b);
+        kb_open(KB_MANUAL_NAME, "Device name", PLATFORM_NAMES[g_add_platform],
+                0, SCR_ADD_METHOD);
+        return;
+    case KB_MANUAL_NAME: {
+        int idx = add_device(g_add_platform, b[0] ? b : PLATFORM_NAMES[g_add_platform],
+                             g_manual_ip, "", "");
+        if (idx >= 0) {
+            g_sel_dev = idx;
+            g_screen = g_devs[idx].kind == KIND_TV ? SCR_PAD : SCR_LIGHT;
+            if (g_devs[idx].platform == PL_LG || g_devs[idx].platform == PL_SAMSUNG)
+                session_open(idx);
+            if (platform_is_adb(g_devs[idx].platform))
+                pair_device(idx);
+            g_focus = 0;
+        } else g_screen = SCR_HOME;
+        return;
+    }
+    case KB_RENAME:
+        if (sel_valid() && b[0]) copy_str(g_devs[g_sel_dev].name, sizeof(g_devs[g_sel_dev].name), b);
+        save_config();
+        boot_log("rename saved sel=%d name='%s'",
+                 g_sel_dev, sel_valid() ? g_devs[g_sel_dev].name : "(invalid)");
+        g_screen = SCR_EDIT; return;
+    case KB_ROOM:
+        if (sel_valid()) copy_str(g_devs[g_sel_dev].room, sizeof(g_devs[g_sel_dev].room), b);
+        save_config(); g_screen = SCR_EDIT; return;
+    case KB_MAC:
+        if (sel_valid()) copy_str(g_devs[g_sel_dev].mac, sizeof(g_devs[g_sel_dev].mac), b);
+        save_config(); g_screen = SCR_EDIT; return;
+    case KB_EXTRA:
+        if (sel_valid()) copy_str(g_devs[g_sel_dev].extra, sizeof(g_devs[g_sel_dev].extra), b);
+        save_config(); g_screen = SCR_EDIT; return;
+    case KB_TOKEN:
+        if (sel_valid()) copy_str(g_devs[g_sel_dev].token, sizeof(g_devs[g_sel_dev].token), b);
+        save_config(); g_screen = SCR_EDIT; return;
+    case KB_SEARCH:
+        if (sel_valid() && b[0]) tv_search_title(g_sel_dev, b);
+        g_screen = SCR_PAD; return;
+    case KB_TYPE:
+        if (sel_valid() && b[0]) tv_type_text(g_sel_dev, b);
+        g_screen = SCR_PAD; return;
+    case KB_GOVEE_KEY: {
+        /* Trim whitespace; blank keeps the saved key (Square clears).
+           Never log the key itself, only its length. */
+        char *e = b + strlen(b);
+        while (e > b && (e[-1] == ' ' || e[-1] == '\t' ||
+                         e[-1] == '\r' || e[-1] == '\n')) *--e = 0;
+        if (b[0]) {
+            copy_str(g_govee_key, sizeof(g_govee_key), b);
+            save_config();
+            boot_log("govee api key saved len=%d", (int)strlen(g_govee_key));
+            set_status("Govee API key saved - tap Test Govee key");
+        } else {
+            set_status(g_govee_key[0]
+                ? "Key unchanged (Square on key row clears it)"
+                : "No key entered");
+        }
+        g_screen = SCR_SETTINGS; g_focus = 4; return;
+    }
+    }
+    g_screen = g_kb_return;
+}
+
+/* ---------------- screens ---------------- */
+static int vis_devs[MAX_DEVICES];
+static int n_vis = 0;
+static void collect_rooms(char rooms[][32], int *n_rooms) {
+    *n_rooms = 0;
+    for (int i = 0; i < g_ndevs; i++) {
+        if (!g_devs[i].room[0]) continue;
+        int seen = 0;
+        for (int j = 0; j < *n_rooms; j++)
+            if (!strcmp(rooms[j], g_devs[i].room)) seen = 1;
+        if (!seen && *n_rooms < 12)
+            copy_str(rooms[(*n_rooms)++], 32, g_devs[i].room);
+    }
+}
+static void draw_home(void) {
+    Palette p = pal();
+    char sub[128];
+    net_refresh_ip();
+    snprintf(sub, sizeof(sub), "Universal Remote  -  %s",
+             g_local_ip[0] ? g_local_ip : "Wi-Fi not connected");
+    draw_header("Couch Commander", sub);
+    /* room chips */
+    static char rooms[12][32];
+    int n_rooms; collect_rooms(rooms, &n_rooms);
+    int x = 32, y = 102;
+    int all_sel = g_room_filter[0] == 0;
+    long long chip_base = g_room_start > g_screen_start ?
+                          g_room_start : g_screen_start;
+    for (int ci = -1; ci < n_rooms; ci++) {
+        const char *name = ci < 0 ? "All" : rooms[ci];
+        int sel = ci < 0 ? all_sel : !strcmp(g_room_filter, rooms[ci]);
+        int id = ci < 0 ? 100 : 101 + ci;
+        int w = text_w(1.0f, name) + 44;
+        float ct = g_animations ?
+            ease_out((float)(now_ms() - chip_base - (ci + 1) * 45) / 300.0f) : 1;
+        g_local_dx = 0;
+        g_local_dy = (int)(14 * (1 - ct));
+        g_local_alpha = 90 + (int)(165 * ct);
+        unsigned int chip_bg = sel ? accent() : p.card;
+        rrect(x, y, w, 44, 22, chip_bg);
+        rrect_outline(x, y, w, 44, 22, g_focus == id ? 3 : 1,
+                      g_focus == id ? accent() : p.line, chip_bg);
+        text_center(x + w / 2, y + 29,
+                    sel ? RGBA8(8,16,8,255) : p.ink, 1.0f, name);
+        g_local_dx = g_local_dy = 0; g_local_alpha = 255;
+        btn_reg(x, y, w, 44, id);
+        x += w + 12;
+        if (x > SCR_W - 160) break;
+    }
+    /* device cards */
+    n_vis = 0;
+    for (int i = 0; i < g_ndevs; i++)
+        if (!g_room_filter[0] || !strcmp(g_devs[i].room, g_room_filter))
+            vis_devs[n_vis++] = i;
+    int cy = 164;
+    int row_h = 86;
+    int max_rows = 3;
+    if (g_scroll > n_vis - max_rows) g_scroll = n_vis > max_rows ? n_vis - max_rows : 0;
+    if (g_scroll < 0) g_scroll = 0;
+    if (n_vis == 0) {
+        text_center(SCR_W / 2, 260, p.ink, 1.35f,
+                    g_ndevs == 0 ? "No devices yet" : "No devices in this room");
+        text_center(SCR_W / 2, 300, p.sub, 1.05f,
+                    "Press Square to add a Smart TV or smart light");
+        ui_button(SCR_W / 2 - 160, 330, 320, 64, 400, "+ Add device", 1);
+    }
+    for (int row = 0; row < max_rows && g_scroll + row < n_vis; row++) {
+        int idx = vis_devs[g_scroll + row];
+        Device *d = &g_devs[idx];
+        int cx = 32, cw = SCR_W - 64;
+        int focused = (g_focus == 200 + idx);
+        int power_focused = (g_focus == 300 + idx);
+        long long card_base = g_room_start > g_screen_start ?
+                              g_room_start : g_screen_start;
+        float ct = g_animations ?
+            ease_out((float)(now_ms() - card_base - row * 70) / 360.0f) : 1;
+        g_local_dx = 0;
+        g_local_dy = (int)(22 * (1 - ct));
+        g_local_alpha = 70 + (int)(185 * ct);
+        int dip = (int)(3 * press_dip(200 + idx));
+        unsigned int card_bg = focused ? p.card2 : p.card;
+        rrect(cx + dip, cy + dip, cw - dip * 2, row_h - 12 - dip * 2,
+              18, card_bg);
+        rrect_outline(cx + dip, cy + dip, cw - dip * 2,
+                      row_h - 12 - dip * 2, 18, focused ? 3 : 1,
+                      focused ? accent() : p.line, card_bg);
+        /* type icon tile */
+        rrect(cx + 16, cy + 12, 52, 52, 12, p.card2);
+        rrect_outline(cx + 16, cy + 12, 52, 52, 12, 1, p.line, p.card2);
+        if (d->kind == KIND_TV) {
+            drect(cx + 26, cy + 24, 32, 22, accent());
+            drect(cx + 30, cy + 28, 24, 14, p.card2);
+            drect(cx + 38, cy + 50, 8, 4, accent());
+        } else {
+            dcircle(cx + 42, cy + 34, 13, accent());
+            drect(cx + 36, cy + 48, 12, 5, accent());
+            drect(cx + 36, cy + 55, 12, 4, accent());
+        }
+        text_at(cx + 88, cy + 36, p.ink, 1.3f, d->name);
+        char meta[192];
+        int theme_playing = (g_anim_theme >= 0 && g_anim_dev == idx);
+        snprintf(meta, sizeof(meta), "%s  -  %s%s%s%s%s",
+                 PLATFORM_NAMES[d->platform], d->ip,
+                 d->room[0] ? "  -  " : "", d->room,
+                 theme_playing ? "  -  theme playing" :
+                 !d->power_known ? "  -  checking..." :
+                 d->assumed_on ? "  -  on" : "  -  off",
+                 "");
+        text_at(cx + 88, cy + 62, p.sub, 0.95f, meta);
+        /* power button with breathing glow when on / press flash */
+        int px = cx + cw - 62, py = cy + 10, pr = 27;
+        unsigned int power_c = !d->power_known ? RGBA8(0x8A,0x8F,0x98,0xFF)
+                               : d->assumed_on ? accent() : p.red;
+        float pdip = press_dip(300 + idx);
+        if (g_animations && ((d->power_known && d->assumed_on) || pdip > 0)) {
+            int pulse = 42 + (int)(24 * sinf((float)now_ms() / 380.0f)) +
+                        (int)(90 * pdip);
+            dcircle(px + pr, py + pr, pr + 8 + (int)(5 * pdip),
+                    color_alpha(power_c, pulse));
+            dcircle(px + pr, py + pr, pr + 4,
+                    color_alpha(power_c, pulse / 2));
+        }
+        pr -= (int)(3 * pdip);
+        if (power_focused) {
+            /* D-pad focus ring: unmistakable even on green/red power */
+            int pulse = g_animations ?
+                205 + (int)(50 * sinf((float)now_ms() / 260.0f)) : 255;
+            dcircle(px + 27, py + 27, pr + 9, color_alpha(accent(), pulse));
+            dcircle(px + 27, py + 27, pr + 5, card_bg);
+        }
+        dcircle(px + 27, py + 27, pr, power_c);
+        /* power glyph: ring + stem */
+        dcircle(px + 27, py + 30, 11, RGBA8(255,255,255,255));
+        dcircle(px + 27, py + 30, 8, power_c);
+        drect(px + 25, py + 12, 5, 16, RGBA8(255,255,255,255));
+        g_local_dx = g_local_dy = 0; g_local_alpha = 255;
+        btn_reg(cx, cy, cw - 84, row_h - 12, 200 + idx);
+        btn_reg(px, py, 54, 54, 300 + idx);
+        cy += row_h;
+    }
+    if (n_vis > max_rows) {
+        char s[64];
+        snprintf(s, sizeof(s), "%d-%d of %d  (left stick scrolls)",
+                 g_scroll + 1, g_scroll + max_rows < n_vis ? g_scroll + max_rows : n_vis, n_vis);
+        text_center(SCR_W / 2, cy + 24, p.sub, 0.9f, s);
+    }
+    draw_footer(g_focus >= 300 && g_focus < 300 + MAX_DEVICES
+        ? "Cross Power on/off   Left Device   Up/Down More power buttons   Triangle Edit"
+        : g_anim_theme >= 0 && (g_focus == 200 + g_anim_dev ||
+                                 g_focus == 300 + g_anim_dev)
+        ? "Cross Open   Right Power   Square Add   Triangle Stop theme (freeze)   Start Settings"
+        : "Cross Open   Right Power   Square Add   Triangle Edit   Select Refresh   Start Settings");
+}
+static void home_activate(int id) {
+    static char rooms[12][32];
+    int n_rooms; collect_rooms(rooms, &n_rooms);
+    if (id == 100) { g_room_filter[0] = 0; g_scroll = 0; g_room_start = now_ms(); }
+    else if (id >= 101 && id < 101 + n_rooms) {
+        copy_str(g_room_filter, sizeof(g_room_filter), rooms[id - 101]);
+        g_scroll = 0; g_room_start = now_ms();
+    } else if (id >= 200 && id < 200 + MAX_DEVICES) {
+        int idx = id - 200;
+        if (idx < g_ndevs) {
+            g_sel_dev = idx;
+            g_screen = g_devs[idx].kind == KIND_TV ? SCR_PAD : SCR_LIGHT;
+            g_focus = 0;
+            if (g_devs[idx].platform == PL_LG || g_devs[idx].platform == PL_SAMSUNG)
+                session_open(idx);
+            if (platform_is_adb(g_devs[idx].platform) &&
+                !(g_adb_dev == idx && g_adb_sock >= 0))
+                adb_connect(idx);
+        }
+    } else if (id >= 300 && id < 300 + MAX_DEVICES) {
+        int idx = id - 300;
+        if (idx < g_ndevs) {
+            if (g_devs[idx].kind == KIND_TV) tv_power_toggle(idx);
+            else light_power_toggle(idx);
+        }
+    } else if (id == 400) {
+        g_screen = SCR_ADD_PLATFORM; g_focus = 0;
+    }
+}
+static void cycle_room(int dir) {
+    static char rooms[12][32];
+    int n_rooms; collect_rooms(rooms, &n_rooms);
+    int cur = -1;
+    for (int i = 0; i < n_rooms; i++)
+        if (!strcmp(g_room_filter, rooms[i])) cur = i;
+    int nxt = cur + dir;
+    if (nxt < -1) nxt = n_rooms - 1;
+    if (nxt >= n_rooms) nxt = -1;
+    if (nxt < 0) g_room_filter[0] = 0;
+    else copy_str(g_room_filter, sizeof(g_room_filter), rooms[nxt]);
+    g_scroll = 0; g_room_start = now_ms();
+}
+
+static void draw_add_platform(void) {
+    Palette p = pal();
+    draw_header("Add device", "Smart TVs and smart lights - no IR blaster needed");
+    int x0 = 32, y0 = 112, bw = 288, bh = 58, gap = 12;
+    for (int i = 0; i < PL_COUNT; i++) {
+        int col = i % 3, row = i / 3;
+        char label[64];
+        snprintf(label, sizeof(label), "%s%s", PLATFORM_NAMES[i],
+                 platform_is_tv(i) ? "  (TV)" : "  (Light)");
+        ui_button(x0 + col * (bw + gap), y0 + row * (bh + gap), bw, bh, i, label, 0);
+    }
+    text_at(32, y0 + 4 * (bh + gap) + 6, p.sub, 0.95f,
+            "Fire/Android: enable ADB debugging on the TV first. Samsung uses ws:8001.");
+    draw_footer("Cross Select   Circle Back");
+}
+static void draw_add_method(void) {
+    Palette p = pal();
+    char title[96];
+    snprintf(title, sizeof(title), "Add %s", PLATFORM_NAMES[g_add_platform]);
+    draw_header(title, "Find it on Wi-Fi or type its IP address");
+    ui_button(240, 170, 480, 76, 0, "Discover on Wi-Fi", 1);
+    ui_button(240, 266, 480, 76, 1, "Enter IP manually", 0);
+    const char *note = "";
+    if (g_add_platform == PL_GOVEE) note = "Enable LAN Control for the device in Govee Home first.";
+    else if (g_add_platform == PL_YEELIGHT) note = "Enable LAN Control in the Yeelight app first.";
+    else if (g_add_platform == PL_HUE) note = "You will press the bridge link button to pair after adding.";
+    else if (g_add_platform == PL_NANOLEAF) note = "Pairing: hold power 5-7s, then Pair in Edit screen.";
+    else if (g_add_platform == PL_LG) note = "TV will ask you to approve pairing on screen.";
+    else if (g_add_platform == PL_SAMSUNG) note = "TV may ask you to allow Couch Commander.";
+    else if (g_add_platform == PL_FIRE)
+        note = "Enable ADB debugging: Settings > My Fire TV > Developer options.";
+    else if (g_add_platform == PL_ANDROID)
+        note = "Enable ADB/USB debugging in Developer options on the TV.";
+    text_center(SCR_W / 2, 392, p.sub, 1.0f, note);
+    if (platform_is_adb(g_add_platform))
+        text_center(SCR_W / 2, 424, p.sub, 1.0f,
+                    "Then on the TV: tick Always allow from this computer, tap Allow.");
+    draw_footer("Cross Select   Circle Back");
+}
+static void draw_found(void) {
+    Palette p = pal();
+    char title[96];
+    snprintf(title, sizeof(title), "Found %s devices", PLATFORM_NAMES[g_add_platform]);
+    draw_header(title, g_nfound ? "Pick one to add it" : "Nothing found");
+    if (g_nfound == 0) {
+        text_center(SCR_W / 2, 240, p.ink, 1.2f, "No devices answered");
+        text_center(SCR_W / 2, 280, p.sub, 1.0f,
+                    "Check same Wi-Fi, device on, LAN control enabled - or enter IP manually");
+    }
+    int y = 120;
+    for (int i = 0; i < g_nfound && i < 4; i++) {
+        char label[160];
+        snprintf(label, sizeof(label), "%s   (%s)", g_found[i].name, g_found[i].ip);
+        ui_button(140, y, 680, 62, i, label, 0);
+        y += 76;
+    }
+    ui_button(140, 440, 210, 56, 90, "Search again", 0);
+    ui_button(375, 440, 210, 56, 91, "Enter IP", 0);
+    ui_button(610, 440, 210, 56, 92, "Back", 0);
+    draw_footer("Cross Add   Circle Back");
+}
+
+/* TV pad — Android Smart TV pad, adapted to Vita landscape 960x544:
+ * hero header, Power/Input/Mute/Home row, VOL+CH rockers, circular
+ * D-pad with OK, Back/Menu/Info/Guide + Search/Type, playback row,
+ * Numbers toggle swapping the streaming-chip grid for a number pad. */
+static void draw_pad(void) {
+    Palette p = pal();
+    if (!sel_valid()) {
+        boot_log("draw_pad: invalid sel=%d ndevs=%d, going home", g_sel_dev, g_ndevs);
+        g_screen = SCR_HOME;
+        draw_home();
+        return;
+    }
+    Device *d = &g_devs[g_sel_dev];
+    char sub[160];
+    snprintf(sub, sizeof(sub), "Smart TV  -  %s  -  %s%s",
+             PLATFORM_NAMES[d->platform], d->ip,
+             (d->platform == PL_LG || d->platform == PL_SAMSUNG)
+                 ? (g_session_ready ? "  -  connected" : "  -  connecting...")
+             : platform_is_adb(d->platform)
+                 ? ((g_adb_dev == g_sel_dev && g_adb_sock >= 0)
+                        ? "  -  ADB connected" : "  -  ADB") : "");
+    draw_header(d->name, sub);
+
+    /* big top row: Power / Input / Mute / Home */
+    {
+        int y = 100, h = 46, gap = 12;
+        int w = (SCR_W - 64 - gap * 3) / 4;
+        pad_button(32, y, w, h, 0, "Power", PI_POWER, 1);
+        pad_button(32 + (w + gap), y, w, h, 1, "Input", PI_INPUT, 0);
+        pad_button(32 + 2 * (w + gap), y, w, h, 2, "Mute", PI_MUTE, 0);
+        pad_button(32 + 3 * (w + gap), y, w, h, 3, "Home", PI_HOME, 0);
+    }
+
+    /* middle band: rockers | circular D-pad | nav/search panel */
+    rrect_outline(32, 154, 304, 196, 20, 1, p.line, p.card);
+    pad_rocker(52, 166, 124, 172, 4, 5, "VOL");
+    pad_rocker(192, 166, 124, 172, 6, 7, "CH");
+    pad_dpad(494, 252, 98);
+    {
+        int x = 652, w = 134, gap = 10;
+        pad_button(x, 154, w, 60, 13, "Back", PI_BACK, 0);
+        pad_button(x + w + gap, 154, w, 60, 14, "Menu", PI_MENU, 0);
+        pad_button(x, 222, w, 60, 15, "Info", PI_INFO, 0);
+        pad_button(x + w + gap, 222, w, 60, 16, "Guide", PI_GUIDE, 0);
+        pad_button(x, 290, w, 60, 17, "Search", PI_SEARCH, 0);
+        pad_button(x + w + gap, 290, w, 60, 18, "Type", PI_TYPE, 0);
+    }
+
+    /* playback row + numbers toggle */
+    {
+        int y = 358, h = 44, gap = 10;
+        int w = (SCR_W - 64 - gap * 5) / 6;
+        pad_button(32, y, w, h, 19, "Rew", PI_REW, 0);
+        pad_button(32 + (w + gap), y, w, h, 20, "Play", PI_PLAY, 0);
+        pad_button(32 + 2 * (w + gap), y, w, h, 21, "Pause", PI_PAUSE, 0);
+        pad_button(32 + 3 * (w + gap), y, w, h, 22, "FF", PI_FF, 0);
+        pad_button(32 + 4 * (w + gap), y, w, h, 23, "Stop", PI_STOP, 0);
+        pad_button(32 + 5 * (w + gap), y, w, h, 24,
+                   g_pad_numbers ? "Stream" : "Numbers", PI_NUMBERS,
+                   g_pad_numbers ? 2 : 0);
+    }
+
+    /* bottom panel: streaming grid, or number pad when toggled */
+    if (!g_pad_numbers) {
+        text_at(32, 436, p.sub, 0.95f, "Streaming");
+        int x0 = 128, y0 = 410, gap = 8;
+        int w = (SCR_W - 32 - x0 - gap * 4) / 5, h = 40;
+        for (int i = 0; i < N_SERVICES; i++) {
+            int col = i % 5, row = i / 5;
+            pad_button(x0 + col * (w + gap), y0 + row * (h + gap),
+                       w, h, 100 + i, SERVICES[i].name, PI_NONE, 0);
+        }
+    } else {
+        text_at(32, 436, p.sub, 0.95f, "Numbers");
+        static const char *nums[12] = {
+            "1", "2", "3", "4", "5", "6",
+            "7", "8", "9", "-", "0", "Enter"
+        };
+        int x0 = 128, y0 = 410, gap = 8;
+        int w = (SCR_W - 32 - x0 - gap * 5) / 6, h = 40;
+        for (int i = 0; i < 12; i++) {
+            int col = i % 6, row = i / 6;
+            pad_button(x0 + col * (w + gap), y0 + row * (h + gap),
+                       w, h, 150 + i, nums[i], PI_NONE, 0);
+        }
+    }
+    draw_footer("Cross Press   D-pad/Stick Move   L/R (Settings)   Right stick Vol/Ch   Square Search   Triangle Type   Circle Back");
+}
+static void pad_activate(int id) {
+    static const char *actions[] = {
+        NULL, "input", "mute", "home",          /* 0 power handled below */
+        "volup", "voldown", "chup", "chdown",   /* rockers */
+        "up", "left", "ok", "right", "down",    /* D-pad */
+        "back", "menu", "info", "guide",        /* nav */
+        NULL, NULL,                             /* search / type */
+        "rew", "play", "pause", "ff", "stop",   /* playback */
+        NULL                                    /* numbers toggle */
+    };
+    if (id == 0) { tv_power_toggle(g_sel_dev); return; }
+    if (id == 17) { kb_open(KB_SEARCH, "Search title", "", 0, SCR_PAD); return; }
+    if (id == 18) { kb_open(KB_TYPE, "Type on TV", "", 0, SCR_PAD); return; }
+    if (id == 24) {
+        g_pad_numbers = !g_pad_numbers;
+        set_status(g_pad_numbers ? "Number pad" : "Streaming apps");
+        return;
+    }
+    if (id >= 100 && id < 100 + N_SERVICES) {
+        tv_launch(g_sel_dev, id - 100);
+        return;
+    }
+    if (id >= 150 && id < 162) {
+        static const char *num_actions[12] = {
+            "digit1", "digit2", "digit3", "digit4", "digit5", "digit6",
+            "digit7", "digit8", "digit9", "back", "digit0", "enter"
+        };
+        tv_key(g_sel_dev, num_actions[id - 150]);
+        return;
+    }
+    if (id > 0 && id < 24 && actions[id])
+        tv_key(g_sel_dev, actions[id]);
+}
+
+
+/* Explicit pad navigation map: D-pad / left stick always land on the
+ * geometrically sensible neighbour (nearest-center alone jumped from
+ * the top row straight to streaming chips). */
+static void pad_focus_move(int dx, int dy) {
+    int f = g_focus, n = f;
+    if (g_pad_numbers && f >= 100 && f < 100 + N_SERVICES) f = n = 24;
+    if (!g_pad_numbers && f >= 150 && f < 162) f = n = 24;
+    if (dx < 0) {
+        if ((f >= 1 && f <= 3) || f == 6 || f == 7 ||
+            (f >= 20 && f <= 24) ||
+            (f >= 101 && f <= 104) || (f >= 106 && f <= 108) ||
+            (f >= 151 && f <= 155) || (f >= 157 && f <= 161)) n = f - 1;
+        else if (f == 9) n = 6;
+        else if (f == 10) n = 9;
+        else if (f == 11 || f == 8 || f == 12) n = f == 11 ? 10 : 9;
+        else if (f == 13) n = 8;
+        else if (f == 15) n = 11;
+        else if (f == 17) n = 12;
+        else if (f == 14 || f == 16 || f == 18) n = f - 1;
+    } else if (dx > 0) {
+        if ((f >= 0 && f <= 2) || f == 4 || f == 5 ||
+            (f >= 19 && f <= 23) ||
+            (f >= 100 && f <= 103) || (f >= 105 && f <= 107) ||
+            (f >= 150 && f <= 154) || (f >= 156 && f <= 160)) n = f + 1;
+        else if (f == 6 || f == 7) n = 9;
+        else if (f == 9) n = 10;
+        else if (f == 10) n = 11;
+        else if (f == 8 || f == 12) n = 11;
+        else if (f == 11) n = 15;
+        else if (f == 13 || f == 15 || f == 17) n = f + 1;
+    } else if (dy < 0) {
+        if (f == 4) n = 0;
+        else if (f == 6) n = 1;
+        else if (f == 5) n = 4;
+        else if (f == 7) n = 6;
+        else if (f == 8) n = 2;
+        else if (f == 9 || f == 11) n = 8;
+        else if (f == 10) n = 8;
+        else if (f == 12) n = 10;
+        else if (f == 13 || f == 14) n = 3;
+        else if (f >= 15 && f <= 18) n = f - 2;
+        else if (f == 19) n = 5;
+        else if (f == 20) n = 7;
+        else if (f == 21) n = 9;
+        else if (f == 22) n = 12;
+        else if (f == 23) n = 17;
+        else if (f == 24) n = 18;
+        else if (f >= 105 && f <= 108) n = f - 5;
+        else if (f >= 100 && f <= 104) {
+            static const int up_map[5] = { 19, 21, 22, 23, 24 };
+            n = up_map[f - 100];
+        } else if (f >= 156 && f <= 161) n = f - 6;
+        else if (f >= 150 && f <= 155) n = 19 + (f - 150);
+    } else if (dy > 0) {
+        if (f == 0) n = 4;
+        else if (f == 1) n = 6;
+        else if (f == 2) n = 8;
+        else if (f == 3) n = 14;
+        else if (f == 4) n = 5;
+        else if (f == 6) n = 7;
+        else if (f == 5) n = 19;
+        else if (f == 7) n = 20;
+        else if (f == 8) n = 10;
+        else if (f == 9 || f == 11) n = 12;
+        else if (f == 10) n = 12;
+        else if (f == 12) n = 22;
+        else if (f >= 13 && f <= 16) n = f + 2;
+        else if (f == 17) n = 23;
+        else if (f == 18) n = 24;
+        else if (f >= 19 && f <= 24) {
+            if (g_pad_numbers) n = 150 + (f - 19);
+            else {
+                static const int dn_map[6] = { 100, 100, 101, 102, 103, 104 };
+                n = dn_map[f - 19];
+            }
+        }
+        else if (f >= 100 && f <= 103) n = f + 5;
+        else if (f == 104) n = 108;
+        else if (f >= 150 && f <= 155) n = f + 6;
+    }
+    g_focus = n;
+}
+
+
+/* Brightness slider (light screen, id 3): focusable, D-pad/stick
+   Left/Right + L/R adjust when focused, touch drag sets live with
+   throttled sends + final send/save on release. */
+#define SLIDER_ID 3
+#define SL_X 566
+#define SL_W 362
+#define SL_TRACK_Y 142
+#define SL_HIT_X 552
+#define SL_HIT_Y 100
+#define SL_HIT_W 390
+#define SL_HIT_H 88
+static int g_slider_dragging = 0;
+static int g_bri_pending = 0;
+static long long g_bri_last_send_ms = 0;
+static int brightness_send_interval(Device *d) {
+    if (d->platform == PL_GOVEE && !d->ip[0]) return 1100; /* cloud */
+    if (d->platform == PL_HUE || d->platform == PL_NANOLEAF) return 350;
+    if (d->platform == PL_YEELIGHT) return 300;
+    return 120; /* UDP lights */
+}
+static void set_brightness(int idx, int pct, int force) {
+    if (idx < 0 || idx >= g_ndevs) return;
+    if (g_anim_dev == idx && g_anim_theme >= 0) theme_stop(0);
+    Device *d = &g_devs[idx];
+    d->brightness = clampi(pct, 1, 100);
+    d->assumed_on = 1;
+    long long t = now_ms();
+    if (force || t - g_bri_last_send_ms >= brightness_send_interval(d)) {
+        light_apply(idx, 1);
+        g_bri_last_send_ms = now_ms();
+        g_bri_pending = 0;
+    } else {
+        g_bri_pending = 1;
+    }
+}
+static void brightness_pump(void) {
+    if (!g_bri_pending || !sel_valid()) return;
+    Device *d = &g_devs[g_sel_dev];
+    if (now_ms() - g_bri_last_send_ms >= brightness_send_interval(d)) {
+        light_apply(g_sel_dev, 1);
+        g_bri_last_send_ms = now_ms();
+        g_bri_pending = 0;
+    }
+}
+static int slider_pct_at(int touch_x) {
+    int pct = (touch_x - SL_X) * 100 / SL_W;
+    return clampi(pct, 1, 100);
+}
+static int slider_hit(int touch_x, int touch_y) {
+    return touch_x >= SL_HIT_X && touch_x < SL_HIT_X + SL_HIT_W &&
+           touch_y >= SL_HIT_Y && touch_y < SL_HIT_Y + SL_HIT_H;
+}
+
+/* Light screen */
+static const int SWATCHES[][3] = {
+    {255,255,255}, {255,180,90}, {255,60,60}, {255,140,0},
+    {255,220,0}, {60,220,90}, {0,200,255}, {60,90,255},
+    {160,60,255}, {255,60,180}, {0,255,200}, {255,90,140},
+};
+#define N_SWATCHES 12
+static void draw_screen(void); /* fwd: loading frames */
+static void draw_light(void) {
+    Palette p = pal();
+    if (!sel_valid()) {
+        boot_log("draw_light: invalid sel=%d ndevs=%d, going home", g_sel_dev, g_ndevs);
+        g_screen = SCR_HOME;
+        draw_home();
+        return;
+    }
+    Device *d = &g_devs[g_sel_dev];
+    char sub[160];
+    snprintf(sub, sizeof(sub), "%s  -  %s%s%s", PLATFORM_NAMES[d->platform],
+             d->ip[0] ? d->ip : "(cloud)", d->extra[0] ? "  -  " : "", d->extra);
+    draw_header(d->name, sub);
+    ui_button(32, 110, 250, 68, 0, d->assumed_on ? "Turn off" : "Turn on",
+              d->assumed_on);
+    ui_button(298, 110, 118, 68, 1, "Bright -", 0);
+    ui_button(432, 110, 118, 68, 2, "Bright +", 0);
+    /* brightness slider: focusable + touch-draggable */
+    {
+        int focused = (g_focus == SLIDER_ID) || g_slider_dragging;
+        if (focused)
+            rrect_outline(SL_HIT_X, SL_HIT_Y, SL_HIT_W, SL_HIT_H, 18, 3,
+                          accent(), p.bg);
+        text_at(SL_X, 128, p.sub, 0.95f, "Brightness");
+        char pct[32];
+        snprintf(pct, sizeof(pct), "%d%%", d->brightness);
+        text_at(SL_X + SL_W - text_w(1.15f, pct), 130,
+                focused ? accent() : p.ink, 1.15f, pct);
+        rrect(SL_X, SL_TRACK_Y, SL_W, 16, 8, p.card2);
+        int fill = SL_W * clampi(d->brightness, 0, 100) / 100;
+        if (fill > 0) rrect(SL_X, SL_TRACK_Y, fill, 16, 8, accent());
+        int tx = SL_X + fill;
+        dcircle(tx, SL_TRACK_Y + 8, focused ? 17 : 14, p.card2);
+        dcircle(tx, SL_TRACK_Y + 8, focused ? 13 : 10, accent());
+        btn_reg(SL_HIT_X, SL_HIT_Y, SL_HIT_W, SL_HIT_H, SLIDER_ID);
+    }
+    text_at(32, 210, p.sub, 1.0f, "Color");
+    for (int i = 0; i < N_SWATCHES; i++) {
+        int col = i % 6, row = i / 6;
+        int x = 32 + col * 152, y = 222 + row * 68;
+        unsigned int c = RGBA8(SWATCHES[i][0], SWATCHES[i][1], SWATCHES[i][2], 255);
+        int sdip = (int)(3 * press_dip(10 + i));
+        rrect(x + sdip, y + sdip, 136 - sdip * 2, 58 - sdip * 2, 16, c);
+        rrect_outline(x + sdip, y + sdip, 136 - sdip * 2, 58 - sdip * 2,
+                      16, g_focus == 10 + i ? 4 : 1,
+                      g_focus == 10 + i ? accent() : p.line, c);
+        btn_reg(x, y, 136, 58, 10 + i);
+    }
+    int playing = (g_anim_theme >= 0 && g_anim_dev == g_sel_dev);
+    if (playing) {
+        char line[160];
+        snprintf(line, sizeof(line), "Playing %s (%s) - Triangle stops, Circle back keeps playing",
+                 CC_THEMES[g_anim_theme].name,
+                 theme_anim_name(CC_THEMES[g_anim_theme].anim));
+        text_at(32, 370, accent(), 1.0f, line);
+    } else if (d->platform == PL_GOVEE) {
+        text_at(32, 370, p.sub, 0.95f, g_govee_key[0]
+            ? "Themes run over LAN - cloud scenes use your API key"
+            : "Themes run over LAN, no key needed - cloud scenes need a key (Settings)");
+    } else {
+        text_at(32, 370, p.sub, 0.95f,
+                "Animated themes cycle this light's color");
+    }
+    if (d->platform == PL_GOVEE) {
+        ui_button(32, 384, 290, 54, 30, "Themes", playing);
+        ui_button(338, 384, 290, 54, 31, "Cloud scenes", 0);
+        ui_button(644, 384, 284, 54, 32, "Stop animation", 0);
+    } else if (d->platform == PL_HUE || d->platform == PL_NANOLEAF) {
+        ui_button(32, 384, 290, 54, 30, "Themes", playing);
+        ui_button(338, 384, 180, 54, 31, "Warm white", 0);
+        ui_button(534, 384, 180, 54, 32, "Cool white", 0);
+        ui_button(730, 384, 198, 54, 33, "Pair", 0);
+    } else {
+        ui_button(32, 384, 340, 54, 30, "Themes", playing);
+        ui_button(388, 384, 260, 54, 31, "Warm white", 0);
+        ui_button(664, 384, 264, 54, 32, "Cool white", 0);
+    }
+    draw_footer(playing
+        ? "Cross Select   Triangle Stop (freeze)   Circle Back (keeps playing)"
+        : "Cross Select   Slider Left/Right or drag   L/R (Settings)   Circle Back");
+}
+static void light_activate(int id) {
+    Device *d = &g_devs[g_sel_dev];
+    if (id == 0) light_power_toggle(g_sel_dev);
+    else if (id == 1 || id == 2) {
+        set_brightness(g_sel_dev, d->brightness + (id == 2 ? 10 : -10), 1);
+        save_config();
+    } else if (id == SLIDER_ID) {
+        /* Cross on the focused slider: step up, wrap at the top */
+        int next = d->brightness >= 100 ? 10 : d->brightness + 10;
+        set_brightness(g_sel_dev, next, 1);
+        save_config();
+    } else if (id >= 10 && id < 10 + N_SWATCHES) {
+        if (g_anim_dev == g_sel_dev) theme_stop(0);
+        d->r = SWATCHES[id - 10][0]; d->g = SWATCHES[id - 10][1]; d->b = SWATCHES[id - 10][2];
+        d->assumed_on = 1;
+        light_apply(g_sel_dev, 2);
+        save_config();
+    } else if (id == 30) {
+        g_screen = SCR_THEMES;
+        g_focus = g_anim_theme >= 0 ? g_anim_theme : 0;
+    } else if (d->platform == PL_GOVEE && id == 31) {
+        g_screen = SCR_SCENES;
+        g_focus = 90;
+        g_scenes_note[0] = 0;
+        copy_str(g_scenes_note, sizeof(g_scenes_note),
+                 "Loading your Govee scenes...");
+        draw_screen(); /* show loading frame before blocking HTTPS */
+        govee_load_scenes(g_sel_dev);
+        g_focus = g_nscenes ? 0 : 90;
+    } else if (d->platform == PL_GOVEE && id == 32) {
+        if (g_anim_dev == g_sel_dev) theme_stop(1);
+        else set_status("No animation playing");
+    } else if (id == 31) {
+        if (g_anim_dev == g_sel_dev) theme_stop(0);
+        d->r = 255; d->g = 180; d->b = 90; d->assumed_on = 1;
+        light_apply(g_sel_dev, 2); save_config();
+    } else if (id == 32) {
+        if (g_anim_dev == g_sel_dev) theme_stop(0);
+        d->r = 220; d->g = 235; d->b = 255; d->assumed_on = 1;
+        light_apply(g_sel_dev, 2); save_config();
+    } else if (id == 33) pair_device(g_sel_dev);
+}
+
+/* Themes selector: Android 2-column grid, palette-strip previews
+   that animate live, Stop + Speed on top. */
+static void draw_themes(void) {
+    Palette p = pal();
+    if (!sel_valid()) { g_screen = SCR_HOME; draw_home(); return; }
+    Device *d = &g_devs[g_sel_dev];
+    char sub[128];
+    snprintf(sub, sizeof(sub), "Scenes & themes - %s", d->name);
+    draw_header("Themes", sub);
+    int playing = (g_anim_theme >= 0 && g_anim_dev == g_sel_dev);
+    if (playing) {
+        char line[128];
+        snprintf(line, sizeof(line), "Playing %s (%s)",
+                 CC_THEMES[g_anim_theme].name,
+                 theme_anim_name(CC_THEMES[g_anim_theme].anim));
+        text_at(32, 128, accent(), 1.05f, line);
+    } else {
+        text_at(32, 128, p.sub, 1.0f, d->platform == PL_GOVEE
+            ? "Segment themes over LAN - no API key needed"
+            : "Animated themes cycle this light's color");
+    }
+    ui_button(560, 102, 170, 42, 20, "Stop", 0);
+    {
+        static const char *speeds[3] = { "Slow", "Normal", "Fast" };
+        char label[64];
+        snprintf(label, sizeof(label), "Speed: %s",
+                 speeds[clampi(g_theme_speed, 0, 2)]);
+        ui_button(746, 102, 182, 42, 21, label, 0);
+    }
+    int tick = (int)(now_ms() / 140); /* live preview animation */
+    for (int i = 0; i < N_CC_THEMES; i++) {
+        const CcTheme *t = &CC_THEMES[i];
+        int col = i % 2, row = i / 2;
+        int x = 32 + col * 456, y = 154 + row * 42, w = 440, h = 38;
+        int focused = (g_focus == i);
+        int is_playing = playing && g_anim_theme == i;
+        int dip = (int)(3 * press_dip(i));
+        rrect_outline(x + dip, y + dip, w - dip * 2, h - dip * 2, 12,
+                      focused ? 3 : 1,
+                      focused || is_playing ? accent() : p.line,
+                      focused ? p.card2 : p.card);
+        /* palette strip: 12 mini segments from the live frame */
+        int cols[12];
+        theme_frame(t, 12, tick, cols);
+        for (int k = 0; k < 12; k++) {
+            unsigned int c = RGBA8((cols[k] >> 16) & 255,
+                                   (cols[k] >> 8) & 255, cols[k] & 255, 255);
+            drect(x + 12 + k * 13, y + 10, 11, 18, c);
+        }
+        text_at(x + 180, y + 26, p.ink, 1.05f, t->name);
+        const char *anim = is_playing ? "Playing" : theme_anim_name(t->anim);
+        text_at(x + w - 14 - text_w(0.9f, anim), y + 25,
+                is_playing ? accent() : p.sub, 0.9f, anim);
+        btn_reg(x, y, w, h, i);
+    }
+    draw_footer(playing
+        ? "Cross Play theme   Triangle Stop (freeze)   Circle Back (keeps playing)"
+        : "Cross Play theme   Circle Back");
+}
+static void themes_activate(int id) {
+    if (id >= 0 && id < N_CC_THEMES) theme_start(g_sel_dev, id);
+    else if (id == 20) {
+        if (g_anim_dev == g_sel_dev) theme_stop(1);
+        else set_status("No animation playing");
+    } else if (id == 21) {
+        g_theme_speed = (g_theme_speed + 1) % 3;
+        save_config();
+        static const char *speeds[3] = { "Slow", "Normal", "Fast" };
+        set_status("Theme speed: %s", speeds[g_theme_speed]);
+    }
+}
+
+/* Govee cloud scenes list (dynamic + DIY), scrollable. */
+static int g_scenes_scroll = 0;
+static void draw_scenes(void) {
+    Palette p = pal();
+    if (!sel_valid()) { g_screen = SCR_HOME; draw_home(); return; }
+    Device *d = &g_devs[g_sel_dev];
+    char sub[128];
+    snprintf(sub, sizeof(sub), "My Govee scenes (cloud) - %s", d->name);
+    draw_header("Cloud scenes", sub);
+    ui_button(728, 102, 200, 42, 90, "Reload", 0);
+    if (g_nscenes == 0) {
+        text_at(32, 160, p.ink, 1.05f,
+                g_scenes_note[0] ? g_scenes_note : "No scenes loaded.");
+        if (!g_govee_key[0])
+            text_at(32, 196, p.sub, 0.95f,
+                    "Get a key: Govee Home > profile > Settings > Apply for API key");
+        draw_footer("Cross Reload   Circle Back");
+        return;
+    }
+    text_at(32, 128, p.sub, 0.95f,
+            "Dynamic + DIY scenes from Govee Home (Share Space may not appear)");
+    if (g_focus >= 0 && g_focus < g_nscenes) {
+        if (g_focus < g_scenes_scroll) g_scenes_scroll = g_focus;
+        if (g_focus >= g_scenes_scroll + 6) g_scenes_scroll = g_focus - 5;
+    }
+    const char *last_instance = "";
+    int y = 146;
+    for (int i = g_scenes_scroll;
+         i < g_nscenes && i < g_scenes_scroll + 6; i++) {
+        CloudScene *sc = &g_scenes[i];
+        if (strcmp(sc->instance, last_instance)) {
+            last_instance = sc->instance;
+            text_at(32, y + 16, p.sub, 0.9f,
+                    !strcmp(sc->instance, "diyScene")
+                        ? "DIY scenes (yours, from Govee Home)"
+                        : "Govee dynamic scenes");
+            y += 22;
+        }
+        char label[96];
+        snprintf(label, sizeof(label), "%s  (%s)", sc->name,
+                 !strcmp(sc->instance, "diyScene") ? "DIY" : "Dynamic");
+        ui_button(32, y, 896, 40, i, label, 0);
+        y += 46;
+        if (y > 440) break;
+    }
+    draw_footer("Cross Apply scene   Circle Back");
+}
+static void scenes_activate(int id) {
+    if (id == 90) {
+        copy_str(g_scenes_note, sizeof(g_scenes_note),
+                 "Loading your Govee scenes...");
+        g_nscenes = 0;
+        draw_screen();
+        govee_load_scenes(g_sel_dev);
+        g_scenes_scroll = 0;
+        g_focus = g_nscenes ? 0 : 90;
+    } else if (id >= 0 && id < g_nscenes) {
+        if (g_anim_dev == g_sel_dev) theme_stop(0);
+        govee_apply_scene(g_sel_dev, id);
+    }
+}
+
+/* Word-wrap draw: honors \n, hard-breaks overlong words (URLs).
+   Returns lines drawn. */
+static int draw_wrapped(int x, int y, int max_w, float scale,
+                        unsigned int color, const char *text,
+                        int max_lines, int line_h) {
+    char line[160];
+    int lines = 0;
+    const char *p = text ? text : "";
+    while (*p && lines < max_lines) {
+        if (*p == '\n') { p++; lines++; y += line_h; continue; }
+        int len = 0, last_space = -1;
+        while (p[len] && p[len] != '\n' && len < (int)sizeof(line) - 1) {
+            if (p[len] == ' ') last_space = len;
+            line[len] = p[len]; line[len + 1] = 0;
+            if (text_w(scale, line) > max_w) break;
+            len++;
+        }
+        int take;
+        if (!p[len] || p[len] == '\n') take = len;
+        else if (last_space > 0 && len > 0 &&
+                 text_w(scale, line) > max_w) take = last_space;
+        else take = len > 0 ? len : 1;
+        /* trim trailing spaces of the shown line */
+        int show = take;
+        while (show > 0 && p[show - 1] == ' ') show--;
+        snprintf(line, sizeof(line), "%.*s", show, p);
+        if (show > 0) text_at(x, y, color, scale, line);
+        p += take;
+        while (*p == ' ') p++;
+        if (*p == '\n') p++;
+        lines++; y += line_h;
+    }
+    return lines;
+}
+/* Update panel overlay, drawn over whatever screen is up. */
+static void draw_update_dialog(void) {
+    Palette p = pal();
+    int save_dx = g_draw_dx, save_dy = g_draw_dy;
+    int save_lx = g_local_dx, save_ly = g_local_dy, save_a = g_local_alpha;
+    g_draw_dx = g_draw_dy = g_local_dx = g_local_dy = 0; g_local_alpha = 255;
+    drect(0, 0, SCR_W, SCR_H, RGBA8(0, 0, 0, 175)); /* dim backdrop */
+    int px = 120, py = 44, pw = 720, ph = 452;
+    rrect_outline(px, py, pw, ph, 18, 2, accent(), p.card);
+    char title[96], sub[160];
+    if (g_upd_dialog_mode == UPD_DLG_URL) {
+        snprintf(title, sizeof(title), "Release page");
+        snprintf(sub, sizeof(sub),
+                 "Open this on your phone or PC to read / download:");
+    } else if (g_upd_dialog_mode == UPD_DLG_PROGRESS) {
+        snprintf(title, sizeof(title), "Downloading v%s",
+                 g_upd_new_version);
+        snprintf(sub, sizeof(sub), "%s", g_upd_asset_name);
+    } else if (g_upd_dialog_mode == UPD_DLG_DONE) {
+        snprintf(title, sizeof(title), "Download complete");
+        snprintf(sub, sizeof(sub), "One manual step left (VitaShell):");
+    } else {
+        snprintf(title, sizeof(title), "Update available: v%s",
+                 g_upd_new_version);
+        snprintf(sub, sizeof(sub),
+                 "You have v%s - Couch Commander for PS Vita",
+                 CC_VERSION_STR);
+    }
+    text_center(SCR_W / 2, py + 44, p.ink, 1.45f, title);
+    text_center(SCR_W / 2, py + 74, p.sub, 0.95f, sub);
+    drect(px + 36, py + 90, pw - 72, 1, p.line);
+    if (g_upd_dialog_mode == UPD_DLG_OPTIONS) {
+        text_at(px + 40, py + 118, accent(), 1.0f, "What's new:");
+        draw_wrapped(px + 40, py + 144, pw - 80, 0.92f, p.ink,
+                     g_upd_notes, 8, 21);
+        char info[192];
+        if (g_upd_asset_url[0] && g_upd_asset_size > 0)
+            snprintf(info, sizeof(info), "Download: %s (%.1f MB)",
+                     g_upd_asset_name,
+                     g_upd_asset_size / 1048576.0);
+        else if (g_upd_asset_url[0])
+            snprintf(info, sizeof(info), "Download: %s",
+                     g_upd_asset_name);
+        else
+            snprintf(info, sizeof(info),
+                     "No .vpk asset in this release - use View URL.");
+        text_center(SCR_W / 2, py + 338, p.sub, 0.9f, info);
+        ui_button(px + 36, py + 356, 208, 48, 900,
+                  g_upd_asset_url[0] ? "Download VPK" :
+                                       "Download VPK (none)", 1);
+        ui_button(px + 256, py + 356, 208, 48, 901, "View URL", 0);
+        ui_button(px + 476, py + 356, 208, 48, 902, "Later", 0);
+        text_center(SCR_W / 2, py + 430, p.sub, 0.9f,
+                    "Cross Select   D-pad / touch Choose   Circle Later");
+    } else if (g_upd_dialog_mode == UPD_DLG_URL) {
+        draw_wrapped(px + 60, py + 150, pw - 120, 1.05f, accent(),
+                     g_upd_release_url, 4, 28);
+        text_center(SCR_W / 2, py + 300, p.sub, 0.95f,
+                    "Or download the .vpk here and install it");
+        text_center(SCR_W / 2, py + 326, p.sub, 0.95f,
+                    "from ux0:data/couchcommander/update.vpk in VitaShell.");
+        ui_button(SCR_W / 2 - 110, py + 356, 220, 48, 902, "Back", 0);
+        text_center(SCR_W / 2, py + 430, p.sub, 0.9f,
+                    "Cross Back   Circle Back");
+    } else if (g_upd_dialog_mode == UPD_DLG_PROGRESS) {
+        int pct = g_upd_dl_percent;
+        char line[128];
+        if (pct >= 0 && g_upd_dl_kb_total > 0)
+            snprintf(line, sizeof(line), "%d%%  (%d / %d KB)",
+                     pct, g_upd_dl_kb_done, g_upd_dl_kb_total);
+        else if (pct >= 0)
+            snprintf(line, sizeof(line), "%d%%  (%d KB)",
+                     pct, g_upd_dl_kb_done);
+        else
+            snprintf(line, sizeof(line), "%d KB downloaded...",
+                     g_upd_dl_kb_done);
+        text_center(SCR_W / 2, py + 180, p.ink, 1.6f, line);
+        int bx = px + 80, bw = pw - 160;
+        rrect(bx, py + 210, bw, 22, 11, p.card2);
+        if (pct > 0)
+            rrect(bx, py + 210, bw * clampi(pct, 0, 100) / 100, 22, 11,
+                  accent());
+        text_center(SCR_W / 2, py + 268, p.sub, 0.95f,
+                    "Saving to ux0:data/couchcommander/update.vpk");
+        text_center(SCR_W / 2, py + 294, p.sub, 0.95f,
+                    "Later hides this - the download keeps running.");
+        ui_button(SCR_W / 2 - 110, py + 356, 220, 48, 902, "Later", 0);
+        text_center(SCR_W / 2, py + 430, p.sub, 0.9f,
+                    "Cross / Circle Later");
+    } else { /* UPD_DLG_DONE */
+        const char *steps[] = {
+            "1. Open VitaShell",
+            "2. Browse to ux0:data/couchcommander/update.vpk",
+            "3. Press Cross to install, then relaunch",
+            "",
+            "Your devices and settings are kept",
+            "(they live in ux0:data/couchcommander).",
+        };
+        int y = py + 150;
+        for (unsigned i = 0; i < sizeof(steps) / sizeof(steps[0]); i++) {
+            text_at(px + 90, y, p.ink, 1.05f, steps[i]);
+            y += 30;
+        }
+        ui_button(SCR_W / 2 - 110, py + 356, 220, 48, 902, "Close", 1);
+        text_center(SCR_W / 2, py + 430, p.sub, 0.9f,
+                    "Cross / Circle Close");
+    }
+    g_draw_dx = save_dx; g_draw_dy = save_dy;
+    g_local_dx = save_lx; g_local_dy = save_ly; g_local_alpha = save_a;
+}
+
+/* Settings / edit / about */
+static void draw_settings(void) {
+    Palette p = pal();
+    char subtitle[96];
+    snprintf(subtitle, sizeof(subtitle),
+             "Couch Commander for PS Vita v%s", CC_VERSION_STR);
+    draw_header("Settings", subtitle);
+    const char *themes[3] = { "OLED true black (Vita 1000)", "LCD dark (Vita 2000)", "Light" };
+    char label[192];
+    int y = 92, bh = 30, gap = 2;
+    snprintf(label, sizeof(label), "Theme: %s", themes[g_theme]);
+    ui_button(180, y, 600, bh, 0, label, 0); y += bh + gap;
+    snprintf(label, sizeof(label), "Accent: %s", ACCENT_NAMES[g_accent]);
+    ui_button(180, y, 600, bh, 1, label, 0);
+    /* accent preview dots inside the accent row */
+    for (int i = 0; i < N_ACCENTS; i++)
+        dcircle(616 + i * 24, y + bh / 2, i == g_accent ? 11 : 8, ACCENTS[i]);
+    y += bh + gap;
+    snprintf(label, sizeof(label), "Animations: %s",
+             g_animations ? "On" : "Off (reduced motion)");
+    ui_button(180, y, 600, bh, 2, label, 0); y += bh + gap;
+    /* Govee API key: masked display, entered via system IME */
+    if (g_govee_key[0]) {
+        int len = strlen(g_govee_key);
+        snprintf(label, sizeof(label), "Govee API key: ........%s (saved)",
+                 len > 4 ? g_govee_key + len - 4 : "");
+    } else {
+        snprintf(label, sizeof(label),
+                 "Govee API key: (none) - tap to enter");
+    }
+    ui_button(180, y, 600, bh, 3, label, 0); y += bh + gap;
+    ui_button(180, y, 600, bh, 4, "Test Govee key", 0); y += bh + gap;
+    ui_button(180, y, 600, bh, 5, "About / help", 0); y += bh + gap;
+    /* ADB identity fingerprint: display only, never generates here.
+       Compare with the TV Allow prompt: same MD5 = same key. */
+    if (!g_adb_key_loaded) adb_key_ensure(0);
+    if (g_adb_fingerprint[0])
+        snprintf(label, sizeof(label), "ADB key: %s", g_adb_fingerprint);
+    else
+        snprintf(label, sizeof(label),
+                 "ADB key: (none yet - tap to create)");
+    ui_button(120, y, 720, bh, 7, label, 0); y += bh + gap;
+    snprintf(label, sizeof(label), "L/R buttons: %s",
+             LR_MODE_NAMES[g_lr_mode]);
+    ui_button(180, y, 600, bh, 8, label, 0); y += bh + gap;
+    /* GitHub update check: manual row shows last-checked time,
+       auto row is the persisted toggle (default on). */
+    if (g_upd_busy == 1)
+        snprintf(label, sizeof(label), "Check for updates: checking...");
+    else if (g_upd_busy == 2 && g_upd_dl_percent >= 0)
+        snprintf(label, sizeof(label),
+                 "Downloading update v%s: %d%%",
+                 g_upd_new_version, g_upd_dl_percent);
+    else if (g_upd_busy == 2)
+        snprintf(label, sizeof(label), "Downloading update v%s...",
+                 g_upd_new_version);
+    else {
+        char when[32];
+        update_last_checked_str(when, sizeof(when));
+        snprintf(label, sizeof(label),
+                 "Check for updates (v%s, last: %s)",
+                 CC_VERSION_STR, when);
+    }
+    ui_button(180, y, 600, bh, 9, label, 0); y += bh + gap;
+    snprintf(label, sizeof(label), "Auto-check for updates: %s",
+             g_auto_update ? "On (40s after launch)" : "Off");
+    ui_button(180, y, 600, bh, 10, label, 0); y += bh + gap;
+    ui_button(180, y, 600, bh, 6, "Exit app", 0);
+    text_center(SCR_W / 2, y + bh + 20, p.sub, 0.9f,
+                "Updates: github.com/" CC_GITHUB_REPO " releases");
+    draw_footer("Cross Change   Square Clear key   Circle Back");
+}
+static void draw_edit(void) {
+    Palette p = pal();
+    if (!sel_valid()) {
+        boot_log("draw_edit: invalid sel=%d ndevs=%d, going home", g_sel_dev, g_ndevs);
+        g_screen = SCR_HOME;
+        draw_home();
+        return;
+    }
+    Device *d = &g_devs[g_sel_dev];
+    draw_header("Edit device", d->name);
+    char label[256];
+    int y = 116, bh = 54, gap = 10;
+    snprintf(label, sizeof(label), "Name: %s", d->name);
+    ui_button(140, y, 680, bh, 0, label, 0); y += bh + gap;
+    snprintf(label, sizeof(label), "Room: %s", d->room[0] ? d->room : "(none)");
+    ui_button(140, y, 680, bh, 1, label, 0); y += bh + gap;
+    if (d->kind == KIND_TV) {
+        snprintf(label, sizeof(label), "MAC for Wake-on-LAN: %s",
+                 d->mac[0] ? d->mac : "(not set)");
+        ui_button(140, y, 680, bh, 2, label, 0); y += bh + gap;
+    } else {
+        const char *what = d->platform == PL_HUE ? "Hue light id" :
+                           d->platform == PL_LIFX ? "LIFX serial (hex)" :
+                           d->platform == PL_GOVEE ? "Govee SKU" : "Extra";
+        snprintf(label, sizeof(label), "%s: %s", what, d->extra[0] ? d->extra : "(not set)");
+        ui_button(140, y, 680, bh, 2, label, 0); y += bh + gap;
+    }
+    snprintf(label, sizeof(label), "Pairing token/key: %s",
+             d->token[0] ? "(saved)" : "(none)");
+    ui_button(140, y, 680, bh, 3, label, 0); y += bh + gap;
+    ui_button(140, y, 330, bh, 4, "Pair / re-pair", 0);
+    ui_button(490, y, 330, bh, 5, "Delete device", 0);
+    text_center(SCR_W / 2, y + bh + 34, p.sub, 0.95f,
+                "IP changes? Delete and re-add, or edit config.txt");
+    draw_footer("Cross Select   Circle Back");
+}
+static void draw_about(void) {
+    Palette p = pal();
+    draw_header("About", "Couch Commander - Vita edition");
+    const char *lines[] = {
+        "The PS Vita has no IR blaster, so this is the network half",
+        "of Couch Commander: Smart TVs + smart lights over Wi-Fi.",
+        "Works: Roku, LG webOS, Samsung (ws:8001), Fire TV and",
+        "Android/Google TV via ADB (enable ADB debugging, tick",
+        "Always allow + Allow once), Govee LAN + cloud (API key",
+        "in Settings: dynamic/DIY scenes), WiZ, Hue, Yeelight,",
+        "Nanoleaf, LIFX, streaming launch, rooms, WoL, all 14",
+        "animated themes (Christmas, Halloween, ...).",
+        "Not yet: Samsung wss:8002 TLS pairing, IR anything",
+        "(no blaster hardware). Deep sleep kills ADB: wake may",
+        "need WoL (MAC in Edit) or the TV remote once.",
+        "Controls: D-pad / left stick move, Cross select/play,",
+        "Circle back (themes keep playing), Triangle stop theme /",
+        "edit/type, Square add/search, L/R volume",
+        "or rooms, right stick volume/channel or brightness/hue.",
+        "Touch works everywhere too.",
+        "Updates: Settings > Check for updates (auto-checks once",
+        "40s after launch if enabled). Downloads land in",
+        "ux0:data/couchcommander/update.vpk - install in VitaShell.",
+    };
+    int y = 118;
+    for (unsigned i = 0; i < sizeof(lines) / sizeof(lines[0]); i++) {
+        text_at(120, y, p.ink, 0.95f, lines[i]);
+        y += 19;
+    }
+    draw_footer("Circle Back");
+}
+static void draw_keyboard(void) {
+    if (!g_kb_frame_logged) {
+        g_kb_frame_logged = 1;
+        boot_log("keyboard first frame purpose=%d buflen=%d pool_free=%u",
+                 g_kb_purpose, (int)strlen(g_kb_buf),
+                 vita2d_pool_free_space());
+    }
+    Palette p = pal();
+    draw_header(g_kb_title, g_kb_numeric ? "D-pad + Cross, or touch" : "D-pad + Cross, or touch");
+    rrect(120, 104, 720, 60, 14, p.card);
+    char shown[180];
+    snprintf(shown, sizeof(shown), "%s_", g_kb_buf);
+    text_at(144, 144, p.ink, 1.35f, shown);
+    if (g_kb_numeric) {
+        const char *keys = "123456789.0";
+        for (int i = 0; i < 12; i++) {
+            int col = i % 4, row = i / 4;
+            char lbl[2] = { keys[i], 0 };
+            ui_button(280 + col * 108, 190 + row * 72, 96, 62, i, lbl, 0);
+        }
+        ui_button(280, 190 + 3 * 72, 200, 56, 90, "Delete", 0);
+        ui_button(492, 190 + 3 * 72, 200, 56, 91, "Done", 1);
+        ui_button(704, 190 + 3 * 72, 140, 56, 92, "Cancel", 0);
+    } else {
+        const char *rows[4] = {
+            "1234567890",
+            "qwertyuiop",
+            "asdfghjkl-",
+            "zxcvbnm._@",
+        };
+        for (int r = 0; r < 4; r++)
+            for (int c = 0; c < 10; c++) {
+                char lbl[2] = { rows[r][c], 0 };
+                ui_button(72 + c * 84, 186 + r * 62, 74, 54, r * 10 + c, lbl, 0);
+            }
+        ui_button(72, 186 + 4 * 62, 240, 54, 90, "Space", 0);
+        ui_button(328, 186 + 4 * 62, 200, 54, 91, "Delete", 0);
+        ui_button(544, 186 + 4 * 62, 200, 54, 92, "Done", 1);
+        ui_button(760, 186 + 4 * 62, 128, 54, 93, "Cancel", 0);
+    }
+    draw_footer("Cross Type   Square Delete   Start Done   Circle Cancel");
+}
+static void kb_activate(int id) {
+    int len = strlen(g_kb_buf);
+    if (g_kb_numeric) {
+        const char *keys = "123456789.0";
+        if (id >= 0 && id < 12 && len < 150) {
+            g_kb_buf[len] = keys[id]; g_kb_buf[len + 1] = 0;
+        } else if (id == 90 && len > 0) g_kb_buf[len - 1] = 0;
+        else if (id == 91) kb_done();
+        else if (id == 92) g_screen = g_kb_return;
+        return;
+    }
+    const char *rows[4] = { "1234567890", "qwertyuiop", "asdfghjkl-", "zxcvbnm._@" };
+    if (id >= 0 && id < 40 && len < 150) {
+        g_kb_buf[len] = rows[id / 10][id % 10]; g_kb_buf[len + 1] = 0;
+    } else if (id == 90 && len < 150) { g_kb_buf[len] = ' '; g_kb_buf[len + 1] = 0; }
+    else if (id == 91 && len > 0) g_kb_buf[len - 1] = 0;
+    else if (id == 92) kb_done();
+    else if (id == 93) g_screen = g_kb_return;
+}
+
+/* ---------------- main ---------------- */
+static void go_home(void) {
+    g_screen = SCR_HOME;
+    power_refresh_all(); /* fresh on/off every time Home shows */
+    g_focus = n_vis > 0 ? 200 + vis_devs[0] : 400;
+}
+/* Explicit Home navigation: Right from a device card lands on its
+ * power button, Left returns to the card, Up/Down stays in the same
+ * column (cards or power buttons). Chips/Add use generic movement. */
+static void home_focus_move(int dx, int dy) {
+    int is_card = g_focus >= 200 && g_focus < 200 + MAX_DEVICES;
+    int is_power = g_focus >= 300 && g_focus < 300 + MAX_DEVICES;
+    if (!is_card && !is_power) { focus_move(dx, dy); return; }
+    int idx = is_power ? g_focus - 300 : g_focus - 200;
+    if (dx > 0) { if (is_card) g_focus = 300 + idx; return; }
+    if (dx < 0) { if (is_power) g_focus = 200 + idx; return; }
+    if (dy) {
+        int pos = -1;
+        for (int i = 0; i < n_vis; i++) if (vis_devs[i] == idx) pos = i;
+        if (pos < 0) { if (n_vis) g_focus = 200 + vis_devs[0]; return; }
+        int np = pos + dy;
+        if (np >= 0 && np < n_vis)
+            g_focus = (is_power ? 300 : 200) + vis_devs[np];
+        else if (np < 0)
+            focus_move(0, -1); /* up to room chips */
+    }
+}
+/* L/R shoulder action per Settings mapping. dir -1 = L, +1 = R.
+   Modes 0/2 are context volume/brightness (TV volume, light
+   brightness; on Home they act on the focused device). Mode 1
+   cycles rooms (from pad/light it returns Home first). Mode 3 off. */
+static void lr_action(int dir) {
+    if (g_lr_mode == 3) return;
+    if (g_lr_mode == 1) {
+        if (g_screen != SCR_HOME) go_home();
+        cycle_room(dir);
+        return;
+    }
+    int idx = -1;
+    if (g_screen == SCR_PAD || g_screen == SCR_LIGHT) idx = g_sel_dev;
+    else if (g_screen == 0 /* SCR_HOME */ && g_focus >= 200 &&
+             g_focus < 200 + g_ndevs) idx = g_focus - 200;
+    else if (g_screen == 0 && g_focus >= 300 &&
+             g_focus < 300 + g_ndevs) idx = g_focus - 300;
+    if (idx < 0 || idx >= g_ndevs) return;
+    Device *d = &g_devs[idx];
+    if (d->kind == KIND_TV) tv_key(idx, dir > 0 ? "volup" : "voldown");
+    else { set_brightness(idx, d->brightness + dir * 10, 0); save_config(); }
+}
+static void handle_input(Input *in) {
+    if (g_upd_dialog_open) { update_dialog_input(in); return; }
+    /* Brightness slider touch drag: capture on touch-down inside the
+       (generous) hit rect, track x live, final send + save on release.
+       Runs before tap/focus handling so drags never activate buttons. */
+    if (g_screen == SCR_LIGHT && sel_valid()) {
+        if (!g_slider_dragging && in->touch_tapped &&
+            slider_hit(in->touch_x, in->touch_y)) {
+            g_slider_dragging = 1;
+            g_focus = SLIDER_ID;
+            set_brightness(g_sel_dev, slider_pct_at(in->touch_x), 0);
+            return;
+        }
+        if (g_slider_dragging && in->touch_down) {
+            set_brightness(g_sel_dev, slider_pct_at(in->touch_x), 0);
+            return;
+        }
+        if (g_slider_dragging && in->touch_released) {
+            g_slider_dragging = 0;
+            set_brightness(g_sel_dev, g_devs[g_sel_dev].brightness, 1);
+            save_config();
+            return;
+        }
+    } else {
+        g_slider_dragging = 0;
+    }
+    int tap = tapped_id(in);
+    if (tap >= 0) g_focus = tap;
+    int activate = -1;
+    if (in->pressed & SCE_CTRL_CROSS) activate = g_focus;
+    if (tap >= 0) activate = tap;
+    if (activate >= 0) {
+        g_press_id = activate;
+        g_press_screen = g_screen;
+        g_press_start = now_ms();
+    }
+
+    /* focus navigation (all screens) */
+    int dx = 0, dy = 0;
+    if (in->pressed & SCE_CTRL_LEFT) dx = -1;
+    if (in->pressed & SCE_CTRL_RIGHT) dx = 1;
+    if (in->pressed & SCE_CTRL_UP) dy = -1;
+    if (in->pressed & SCE_CTRL_DOWN) dy = 1;
+    if (in->lstick_x) dx = in->lstick_x;
+    if (in->lstick_y) dy = in->lstick_y;
+    if ((dx || dy) && g_screen == SCR_HOME) home_focus_move(dx, dy);
+    else if ((dx || dy) && g_screen == SCR_PAD) pad_focus_move(dx, dy);
+    else if (dx && g_screen == SCR_LIGHT && g_focus == SLIDER_ID &&
+             sel_valid()) {
+        /* Focused slider: D-pad / left stick Left/Right adjusts.
+           Up/Down still moves focus away (handled below). */
+        set_brightness(g_sel_dev,
+                       g_devs[g_sel_dev].brightness + dx * 5, 0);
+        if (dy) focus_move(0, dy);
+    }
+    else if (dx || dy) focus_move(dx, dy);
+    /* home scrolling follows focus */
+    if (g_screen == 0 /* SCR_HOME */ &&
+        ((g_focus >= 200 && g_focus < 200 + MAX_DEVICES) ||
+         (g_focus >= 300 && g_focus < 300 + MAX_DEVICES))) {
+        int idx = g_focus >= 300 ? g_focus - 300 : g_focus - 200;
+        for (int i = 0; i < n_vis; i++)
+            if (vis_devs[i] == idx) {
+                if (i < g_scroll) g_scroll = i;
+                if (i >= g_scroll + 3) g_scroll = i - 2;
+            }
+    }
+    int back = (in->pressed & SCE_CTRL_CIRCLE) != 0;
+
+    switch (g_screen) {
+    case SCR_HOME:
+        if (in->pressed & SCE_CTRL_SELECT) {
+            power_refresh_all();
+            set_status("Refreshing device power states...");
+        }
+        else if (in->pressed & SCE_CTRL_SQUARE) { g_screen = SCR_ADD_PLATFORM; g_focus = 0; }
+        else if (in->pressed & SCE_CTRL_START) { g_screen = SCR_SETTINGS; g_focus = 0; }
+        else if (in->pressed & SCE_CTRL_TRIANGLE) {
+            if (g_anim_theme >= 0 && (g_focus == 200 + g_anim_dev ||
+                                      g_focus == 300 + g_anim_dev)) {
+                theme_stop(1); /* freeze; Triangle again = Edit */
+            } else if ((g_focus >= 200 && g_focus < 200 + MAX_DEVICES && g_focus - 200 < g_ndevs) ||
+                       (g_focus >= 300 && g_focus < 300 + MAX_DEVICES && g_focus - 300 < g_ndevs)) {
+                g_sel_dev = g_focus >= 300 ? g_focus - 300 : g_focus - 200;
+                g_screen = SCR_EDIT; g_focus = 0;
+            }
+        }
+        else if (in->pressed & SCE_CTRL_LTRIGGER) lr_action(-1);
+        else if (in->pressed & SCE_CTRL_RTRIGGER) lr_action(1);
+        else if (activate >= 0) home_activate(activate);
+        break;
+    case SCR_ADD_PLATFORM:
+        if (back) go_home();
+        else if (activate >= 0 && activate < PL_COUNT) {
+            g_add_platform = activate;
+            g_screen = SCR_ADD_METHOD; g_focus = 0;
+        }
+        break;
+    case SCR_ADD_METHOD:
+        if (back) { g_screen = SCR_ADD_PLATFORM; g_focus = g_add_platform; }
+        else if (activate == 0) {
+            discover(g_add_platform);
+            g_screen = SCR_FOUND; g_focus = g_nfound ? 0 : 90;
+        } else if (activate == 1) {
+            kb_open(KB_MANUAL_IP, "IP address (e.g. 192.168.1.50)", "", 1, SCR_ADD_METHOD);
+        }
+        break;
+    case SCR_FOUND:
+        if (back) { g_screen = SCR_ADD_METHOD; g_focus = 0; }
+        else if (activate >= 0 && activate < g_nfound) {
+            Found *f = &g_found[activate];
+            int idx = add_device(f->platform, f->name, f->ip, f->extra, f->token);
+            if (idx >= 0) {
+                g_sel_dev = idx;
+                g_screen = g_devs[idx].kind == KIND_TV ? SCR_PAD : SCR_LIGHT;
+                g_focus = 0;
+                if (f->platform == PL_LG || f->platform == PL_SAMSUNG)
+                    session_open(idx);
+                if (platform_is_adb(f->platform))
+                    pair_device(idx);
+                if (f->platform == PL_HUE)
+                    set_status("Press bridge link button, then Pair (Edit screen)");
+                if (f->platform == PL_NANOLEAF)
+                    set_status("Hold power 5-7s, then Pair (Edit screen)");
+            }
+        } else if (activate == 90) {
+            discover(g_add_platform);
+            g_focus = g_nfound ? 0 : 90;
+        } else if (activate == 91) {
+            kb_open(KB_MANUAL_IP, "IP address (e.g. 192.168.1.50)", "", 1, SCR_FOUND);
+        } else if (activate == 92) {
+            g_screen = SCR_ADD_METHOD; g_focus = 0;
+        }
+        break;
+    case SCR_PAD:
+        if (back) { session_close(); go_home(); }
+        else if (in->pressed & SCE_CTRL_SQUARE)
+            kb_open(KB_SEARCH, "Search title", "", 0, SCR_PAD);
+        else if (in->pressed & SCE_CTRL_TRIANGLE)
+            kb_open(KB_TYPE, "Type on TV", "", 0, SCR_PAD);
+        else if (in->pressed & SCE_CTRL_LTRIGGER) lr_action(-1);
+        else if (in->pressed & SCE_CTRL_RTRIGGER) lr_action(1);
+        else if (in->rstick_y) tv_key(g_sel_dev, in->rstick_y < 0 ? "volup" : "voldown");
+        else if (in->rstick_x) tv_key(g_sel_dev, in->rstick_x > 0 ? "chup" : "chdown");
+        else if (activate >= 0) pad_activate(activate);
+        break;
+    case SCR_LIGHT:
+        if (back) go_home(); /* theme keeps playing */
+        else if (in->pressed & SCE_CTRL_TRIANGLE) {
+            if (g_anim_theme >= 0 && g_anim_dev == g_sel_dev) theme_stop(1);
+            else { g_screen = SCR_EDIT; g_focus = 0; }
+        }
+        else if (in->pressed & SCE_CTRL_LTRIGGER) lr_action(-1);
+        else if (in->pressed & SCE_CTRL_RTRIGGER) lr_action(1);
+        else if (in->rstick_y) {
+            Device *d = &g_devs[g_sel_dev];
+            int delta = in->rstick_y < 0 ? 10 : -10;
+            set_brightness(g_sel_dev, d->brightness + delta, 0);
+            save_config();
+        } else if (g_focus == SLIDER_ID && sel_valid() &&
+                   (in->held & (SCE_CTRL_LEFT | SCE_CTRL_RIGHT))) {
+            /* held D-pad repeat while slider focused */
+            static int hold_frames = 0;
+            if (++hold_frames % 7 == 0) {
+                int delta = (in->held & SCE_CTRL_RIGHT) ? 2 : -2;
+                set_brightness(g_sel_dev,
+                               g_devs[g_sel_dev].brightness + delta, 0);
+            }
+        } else if (in->rstick_x) {
+            if (g_anim_dev == g_sel_dev) theme_stop(0);
+            Device *d = &g_devs[g_sel_dev];
+            int h, s, v; rgb_to_hsv(d->r, d->g, d->b, &h, &s, &v);
+            if (s < 20) s = 100;
+            hsv_to_rgb(h + in->rstick_x * 24, s, 100, &d->r, &d->g, &d->b);
+            d->assumed_on = 1;
+            light_apply(g_sel_dev, 2);
+            save_config();
+        } else if (activate >= 0) light_activate(activate);
+        break;
+    case SCR_SETTINGS:
+        if (back) go_home();
+        else if (activate == 0) { g_theme = (g_theme + 1) % 3; save_config(); }
+        else if (activate == 1) { g_accent = (g_accent + 1) % N_ACCENTS; save_config(); }
+        else if (activate == 2) {
+            g_animations = !g_animations;
+            if (!g_animations) { g_draw_dx = g_draw_dy = 0; }
+            save_config();
+            set_status(g_animations ? "Animations on" :
+                       "Reduced motion: animations off");
+        }
+        else if ((in->pressed & SCE_CTRL_SQUARE) && g_focus == 3) {
+            g_govee_key[0] = 0;
+            save_config();
+            boot_log("govee api key cleared");
+            set_status("Govee API key cleared");
+        }
+        else if (activate == 3)
+            kb_open(KB_GOVEE_KEY, "Govee API key", "", 0, SCR_SETTINGS);
+        else if (activate == 4) {
+            set_status("Testing Govee key...");
+            draw_screen(); /* loading frame before blocking HTTPS */
+            govee_test_key();
+        }
+        else if (activate == 5) g_screen = SCR_ABOUT;
+        else if (activate == 7) {
+            if (adb_key_ensure(1) == 0)
+                set_status("ADB key fingerprint matches TV Allow prompt");
+            else
+                set_status("ADB key unavailable - see boot.log");
+        }
+        else if (activate == 8) {
+            g_lr_mode = (g_lr_mode + 1) % 4;
+            save_config();
+            set_status("L/R buttons: %s (Vita volume keys are system-only)",
+                       LR_MODE_NAMES[g_lr_mode]);
+        }
+        else if (activate == 9) update_check_start(1);
+        else if (activate == 10) {
+            g_auto_update = !g_auto_update;
+            save_config();
+            boot_log("update auto-check %s", g_auto_update ? "on" : "off");
+            set_status(g_auto_update
+                ? "Auto-check on - once per launch, 40s in"
+                : "Auto-check off - manual check still works");
+        }
+        else if (activate == 6) sceKernelExitProcess(0);
+        break;
+    case SCR_THEMES:
+        if (back) { g_screen = SCR_LIGHT; g_focus = 30; } /* keeps playing */
+        else if (in->pressed & SCE_CTRL_TRIANGLE) {
+            if (g_anim_theme >= 0 && g_anim_dev == g_sel_dev) theme_stop(1);
+            else set_status("No animation playing");
+        }
+        else if (activate >= 0) themes_activate(activate);
+        break;
+    case SCR_SCENES:
+        if (back) { g_screen = SCR_LIGHT; g_focus = 31; }
+        else if (activate >= 0) scenes_activate(activate);
+        break;
+    case SCR_ABOUT:
+        if (back || activate >= 0) { g_screen = SCR_SETTINGS; g_focus = 5; }
+        break;
+    case SCR_EDIT: {
+        if (!sel_valid()) { go_home(); break; }
+        Device *d = &g_devs[g_sel_dev];
+        if (back) go_home();
+        else if (activate == 0) kb_open(KB_RENAME, "Device name", d->name, 0, SCR_EDIT);
+        else if (activate == 1) kb_open(KB_ROOM, "Room (blank = none)", d->room, 0, SCR_EDIT);
+        else if (activate == 2) {
+            if (d->kind == KIND_TV) kb_open(KB_MAC, "MAC aa:bb:cc:dd:ee:ff", d->mac, 0, SCR_EDIT);
+            else kb_open(KB_EXTRA, "Extra (light id / serial / SKU)", d->extra, 0, SCR_EDIT);
+        }
+        else if (activate == 3) kb_open(KB_TOKEN, "Pairing token / key", d->token, 0, SCR_EDIT);
+        else if (activate == 4) pair_device(g_sel_dev);
+        else if (activate == 5) {
+            session_close();
+            if (g_adb_dev == g_sel_dev) adb_close();
+            else if (g_adb_dev > g_sel_dev) g_adb_dev--;
+            if (g_anim_dev == g_sel_dev) theme_stop(0);
+            else if (g_anim_dev > g_sel_dev) g_anim_dev--;
+            memmove(&g_devs[g_sel_dev], &g_devs[g_sel_dev + 1],
+                    (g_ndevs - g_sel_dev - 1) * sizeof(Device));
+            g_ndevs--;
+            save_config();
+            set_status("Device deleted");
+            go_home();
+        }
+        break;
+    }
+    case SCR_KEYBOARD:
+        if (back) g_screen = g_kb_return;
+        else if (in->pressed & SCE_CTRL_SQUARE) {
+            int len = strlen(g_kb_buf);
+            if (len > 0) g_kb_buf[len - 1] = 0;
+        }
+        else if (in->pressed & SCE_CTRL_START) kb_done();
+        else if (activate >= 0) kb_activate(activate);
+        break;
+    }
+}
+static void draw_screen(void) {
+    Palette p = pal();
+    long long t = now_ms();
+    if (g_screen != g_anim_screen) {
+        if (g_anim_screen >= 0)
+            g_transition_dir =
+                screen_depth(g_screen) >= screen_depth(g_anim_screen) ? 1 : -1;
+        g_anim_screen = g_screen;
+        g_screen_start = t;
+        if (g_screen == 0 /* SCR_HOME */) g_room_start = t;
+    }
+    float tt = g_animations ?
+        ease_out((float)(t - g_screen_start) / 280.0f) : 1;
+    g_draw_dx = (int)(g_transition_dir * 56 * (1 - tt));
+    g_draw_dy = (int)(10 * (1 - tt));
+    g_local_dx = g_local_dy = 0; g_local_alpha = 255;
+    vita2d_set_clear_color(p.bg);
+    vita2d_start_drawing();
+    vita2d_clear_screen();
+    vita2d_draw_rectangle(0, 0, SCR_W, SCR_H, p.bg);
+    if (g_ime_active) g_draw_dx = g_draw_dy = 0; /* steady behind dialog */
+    g_nbtns = 0;
+    /* While the system IME is up, keep drawing the screen we came
+       from underneath it; the dialog composites over the frame. */
+    int draw_scr = (g_screen == SCR_KEYBOARD && g_ime_active)
+                       ? g_kb_return : g_screen;
+    switch (draw_scr) {
+    case SCR_HOME: draw_home(); break;
+    case SCR_ADD_PLATFORM: draw_add_platform(); break;
+    case SCR_ADD_METHOD: draw_add_method(); break;
+    case SCR_FOUND: draw_found(); break;
+    case SCR_PAD: draw_pad(); break;
+    case SCR_LIGHT: draw_light(); break;
+    case SCR_THEMES: draw_themes(); break;
+    case SCR_SCENES: draw_scenes(); break;
+    case SCR_SETTINGS: draw_settings(); break;
+    case SCR_EDIT: draw_edit(); break;
+    case SCR_KEYBOARD: draw_keyboard(); break;
+    case SCR_ABOUT: draw_about(); break;
+    default: draw_home(); break;
+    }
+    if (g_upd_dialog_open) draw_update_dialog();
+    /* No translucent fade veil: it blended the new screen with the
+       stale back buffer and produced double/ghosted text (footer
+       especially). The push offset alone is the transition; only
+       the new screen is ever drawn, on an opaque background. */
+    (void)tt;
+    g_draw_dx = g_draw_dy = 0;
+    vita2d_end_drawing();
+    /* Composite the system IME dialog over this frame. Must run
+       between end_drawing and swap_buffers, every frame it is up. */
+    if (g_ime_active) vita2d_common_dialog_update();
+    vita2d_swap_buffers();
+    memcpy(g_prev_btns, g_btns, sizeof(Btn) * g_nbtns);
+    g_prev_nbtns = g_nbtns;
+}
+int main(int argc, char *argv[]) {
+    (void)argc; (void)argv;
+    boot_log("Couch Commander Vita boot v%s", CC_VERSION_STR);
+    srand((unsigned)time(NULL));
+    sceCtrlSetSamplingMode(SCE_CTRL_MODE_ANALOG);
+    sceTouchSetSamplingState(SCE_TOUCH_PORT_FRONT, SCE_TOUCH_SAMPLING_STATE_START);
+    boot_log("ctrl/touch ok");
+    net_init();
+    boot_log("net ready=%d", g_net_ready);
+    load_config();
+    boot_log("config loaded: %d devices theme=%d accent=%d animations=%d "
+             "theme_speed=%d govee_key=%s auto_update=%d "
+             "last_update_check=%lld",
+             g_ndevs, g_theme, g_accent, g_animations, g_theme_speed,
+             g_govee_key[0] ? "(saved)" : "(none)",
+             g_auto_update, g_last_update_check);
+    /* Advanced init with a 4 MB temp vertex pool. The in-app keyboard
+       (rename) is the heaviest screen: 44 buttons, each built from
+       rounded rects (filled circles) plus PGF glyph quads. With the
+       default pool that frame can overflow vita2d's temp pool and
+       crash on opening rename, while lighter screens survive. */
+    int vr = vita2d_init_advanced(4 * 1024 * 1024);
+    boot_log("vita2d_init_advanced(4MB): %d pool_free=%u", vr,
+             vita2d_pool_free_space());
+    int pr = sceSysmoduleLoadModule(SCE_SYSMODULE_PGF);
+    boot_log("sysmodule PGF load: 0x%08x", pr);
+    g_font = vita2d_load_default_pgf();
+    boot_log("default pgf font: %p", (void *)g_font);
+    go_home();
+    boot_log("first frame");
+    /* prime button list so first-frame focus/touch works */
+    draw_screen();
+    boot_log("first frame drawn, entering loop");
+    if (g_ndevs > 0) g_focus = 200;
+    g_launch_ms = now_ms(); /* auto update-check counts from here */
+    if (g_auto_update)
+        boot_log("update auto-check scheduled in %ds (repo %s)",
+                 UPDATE_AUTO_DELAY_MS / 1000, CC_GITHUB_REPO);
+    while (1) {
+        Input in = poll_input();
+        if (g_ime_active) ime_poll(); /* dialog owns input */
+        else handle_input(&in);
+        session_pump();
+        power_pump();
+        adb_flush_keys();
+        theme_anim_pump();
+        brightness_pump();
+        update_pump(); /* nonblocking: polls worker result flag */
+        if (g_status_ttl > 0) g_status_ttl--;
+        draw_screen();
+        sceKernelDelayThread(1000); /* ~vsync via swap; tiny yield */
+    }
+    return 0;
+}

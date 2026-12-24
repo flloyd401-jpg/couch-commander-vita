@@ -1,0 +1,5 @@
+build/
+*.vpk
+*.elf
+*.self
+vdpm/

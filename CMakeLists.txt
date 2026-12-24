@@ -1,0 +1,59 @@
+cmake_minimum_required(VERSION 3.10)
+
+if(NOT DEFINED CMAKE_TOOLCHAIN_FILE)
+  if(DEFINED ENV{VITASDK})
+    set(CMAKE_TOOLCHAIN_FILE "$ENV{VITASDK}/share/vita.toolchain.cmake" CACHE PATH "toolchain file")
+  else()
+    message(FATAL_ERROR "Please define VITASDK to point to your SDK path!")
+  endif()
+endif()
+
+project(CouchCommanderVita C)
+include("${VITASDK}/share/vita.cmake" REQUIRED)
+
+set(VITA_APP_NAME "Couch Commander")
+set(VITA_TITLEID "CCMD00001")
+set(VITA_VERSION "01.18")
+
+set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -Wall -Os -ffunction-sections -fdata-sections")
+# Release would append -O3 AFTER -Os, bloating .text past a page boundary
+# so vita-elf-create cannot fit SCE data before the next segment
+# ("Cannot allocate ... segment 1 overlaps" + segfault). Keep -Os.
+set(CMAKE_C_FLAGS_RELEASE "-Os -DNDEBUG")
+set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} -Wl,--gc-sections")
+
+add_executable(${PROJECT_NAME} src/main.c)
+
+target_link_libraries(${PROJECT_NAME}
+  vita2d
+  SceDisplay_stub
+  SceGxm_stub
+  SceSysmodule_stub
+  SceCtrl_stub
+  SceTouch_stub
+  SceNet_stub
+  SceNetCtl_stub
+  SceAppMgr_stub
+  SceCommonDialog_stub
+  ScePgf_stub
+  SceIme_stub
+  SceHttp_stub
+  SceSsl_stub
+  mbedtls
+  mbedx509
+  mbedcrypto
+  pthread
+  m
+)
+
+vita_create_self(${PROJECT_NAME}.self ${PROJECT_NAME})
+
+vita_create_vpk(${PROJECT_NAME}.vpk ${VITA_TITLEID} ${PROJECT_NAME}.self
+  VERSION ${VITA_VERSION}
+  NAME ${VITA_APP_NAME}
+  FILE sce_sys/icon0.png sce_sys/icon0.png
+  FILE sce_sys/pic0.png sce_sys/pic0.png
+  FILE sce_sys/livearea/contents/template.xml sce_sys/livearea/contents/template.xml
+  FILE sce_sys/livearea/contents/bg.png sce_sys/livearea/contents/bg.png
+  FILE sce_sys/livearea/contents/startup.png sce_sys/livearea/contents/startup.png
+)
