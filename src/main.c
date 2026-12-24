@@ -1,6 +1,6 @@
 #define _GNU_SOURCE
 /*
- * Couch Commander for PS Vita — v01.21
+ * Couch Commander for PS Vita — v01.22
  * Network universal remote: Smart TVs + smart lights over Wi-Fi.
  * (Vita has no IR blaster; this is the no-blaster half of the Android app,
  *  reusing its design, icon, colors, device model and protocol logic.)
@@ -59,9 +59,9 @@
  * (param.sfo APP_VER, "01.19" form). Numeric components are what
  * the update checker compares against the GitHub release tag, so
  * v01.20 / v1.20 / v02.00 all read as newer than 01.19. */
-#define CC_VERSION_STR "01.21"
+#define CC_VERSION_STR "01.22"
 #define CC_VERSION_MAJOR 1
-#define CC_VERSION_MINOR 21
+#define CC_VERSION_MINOR 22
 #define CC_USER_AGENT "CouchCommander-Vita/" CC_VERSION_STR
 /* GitHub repo the update checker polls (releases?per_page=2, so
  * the panel can show the latest AND previous release notes).
@@ -3965,11 +3965,13 @@ typedef struct {
     long long deadline;
     char req[1024]; int req_len, sent;
     unsigned char buf[8192]; int len;
+    char roku_pm[32]; int roku_active_app; /* verifying PowerOn */
 } PwrSlot;
 static PwrSlot g_pwr[MAX_DEVICES];
 static long long g_pwr_last_sweep = 0;
 static int g_pwr_sweeping = 0;
 static void power_refresh_all(void);
+static int pwr_open(int idx, int kind);
 static void pwr_set_state(int idx, int state, const char *diag) {
     if (idx < 0 || idx >= g_ndevs) return;
     Device *d = &g_devs[idx];
@@ -4032,7 +4034,7 @@ static void power_refresh_one(int idx) {
 }
 static int pwr_build(int idx, PwrSlot *s) {
     Device *d = &g_devs[idx];
-    s->len = 0; s->sent = 0; s->stage = 0;
+    s->len = 0; s->sent = 0; s->stage = 0; s->roku_active_app = 0; s->roku_pm[0] = 0;
     switch (d->platform) {
     case PL_ROKU:
         s->req_len = snprintf(s->req, sizeof(s->req),
@@ -4151,6 +4153,11 @@ static int pwr_start(int idx) {
     if (platform_is_adb(d->platform)) { pwr_probe_adb(idx); return 0; }
     int kind = pwr_build(idx, s);
     if (!kind) { pwr_finish(idx, 0, 0, "not paired (no token)"); return 0; }
+    return pwr_open(idx, kind);
+}
+static int pwr_open(int idx, int kind) {
+    Device *d = &g_devs[idx];
+    PwrSlot *s = &g_pwr[idx];
     s->udp = (kind == 2);
     int sock = sceNetSocket("cc-pwr", SCE_NET_AF_INET,
         s->udp ? SCE_NET_SOCK_DGRAM : SCE_NET_SOCK_STREAM,
@@ -4201,6 +4208,33 @@ static void pwr_parse(int idx) {
              PLATFORM_NAMES[d->platform], d->ip, s->len);
     switch (d->platform) {
     case PL_ROKU:
+        if (s->roku_active_app) {
+            /* active-app reply. Some Hisense/Roku TVs report
+               power-mode=PowerOn with a dark panel (screensaver /
+               blank). That is OFF/wakeable, not On. A real app,
+               Home, or TV input on screen is On. */
+            char app[64] = "", ss[64] = "";
+            const char *a = strstr(b, "<app");
+            if (a) { const char *gt = strchr(a, '>');
+                if (gt) snprintf(app, sizeof(app), "%.48s", gt + 1);
+                char *e = strchr(app, '<'); if (e) *e = 0; }
+            const char *v = strstr(b, "<screensaver");
+            if (v) { const char *gt = strchr(v, '>');
+                if (gt) snprintf(ss, sizeof(ss), "%.48s", gt + 1);
+                char *e = strchr(ss, '<'); if (e) *e = 0; }
+            int blank = !app[0] || ss[0] ||
+                strcasestr(app, "screensaver") ||
+                strcasestr(app, "power saver") ||
+                strcasestr(app, "blank");
+            known = 1; on = !blank;
+            snprintf(diag, sizeof(diag),
+                     "Roku %s power-mode=%s active-app=%s%s%s%s",
+                     d->ip, s->roku_pm[0] ? s->roku_pm : "PowerOn",
+                     app[0] ? app : "(none)",
+                     ss[0] ? " screensaver=" : "", ss,
+                     blank ? " (dark panel: wakeable)" : "");
+            break;
+        }
         if (strstr(b, "<power-mode>PowerOn")) { known = 1; on = 1; }
         else if (strstr(b, "<power-mode>")) { known = 1; on = 0; }
         if (known) {
@@ -4212,6 +4246,21 @@ static void pwr_parse(int idx) {
                      d->ip, pm);
             if (!d->mac[0] && find_mac(b, d->mac, sizeof(d->mac)))
                 save_config();
+            if (on) {
+                /* PowerOn alone can lie (dark panel): verify what
+                   is actually on screen before calling it On. */
+                char pm_keep[32]; copy_str(pm_keep, sizeof(pm_keep), pm);
+                pwr_slot_close(idx);
+                copy_str(s->roku_pm, sizeof(s->roku_pm), pm_keep);
+                s->req_len = snprintf(s->req, sizeof(s->req),
+                    "GET /query/active-app HTTP/1.0\r\n"
+                    "Host: %s:8060\r\nConnection: close\r\n\r\n",
+                    d->ip);
+                s->len = 0; s->sent = 0;
+                if (pwr_open(idx, 1)) { s->roku_active_app = 1; return; }
+                /* active-app unreachable: keep PowerOn verdict */
+                known = 1; on = 1;
+            }
         }
         break;
     case PL_SAMSUNG: {
@@ -4346,12 +4395,21 @@ static void wake_send_round(int idx) {
                      g_wake_stage);
     char buf[512]; int st = 0;
     if (d->platform == PL_ROKU) {
+        /* Always Home + PowerOn + Home, even if the TV claims
+           PowerOn: a dark-panel/screensaver Hisense ignores a
+           bare PowerOn but Home wakes the panel. */
+        http_request(d->ip, 8060, "POST", "/keypress/Home", "",
+                     buf, sizeof(buf), &st);
+        wake_diag(idx, "stage %d: Roku Home -> HTTP %d",
+                  g_wake_stage, st);
         http_request(d->ip, 8060, "POST", "/keypress/PowerOn", "",
                      buf, sizeof(buf), &st);
         wake_diag(idx, "stage %d: Roku PowerOn -> HTTP %d",
                   g_wake_stage, st);
         http_request(d->ip, 8060, "POST", "/keypress/Home", "",
                      buf, sizeof(buf), &st);
+        wake_diag(idx, "stage %d: Roku Home(2) -> HTTP %d",
+                  g_wake_stage, st);
     } else if (platform_is_adb(d->platform)) {
         g_adb_sig_only = 1;
         int ok = adb_connect(idx);

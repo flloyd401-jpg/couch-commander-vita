@@ -5,7 +5,7 @@ The Vita has no IR blaster, so this controls **Smart TVs and smart lights
 over Wi-Fi** — same design, couch-buddy icon, colors, device model and
 protocol logic as the Android app. Native 960×544 layout.
 
-Title ID: `CCMD00001` · Version 01.21 · Config: `ux0:data/couchcommander/config.txt`
+Title ID: `CCMD00001` · Version 01.22 · Config: `ux0:data/couchcommander/config.txt`
 
 ## Install
 
@@ -22,7 +22,7 @@ true black; switch to **LCD dark** in Settings on a 2000, or Light.
 
 ## What works in v1
 
-**Discovery shows real device names (v01.21)** — searching Roku lists
+**Discovery shows real device names (v01.22)** — searching Roku lists
 Roku only (no Chromecasts mixed in), and every result shows the name
 the device itself reports, like Android: Roku user/friendly name +
 vendor/model from device-info, Chromecast/Google TV mDNS instance +
