@@ -9,6 +9,9 @@
  * Fire TV / Android TV / Google TV via ADB :5555 (persistent RSA
  * Google Home tab (v01.65): Cast discovery/control + Matter view,
  * local only, no sign-in (Vita has no Play services).
+ * v01.71: smart humidifiers/dehumidifiers in that tab -- Midea LAN
+ * broadcast discovery (UDP 6445/20086, types FD/A1) + Matter/
+ * HomeKit/Tuya mDNS hints; view-only (Midea V3 needs token/key).
  * identity, signature-first AUTH -- see README Insignia lessons),
  * Govee LAN + cloud (API key in Settings: dynamic/DIY scenes,
  * segmented color), WiZ, Philips Hue, Yeelight, Nanoleaf, LIFX.
@@ -51,6 +54,7 @@
 #include <mbedtls/md.h>
 #include <mbedtls/ssl.h>
 #include <mbedtls/sha1.h>
+#include <mbedtls/aes.h> /* v01.71 Midea discovery reply decrypt */
 #include <mbedtls/net_sockets.h>
 #include <psp2/io/dirent.h>
 #include <mbedtls/entropy.h>
@@ -73,9 +77,9 @@
  * (param.sfo APP_VER, "01.19" form). Numeric components are what
  * the update checker compares against the GitHub release tag, so
  * v01.20 / v1.20 / v02.00 all read as newer than 01.19. */
-#define CC_VERSION_STR "01.70"
+#define CC_VERSION_STR "01.71"
 #define CC_VERSION_MAJOR 1
-#define CC_VERSION_MINOR 70
+#define CC_VERSION_MINOR 71
 #define CC_USER_AGENT "CouchCommander-Vita/" CC_VERSION_STR
 /* GitHub repo the update checker polls (releases?per_page=2, so
  * the panel can show the latest AND previous release notes).
@@ -7920,14 +7924,18 @@ static int discover(int platform) {
  *    fabric this app owns or the Home APIs, so Matter rows are
  *    view-only and labelled as such -- never pretend otherwise. */
 #define GH_MAX 32
-enum GhKind { GH_CAST = 0, GH_MATTER = 1, GH_MATTERC = 2 };
+enum GhKind { GH_CAST = 0, GH_MATTER = 1, GH_MATTERC = 2,
+              GH_HUMID = 3 /* humidifier/dehumidifier, any source */ };
 enum GhCat { GH_CAT_TV = 0, GH_CAT_SPEAKER, GH_CAT_GROUP,
-             GH_CAT_DISPLAY, GH_CAT_CAST, GH_CAT_MATTER };
+             GH_CAT_DISPLAY, GH_CAT_CAST, GH_CAT_MATTER,
+             GH_CAT_HUMID };
 typedef struct {
     int kind, cat;
     char name[64], model[64], detail[128], ip[48], status[160];
     int level;      /* last receiver volume x1000, -1 unknown */
     int muted;
+    int proto;      /* Midea LAN protocol 1/2/3, 0 = not Midea */
+    int mtype;      /* Midea appliance type (0xFD/0xA1), else 0 */
 } GhDev;
 static GhDev g_gh[GH_MAX];
 static int g_ngh = 0, g_gh_scroll = 0;
@@ -7966,7 +7974,16 @@ static const char *gh_cast_kind(const char *name, const char *model,
     }
     return "Cast device";
 }
+static int gh_is_humid_text(const char *a, const char *b,
+                            const char *c) {
+    /* "dehumidifier" contains "humid", so one needle covers both;
+       also catch the short forms vendors put in mDNS names. */
+    return gh_contains_ci(a, "humid") || gh_contains_ci(b, "humid") ||
+           gh_contains_ci(c, "humid") ||
+           gh_contains_ci(a, "dehum") || gh_contains_ci(b, "dehum");
+}
 static int gh_category(int kind, const char *detail) {
+    if (kind == GH_HUMID) return GH_CAT_HUMID;
     if (kind != GH_CAST) return GH_CAT_MATTER;
     if (detail[0] == 'C') return detail[5] == 'T' ? GH_CAT_TV
                                                   : GH_CAT_CAST;
@@ -7974,11 +7991,12 @@ static int gh_category(int kind, const char *detail) {
     if (detail[8] == 'g') return GH_CAT_GROUP;        /* Speaker group */
     return GH_CAT_SPEAKER;
 }
-static void gh_add(int kind, const char *name, const char *model,
-                   const char *detail, const char *ip) {
-    if (!ip || !*ip) return;
+static int gh_add(int kind, const char *name, const char *model,
+                  const char *detail, const char *ip) {
+    if (!ip || !*ip) return -1;
     if (!name || !*name)
-        name = kind == GH_CAST ? "Cast device" : "Matter device";
+        name = kind == GH_CAST ? "Cast device"
+               : kind == GH_HUMID ? "Humidifier" : "Matter device";
     for (int i = 0; i < g_ngh; i++) {
         GhDev *d = &g_gh[i];
         if (d->kind != kind || strcmp(d->ip, ip)) continue;
@@ -7986,9 +8004,13 @@ static void gh_add(int kind, const char *name, const char *model,
            names): only merge same-name or generic-name rows. */
         int same = !strcmp(d->name, name);
         int d_generic = !strncmp(d->name, "Cast device", 11) ||
-                        !strncmp(d->name, "Matter device", 13);
+                        !strncmp(d->name, "Matter device", 13) ||
+                        !strncmp(d->name, "Midea humidifier", 16) ||
+                        !strncmp(d->name, "Midea dehumidifier", 18);
         int n_generic = !strncmp(name, "Cast device", 11) ||
-                        !strncmp(name, "Matter device", 13);
+                        !strncmp(name, "Matter device", 13) ||
+                        !strncmp(name, "Midea humidifier", 16) ||
+                        !strncmp(name, "Midea dehumidifier", 18);
         if (!same && !d_generic && !n_generic) continue;
         if (!d_generic || n_generic) { /* keep the better name */ }
         else copy_str(d->name, sizeof(d->name), name);
@@ -7998,9 +8020,11 @@ static void gh_add(int kind, const char *name, const char *model,
             (strcmp(detail, "Cast device") || !d->detail[0]))
             copy_str(d->detail, sizeof(d->detail), detail);
         d->cat = gh_category(d->kind, d->detail);
-        return;
+        if (gh_is_humid_text(d->name, d->model, d->detail))
+            d->cat = GH_CAT_HUMID;
+        return i;
     }
-    if (g_ngh >= GH_MAX) return;
+    if (g_ngh >= GH_MAX) return -1;
     GhDev *d = &g_gh[g_ngh++];
     memset(d, 0, sizeof(*d));
     d->kind = kind;
@@ -8010,6 +8034,9 @@ static void gh_add(int kind, const char *name, const char *model,
     copy_str(d->detail, sizeof(d->detail), detail ? detail : "");
     copy_str(d->ip, sizeof(d->ip), ip);
     d->cat = gh_category(kind, d->detail);
+    if (gh_is_humid_text(d->name, d->model, d->detail))
+        d->cat = GH_CAT_HUMID;
+    return g_ngh - 1;
 }
 /* Parse one mDNS packet for Cast/Matter. Returns 1 if it carried
    one of our services; fqdn_out gets the instance FQDN so the
@@ -8020,7 +8047,8 @@ static void gh_svc_match(const char *name, char *instance,
     snprintf(low, sizeof(low), "%s", name);
     for (char *q = low; *q; q++) *q = tolower((unsigned char)*q);
     static const char *svcs[] = {
-        "_googlecast._tcp", "_matterc._udp", "_matter._tcp", NULL
+        "_googlecast._tcp", "_matterc._udp", "_matter._tcp",
+        "_hap._tcp", "_tuya._tcp", NULL
     };
     for (int i = 0; svcs[i]; i++) {
         const char *hit = strstr(low, svcs[i]);
@@ -8104,6 +8132,25 @@ static int gh_parse_mdns(const unsigned char *buf, int len,
                gh_cast_kind(name, txt_md, txt_ca), sender_ip);
         return 1;
     }
+    if (strstr(service, "_hap") || strstr(service, "_tuya")) {
+        /* Generic hint only: a HomeKit/Tuya advert is listed solely
+           when its name/model says humidifier/dehumidifier -- the
+           rest of a HomeKit home is not Google Home's business and
+           neither protocol is controllable from here. */
+        const char *src = strstr(service, "_hap") ? "HomeKit" : "Tuya";
+        const char *name = txt_dn[0] ? txt_dn
+            : txt_fn[0] ? txt_fn : instance;
+        if (!gh_is_humid_text(name, txt_md, instance)) return 0;
+        char detail[128];
+        snprintf(detail, sizeof(detail),
+                 "%s %s - view-only here", src,
+                 gh_contains_ci(name, "dehum") ||
+                 gh_contains_ci(txt_md, "dehum")
+                     ? "dehumidifier" : "humidifier");
+        gh_add(GH_HUMID, name[0] ? name : "Humidifier", txt_md,
+               detail, sender_ip);
+        return 1;
+    }
     int commissionable = strstr(service, "matterc") != NULL;
     char detail[128];
     snprintf(detail, sizeof(detail), "%s%s%s%s%s",
@@ -8119,6 +8166,7 @@ static int gh_parse_mdns(const unsigned char *buf, int len,
     return 1;
 }
 static int gh_sort_rank(const GhDev *d) {
+    if (d->cat == GH_CAT_HUMID) return 6;
     return d->kind == GH_CAST ? d->cat : 10 + d->kind;
 }
 static void gh_sort(void) {
@@ -8130,6 +8178,136 @@ static void gh_sort(void) {
                 GhDev t = g_gh[i]; g_gh[i] = g_gh[j]; g_gh[j] = t;
             }
         }
+}
+
+/* ---- Midea LAN humidifiers/dehumidifiers (v01.71) ----
+ * Justin's Midea humidifier is linked into Google Home through
+ * SmartHome, but Google Home itself cannot be read from a Vita
+ * (no Play services / Home APIs). The appliance does answer on
+ * the LAN though: broadcast the standard Midea discovery probe
+ * to UDP 6445 + legacy 20086 (subnet + global broadcast, like
+ * msmart-ng / midea-lan / openHAB), replies come back to the
+ * sending socket (openHAB binds 6440; some modules announce to
+ * 7083/15000 instead, so those are listened on too, best
+ * effort). Reply: 5A5A frame (V2) or 8370-wrapped 5A5A (V3),
+ * payload at +40 AES-128-ECB encrypted with the well-known
+ * default discovery key; plaintext is reversed IP, LE TCP
+ * port (6444), 32-char serial, SSID length + SSID shaped
+ * net_<type>_<suffix> where type FD = humidifier, A1 =
+ * dehumidifier (AC = air conditioner, logged not listed).
+ * V1 modules answer XML containing the same net_.. string.
+ * Control is deliberately NOT faked: V3 (everything recent,
+ * incl. SmartHome/Google-Home-linked units) needs the
+ * per-device token/key issued by the Midea cloud account
+ * before the encrypted TCP 6444 channel opens, and FD/A1
+ * command bodies have several incompatible Lua-protocol
+ * variants chosen by subtype/status we cannot read without
+ * that channel. Cards say so and point at Google Home /
+ * SmartHome on a phone; the Vita cannot sign in to either. */
+static const unsigned char GH_MIDEA_PROBE[72] = {
+    0x5A,0x5A,0x01,0x11,0x48,0x00,0x92,0x00,0,0,0,0,0,0,0,0,
+    0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+    0x7F,0x75,0xBD,0x6B,0x3E,0x4F,0x8B,0x76,0x2E,0x84,0x9C,0x6E,
+    0x57,0x8D,0x65,0x90,0x03,0x6E,0x9D,0x43,0x42,0xA5,0x0F,0x1F,
+    0x56,0x9E,0xB8,0xEC,0x91,0x8E,0x92,0xE5
+};
+static void gh_midea_add(int proto, int mtype, const char *suffix,
+                         const char *model, const char *ip) {
+    if (mtype != 0xFD && mtype != 0xA1) {
+        boot_log("ghome midea type=%02x ip=%s proto=%d (not humid, skipped)",
+                 mtype, ip, proto);
+        return;
+    }
+    int dehum = mtype == 0xA1;
+    char name[64], detail[128];
+    snprintf(name, sizeof(name), "Midea %s%s%s",
+             dehum ? "dehumidifier" : "humidifier",
+             suffix && *suffix ? " " : "", suffix ? suffix : "");
+    snprintf(detail, sizeof(detail),
+             "Midea LAN V%d - %s (type %02X)%s", proto,
+             dehum ? "dehumidifier" : "humidifier", mtype,
+             proto >= 3 ? " - token/key needed" : "");
+    int idx = gh_add(GH_HUMID, name, model ? model : "", detail, ip);
+    if (idx >= 0) {
+        g_gh[idx].proto = proto;
+        g_gh[idx].mtype = mtype;
+        if (!g_gh[idx].status[0])
+            copy_str(g_gh[idx].status, sizeof(g_gh[idx].status),
+                     proto >= 3
+                         ? "Found on LAN - control needs Midea token/key"
+                         : "Found on LAN - control not verified yet");
+    }
+    boot_log("ghome midea %s ip=%s proto=%d model='%s'",
+             name, ip, proto, model ? model : "");
+}
+static void gh_parse_midea(const unsigned char *buf, int len,
+                           const char *sender_ip) {
+    if (len >= 6 && !memcmp(buf, "<?xml", 5)) { /* V1 module */
+        char text[1024];
+        int n = len < (int)sizeof(text) - 1 ? len
+                                            : (int)sizeof(text) - 1;
+        memcpy(text, buf, n); text[n] = 0;
+        const char *hit = strcasestr(text, "net_fd_");
+        int mtype = 0xFD;
+        if (!hit) { hit = strcasestr(text, "net_a1_"); mtype = 0xA1; }
+        if (!hit) {
+            boot_log("ghome midea v1 xml ip=%s (no fd/a1)", sender_ip);
+            return;
+        }
+        char suffix[16] = "";
+        int i = 0;
+        while (hit[7 + i] && isalnum((unsigned char)hit[7 + i]) &&
+               i < 12) { suffix[i] = hit[7 + i]; i++; }
+        suffix[i] = 0;
+        gh_midea_add(1, mtype, suffix, "", sender_ip);
+        return;
+    }
+    if (len < 104) return;
+    int proto = 0;
+    const unsigned char *d = buf;
+    int dlen = len;
+    if (buf[0] == 0x5A && buf[1] == 0x5A) proto = 2;
+    else if (buf[0] == 0x83 && buf[1] == 0x70 && len >= 112 &&
+             buf[8] == 0x5A && buf[9] == 0x5A) {
+        proto = 3; d = buf + 8; dlen = len - 24; /* hdr + tail */
+    } else return;
+    int enc_len = dlen - 40 - 16;
+    if (enc_len < 48 || enc_len % 16) return;
+    static const unsigned char key[16] = {
+        0x6a,0x92,0xef,0x40,0x6b,0xad,0x2f,0x03,
+        0x59,0xba,0xad,0x99,0x41,0x71,0xea,0x6d
+    }; /* default Midea discovery key (public, all modules) */
+    unsigned char plain[512];
+    if (enc_len > (int)sizeof(plain)) return;
+    mbedtls_aes_context aes;
+    mbedtls_aes_init(&aes);
+    int rc = mbedtls_aes_setkey_dec(&aes, key, 128);
+    for (int off = 0; rc == 0 && off < enc_len; off += 16)
+        rc = mbedtls_aes_crypt_ecb(&aes, MBEDTLS_AES_DECRYPT,
+                                   d + 40 + off, plain + off);
+    mbedtls_aes_free(&aes);
+    if (rc != 0) return;
+    int plen = enc_len;
+    int pad = plain[plen - 1];
+    if (pad >= 1 && pad <= 16 && pad <= plen) plen -= pad;
+    if (plen < 42) return;
+    int ssid_len = plain[40];
+    if (ssid_len < 7 || 41 + ssid_len > plen) return;
+    char ssid[64];
+    int sn = ssid_len < 63 ? ssid_len : 63;
+    memcpy(ssid, plain + 41, sn); ssid[sn] = 0;
+    /* net_<type>_<suffix> */
+    char *u1 = strchr(ssid, '_');
+    if (!u1) return;
+    char *u2 = strchr(u1 + 1, '_');
+    if (!u2 || u2 - u1 != 3) return;
+    char tbuf[4] = { u1[1], u1[2], 0, 0 };
+    int mtype = (int)strtol(tbuf, NULL, 16);
+    char model[16] = "";
+    memcpy(model, plain + 17, 8); model[8] = 0; /* SN model field */
+    for (int i = 7; i >= 0 && (model[i] == '0' || model[i] == ' ');
+         i--) model[i] = 0;
+    gh_midea_add(proto, mtype, u2 + 1, model, sender_ip);
 }
 /* Blocking scan with the discovery scanning screen + cancel,
    like discover(): mDNS Cast/Matter, then :8008 subnet sweep. */
@@ -8144,12 +8322,21 @@ static void gh_scan(void) {
     scan_cancel_reset();
     int sock = udp_listen_socket(5353, 1);
     if (sock < 0) sock = udp_listen_socket(0, 1);
+    /* Midea humidifier/dehumidifier discovery sockets (v01.71):
+       6440 is the classic reply port; 7083/15000 catch modules
+       that announce there instead of replying to the sender. */
+    int midea_sock = udp_listen_socket(6440, 1);
+    if (midea_sock < 0) midea_sock = udp_listen_socket(0, 1);
+    int midea_alt1 = udp_listen_socket(7083, 1);
+    int midea_alt2 = udp_listen_socket(15000, 1);
+    char gh_bcast[48]; subnet_broadcast(gh_bcast, sizeof(gh_bcast));
     int cancelled = 0;
     if (sock >= 0) {
         join_multicast(sock, "224.0.0.251");
         static const char *svcs[] = {
             "_googlecast._tcp.local", "_matter._tcp.local",
-            "_matterc._udp.local", NULL
+            "_matterc._udp.local", "_hap._tcp.local",
+            "_tuya._tcp.local", NULL
         };
         char asked[24][192];
         int nasked = 0;
@@ -8165,6 +8352,20 @@ static void gh_scan(void) {
                     if (qn)
                         disc_send(sock, "224.0.0.251", 5353, q, qn,
                                   "ghome-mdns");
+                }
+                if (midea_sock >= 0) {
+                    static const int mports[2] = { 6445, 20086 };
+                    for (int i = 0; i < 2; i++) {
+                        disc_send(midea_sock, gh_bcast, mports[i],
+                                  GH_MIDEA_PROBE,
+                                  sizeof(GH_MIDEA_PROBE),
+                                  "ghome-midea-subnet");
+                        if (strcmp(gh_bcast, "255.255.255.255"))
+                            disc_send(midea_sock, "255.255.255.255",
+                                      mports[i], GH_MIDEA_PROBE,
+                                      sizeof(GH_MIDEA_PROBE),
+                                      "ghome-midea-bcast");
+                    }
                 }
                 sends++;
                 next_send = now + 1750;
@@ -8220,9 +8421,40 @@ static void gh_scan(void) {
                     }
                 }
             }
+            /* Midea replies (any of the three sockets). */
+            {
+                int msocks[3] = { midea_sock, midea_alt1,
+                                  midea_alt2 };
+                for (int mi = 0; mi < 3; mi++) {
+                    if (msocks[mi] < 0) continue;
+                    for (;;) {
+                        unsigned char buf[1024];
+                        SceNetSockaddrIn from;
+                        unsigned int fromlen = sizeof(from);
+                        memset(&from, 0, sizeof(from));
+                        int r = sceNetRecvfrom(
+                            msocks[mi], buf, sizeof(buf),
+                            SCE_NET_MSG_DONTWAIT,
+                            (SceNetSockaddr *)&from, &fromlen);
+                        if (r <= 0) break;
+                        unsigned int ipn = from.sin_addr.s_addr;
+                        char sender[48];
+                        snprintf(sender, sizeof(sender),
+                                 "%u.%u.%u.%u", ipn & 0xFF,
+                                 (ipn >> 8) & 0xFF,
+                                 (ipn >> 16) & 0xFF,
+                                 (ipn >> 24) & 0xFF);
+                        if (!strcmp(sender, g_local_ip)) continue;
+                        gh_parse_midea(buf, r, sender);
+                    }
+                }
+            }
         }
         sceNetSocketClose(sock);
     }
+    if (midea_sock >= 0) sceNetSocketClose(midea_sock);
+    if (midea_alt1 >= 0) sceNetSocketClose(midea_alt1);
+    if (midea_alt2 >= 0) sceNetSocketClose(midea_alt2);
     /* Subnet :8008 eureka sweep: Cast devices hidden by AP
        multicast filtering. Batches of nonblocking connects,
        epoll completion + getpeername required (v01.44 lesson). */
@@ -8326,9 +8558,18 @@ static void gh_scan(void) {
     if (cancelled)
         snprintf(g_gh_note, sizeof(g_gh_note),
                  "Scan cancelled - %d device(s) found.", g_ngh);
-    else if (g_ngh)
-        snprintf(g_gh_note, sizeof(g_gh_note),
-                 "Found %d device(s) on this Wi-Fi.", g_ngh);
+    else if (g_ngh) {
+        int nhum = 0;
+        for (int i = 0; i < g_ngh; i++)
+            if (g_gh[i].cat == GH_CAT_HUMID) nhum++;
+        if (nhum)
+            snprintf(g_gh_note, sizeof(g_gh_note),
+                     "Found %d device(s), %d humidifier/dehumidifier(s).",
+                     g_ngh, nhum);
+        else
+            snprintf(g_gh_note, sizeof(g_gh_note),
+                     "Found %d device(s) on this Wi-Fi.", g_ngh);
+    }
     else
         snprintf(g_gh_note, sizeof(g_gh_note),
                  "None answered - same Wi-Fi?");
@@ -8588,7 +8829,9 @@ static void gh_cast_command(int idx, int action) {
     if (idx < 0 || idx >= g_ngh) return;
     GhDev *d = &g_gh[idx];
     if (d->kind != GH_CAST) {
-        set_status("Matter view-only - use Google Home");
+        set_status(d->kind == GH_HUMID
+                       ? "Humidifier view-only here - Google Home"
+                       : "Matter view-only - use Google Home");
         return;
     }
     set_status("Asking %s...", d->name);
@@ -10242,6 +10485,12 @@ static void draw_gh_icon(int cat, int cx, int cy) {
         drect(cx - 16, cy - 14, 32, 22, accent());
         drect(cx - 12, cy - 10, 24, 14, p.card2);
         drect(cx - 4, cy + 12, 8, 4, accent());
+    } else if (cat == GH_CAT_HUMID) {
+        /* droplet: stacked circles narrowing to a tip */
+        dcircle(cx, cy + 7, 12, accent());
+        dcircle(cx, cy - 4, 8, accent());
+        dcircle(cx, cy - 13, 4, accent());
+        dcircle(cx - 4, cy + 5, 4, p.card2);
     } else if (cat == GH_CAT_MATTER) {
         draw_gh_house(cx, cy);
     } else if (cat == GH_CAT_GROUP) {
@@ -10259,78 +10508,104 @@ static void draw_gh_icon(int cat, int cx, int cy) {
         drect(cx - 9, cy + 12, 18, 5, accent());
     }
 }
+static int gh_group(const GhDev *d) {
+    return d->cat == GH_CAT_HUMID ? 1
+           : d->cat == GH_CAT_MATTER ? 2 : 0;
+}
 static void draw_ghome(void) {
     Palette p = pal();
     draw_header("Google Home",
-                "Cast + Matter on this Wi-Fi - local, no sign-in");
+                "Cast + Matter + humidifiers on this Wi-Fi - local");
     ui_button(32, 98, 250, 42, 500, "Scan this Wi-Fi", 1);
     text_at(300, 116, p.sub, 0.92f,
-            "Cast controllable here. Matter view-only");
+            "Cast controllable here. Humidifiers/Matter view-only");
     text_at(300, 136, p.sub, 0.92f,
-            "(needs Google Home/pairing - no Vita sign-in)");
+            "(Midea V3 needs SmartHome token/key - tap a card)");
     if (g_gh_note[0])
         text_at(32, 162, accent(), 0.92f, g_gh_note);
     if (g_ngh == 0) {
         text_center(SCR_W / 2, 270, p.ink, 1.3f,
-                    "No Cast or Matter devices yet");
+                    "No Cast, Matter or humidifier devices yet");
         text_center(SCR_W / 2, 308, p.sub, 1.0f,
-                    "Same Wi-Fi as your speakers/TVs, then Scan");
+                    "Same Wi-Fi as your devices, then Scan "
+                    "(Midea LAN included)");
         draw_footer("Cross Scan   Circle Back");
         return;
     }
-    int max_rows = 3, card_h = 104, gap = 6, y0 = 170;
-    if (g_gh_scroll > g_ngh - max_rows)
-        g_gh_scroll = g_ngh > max_rows ? g_ngh - max_rows : 0;
+    int max_rows = 3, card_h = 92, gap = 6, y = 170, shown = 0;
+    if (g_gh_scroll > g_ngh - 1) g_gh_scroll = g_ngh - 1;
     if (g_gh_scroll < 0) g_gh_scroll = 0;
-    for (int row = 0; row < max_rows && g_gh_scroll + row < g_ngh;
-         row++) {
-        int idx = g_gh_scroll + row;
+    static const char *group_names[3] = {
+        "Cast devices", "Humidifiers & dehumidifiers",
+        "Matter devices"
+    };
+    for (int idx = g_gh_scroll; idx < g_ngh && shown < max_rows;
+         idx++) {
         GhDev *d = &g_gh[idx];
-        int cx = 32, cw = SCR_W - 64;
-        int cy = y0 + row * (card_h + gap);
+        int grp = gh_group(d);
+        if (idx == g_gh_scroll ||
+            grp != gh_group(&g_gh[idx - 1])) {
+            if (y + 24 + card_h > SCR_H - 56 && shown) break;
+            text_at(32, y + 16, accent(), 1.0f, group_names[grp]);
+            y += 24;
+        }
+        if (y + card_h > SCR_H - 52 && shown) break;
+        int cx = 32, cw = SCR_W - 64, cy = y;
         int focused = (g_focus == 600 + idx * 10);
         unsigned int card_bg = focused ? p.card2 : p.card;
         rrect(cx, cy, cw, card_h, 18, card_bg);
         rrect_outline(cx, cy, cw, card_h, 18, focused ? 3 : 1,
                       focused ? accent() : p.line, card_bg);
-        draw_gh_icon(d->cat, cx + 42, cy + 36);
-        text_at(cx + 88, cy + 26, p.ink, 1.25f, d->name);
+        draw_gh_icon(d->cat, cx + 42, cy + 34);
+        text_at(cx + 88, cy + 24, p.ink, 1.25f, d->name);
         char meta[256];
         if (d->kind == GH_CAST)
+            snprintf(meta, sizeof(meta), "%s%s%s  -  %s",
+                     d->detail, d->model[0] ? "  -  " : "",
+                     d->model, d->ip);
+        else if (d->kind == GH_HUMID)
             snprintf(meta, sizeof(meta), "%s%s%s  -  %s",
                      d->detail, d->model[0] ? "  -  " : "",
                      d->model, d->ip);
         else
             snprintf(meta, sizeof(meta), "Matter  -  %s  -  %s",
                      d->detail, d->ip);
-        text_at(cx + 88, cy + 46, p.sub, 0.9f, meta);
+        text_at(cx + 88, cy + 43, p.sub, 0.9f, meta);
         if (d->kind == GH_CAST) {
-            text_at(cx + 88, cy + 64, accent(), 0.92f,
+            text_at(cx + 88, cy + 60, accent(), 0.92f,
                     d->status[0] ? d->status
                                  : "Tap Status to ask it what's on");
             static const char *labels[6] = {
                 "Status", "Play/Pause", "Vol -", "Mute", "Vol +",
                 "Stop"
             };
-            int bw = 124, bh = 32, bx = cx + 88;
+            int bw = 124, bh = 28, bx = cx + 88;
             for (int b = 0; b < 6; b++)
-                ui_button(bx + b * (bw + 8), cy + card_h - bh - 8,
+                ui_button(bx + b * (bw + 8), cy + card_h - bh - 6,
                           bw, bh, 601 + idx * 10 + b, labels[b],
                           b == 1 && d->cat == GH_CAT_TV);
+        } else if (d->kind == GH_HUMID) {
+            text_at(cx + 88, cy + 60, accent(), 0.92f,
+                    d->status[0] ? d->status
+                                 : "Found on this Wi-Fi - view-only");
+            text_at(cx + 88, cy + 78, p.sub, 0.88f,
+                    "Control in Google Home / SmartHome on your "
+                    "phone (Vita can't sign in)");
+            ui_button(cx + cw - 196, cy + 52, 180, 32,
+                      601 + idx * 10, "Why no controls?", 0);
         } else {
-            text_at(cx + 88, cy + 70, p.sub, 0.92f,
+            text_at(cx + 88, cy + 64, p.sub, 0.92f,
                     "View-only - control in Google Home");
         }
         btn_reg(cx, cy, 76, card_h, 600 + idx * 10);
+        y += card_h + gap;
+        shown++;
     }
-    if (g_ngh > max_rows) {
-        char s[64];
-        snprintf(s, sizeof(s), "%d-%d of %d  (D-pad scrolls)",
-                 g_gh_scroll + 1,
-                 g_gh_scroll + max_rows < g_ngh
-                     ? g_gh_scroll + max_rows : g_ngh,
-                 g_ngh);
-        text_center(SCR_W / 2, SCR_H - 52, p.sub, 0.9f, s);
+    if (g_ngh > shown) {
+        char s2[64];
+        snprintf(s2, sizeof(s2), "%d-%d of %d  (D-pad scrolls)",
+                 g_gh_scroll + 1, g_gh_scroll + shown, g_ngh);
+        text_center(SCR_W / 2, SCR_H - 52, p.sub, 0.9f, s2);
     }
     draw_footer("Cross Select   L/R Volume   Square Rescan   Circle Back");
 }
@@ -10343,9 +10618,22 @@ static void ghome_activate(int id) {
         int idx = (id - 600) / 10;
         int b = (id - 600) % 10;
         if (idx < 0 || idx >= g_ngh) return;
-        if (b == 0) { /* card tap: status for Cast */
-            if (g_gh[idx].kind == GH_CAST)
+        if (b == 0 || (b == 1 && g_gh[idx].kind == GH_HUMID)) {
+            /* card tap: status for Cast, honest why for the rest */
+            GhDev *d = &g_gh[idx];
+            if (d->kind == GH_CAST)
                 gh_cast_command(idx, GH_ACT_STATUS);
+            else if (d->kind == GH_HUMID && d->proto >= 3)
+                set_status("Midea V3: LAN control needs the "
+                           "token/key from your SmartHome account "
+                           "- use Google Home/SmartHome on phone");
+            else if (d->kind == GH_HUMID && d->proto > 0)
+                set_status("Midea V%d found; its control variant "
+                           "isn't verified here yet - use Google "
+                           "Home/SmartHome on phone", d->proto);
+            else if (d->kind == GH_HUMID)
+                set_status("View-only here - control in Google "
+                           "Home (Vita can't sign in)");
             else
                 set_status("Matter is view-only here - "
                            "control in Google Home");
