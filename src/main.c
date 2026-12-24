@@ -72,9 +72,9 @@
  * (param.sfo APP_VER, "01.19" form). Numeric components are what
  * the update checker compares against the GitHub release tag, so
  * v01.20 / v1.20 / v02.00 all read as newer than 01.19. */
-#define CC_VERSION_STR "01.67"
+#define CC_VERSION_STR "01.68"
 #define CC_VERSION_MAJOR 1
-#define CC_VERSION_MINOR 67
+#define CC_VERSION_MINOR 68
 #define CC_USER_AGENT "CouchCommander-Vita/" CC_VERSION_STR
 /* GitHub repo the update checker polls (releases?per_page=2, so
  * the panel can show the latest AND previous release notes).
@@ -9214,8 +9214,11 @@ static void pad_button(int x, int y, int w, int h, int id,
     int rad = h / 2 < 16 ? h / 2 : 16;
     if (focused) {
         int pulse = g_animations ?
-            195 + (int)(45 * sinf((float)now_ms() / 260.0f)) : 240;
-        rrect_outline(x, y, w, h, rad, 3, color_alpha(accent(), pulse), bg);
+            205 + (int)(45 * sinf((float)now_ms() / 260.0f)) : 250;
+        /* v01.68: outer glow + 4px ring; whole outline visible */
+        rrect_outline(x - 3, y - 3, w + 6, h + 6, rad + 3, 2,
+                      color_alpha(accent(), pulse / 3), bg);
+        rrect_outline(x, y, w, h, rad, 4, color_alpha(accent(), pulse), bg);
     } else {
         rrect_outline(x, y, w, h, rad, 1, style ? bg : p.line, bg);
     }
@@ -9446,23 +9449,46 @@ static Input poll_input(void) {
     in.held = pad.buttons;
     in.pressed = pad.buttons & ~g_prev_buttons;
     g_prev_buttons = pad.buttons;
+    /* v01.68: held D-pad repeats (delay, then steady). Before, only
+       the initial press moved focus, so holding a direction on the
+       TV pad felt stuck (Justin video: focus parked on Rew). */
+    {
+        static unsigned int dir_held = 0;
+        static int dir_frames = 0;
+        unsigned int dirs = pad.buttons & (SCE_CTRL_UP | SCE_CTRL_DOWN |
+                                           SCE_CTRL_LEFT | SCE_CTRL_RIGHT);
+        if (dirs && dirs == dir_held) {
+            dir_frames++;
+            if (dir_frames > 22 && dir_frames % 8 == 0)
+                in.pressed |= dirs;
+        } else { dir_held = dirs; dir_frames = 0; }
+    }
     /* left stick navigate with repeat */
     int lx = pad.lx - 128, ly = pad.ly - 128;
     if (g_stick_cooldown > 0) g_stick_cooldown--;
     if (g_stick_cooldown == 0) {
-        if (lx < -70) in.lstick_x = -1;
-        else if (lx > 70) in.lstick_x = 1;
-        if (ly < -70) in.lstick_y = -1;
-        else if (ly > 70) in.lstick_y = 1;
+        /* v01.68: dominant axis only. A diagonal push set BOTH
+           axes and pad_focus_move took dx first, so pushing
+           up-left from an edge button (Rew) moved nowhere. */
+        if (abs(lx) >= abs(ly)) {
+            if (lx < -70) in.lstick_x = -1;
+            else if (lx > 70) in.lstick_x = 1;
+        } else {
+            if (ly < -70) in.lstick_y = -1;
+            else if (ly > 70) in.lstick_y = 1;
+        }
         if (in.lstick_x || in.lstick_y) g_stick_cooldown = 14;
     }
     int rx = pad.rx - 128, ry = pad.ry - 128;
     if (g_rstick_cooldown > 0) g_rstick_cooldown--;
     if (g_rstick_cooldown == 0) {
-        if (rx < -70) in.rstick_x = -1;
-        else if (rx > 70) in.rstick_x = 1;
-        if (ry < -70) in.rstick_y = -1;
-        else if (ry > 70) in.rstick_y = 1;
+        if (abs(rx) >= abs(ry)) {
+            if (rx < -70) in.rstick_x = -1;
+            else if (rx > 70) in.rstick_x = 1;
+        } else {
+            if (ry < -70) in.rstick_y = -1;
+            else if (ry > 70) in.rstick_y = 1;
+        }
         if (in.rstick_x || in.rstick_y) g_rstick_cooldown = 16;
     }
     SceTouchData touch;
@@ -10103,7 +10129,7 @@ static void home_activate(int id) {
         if (idx < g_ndevs) {
             g_sel_dev = idx;
             g_screen = g_devs[idx].kind == KIND_TV ? SCR_PAD : SCR_LIGHT;
-            g_focus = 0;
+            g_focus = g_devs[idx].kind == KIND_TV ? 10 : 0; /* OK, not Power */
             if (g_devs[idx].platform == PL_LG || g_devs[idx].platform == PL_SAMSUNG)
                 session_open(idx);
             if (platform_is_adb(g_devs[idx].platform) &&
@@ -10363,7 +10389,7 @@ static void draw_pad(void) {
 
     /* big top row: Power / Input / Mute / Home */
     {
-        int y = 100, h = 46, gap = 12;
+        int y = 98, h = 44, gap = 12;
         int w = (SCR_W - 64 - gap * 3) / 4;
         pad_button(32, y, w, h, 0, "Power", PI_POWER, 1);
         pad_button(32 + (w + gap), y, w, h, 1, "Input", PI_INPUT, 0);
@@ -10372,23 +10398,23 @@ static void draw_pad(void) {
     }
 
     /* middle band: rockers | circular D-pad | nav/search panel */
-    rrect_outline(32, 154, 304, 196, 20, 1, p.line, p.card);
-    pad_rocker(52, 166, 124, 172, 4, 5, "VOL");
-    pad_rocker(192, 166, 124, 172, 6, 7, "CH");
-    pad_dpad(494, 252, 98);
+    rrect_outline(32, 150, 304, 196, 20, 1, p.line, p.card);
+    pad_rocker(52, 162, 124, 172, 4, 5, "VOL");
+    pad_rocker(192, 162, 124, 172, 6, 7, "CH");
+    pad_dpad(494, 248, 98);
     {
         int x = 652, w = 134, gap = 10;
-        pad_button(x, 154, w, 60, 13, "Back", PI_BACK, 0);
-        pad_button(x + w + gap, 154, w, 60, 14, "Menu", PI_MENU, 0);
-        pad_button(x, 222, w, 60, 15, "Info", PI_INFO, 0);
-        pad_button(x + w + gap, 222, w, 60, 16, "Guide", PI_GUIDE, 0);
-        pad_button(x, 290, w, 60, 17, "Search", PI_SEARCH, 0);
-        pad_button(x + w + gap, 290, w, 60, 18, "Type", PI_TYPE, 0);
+        pad_button(x, 150, w, 60, 13, "Back", PI_BACK, 0);
+        pad_button(x + w + gap, 150, w, 60, 14, "Menu", PI_MENU, 0);
+        pad_button(x, 218, w, 60, 15, "Info", PI_INFO, 0);
+        pad_button(x + w + gap, 218, w, 60, 16, "Guide", PI_GUIDE, 0);
+        pad_button(x, 286, w, 60, 17, "Search", PI_SEARCH, 0);
+        pad_button(x + w + gap, 286, w, 60, 18, "Type", PI_TYPE, 0);
     }
 
     /* playback row + numbers toggle */
     {
-        int y = 358, h = 44, gap = 10;
+        int y = 354, h = 46, gap = 10;
         int w = (SCR_W - 64 - gap * 5) / 6;
         pad_button(32, y, w, h, 19, "Rew", PI_REW, 0);
         pad_button(32 + (w + gap), y, w, h, 20, "Play", PI_PLAY, 0);
@@ -10402,8 +10428,8 @@ static void draw_pad(void) {
 
     /* bottom panel: streaming grid, or number pad when toggled */
     if (!g_pad_numbers) {
-        text_at(32, 436, p.sub, 0.95f, "Streaming");
-        int x0 = 128, y0 = 410, gap = 8;
+        text_at(32, 432, p.sub, 0.95f, "Streaming");
+        int x0 = 128, y0 = 408, gap = 6;
         int w = (SCR_W - 32 - x0 - gap * 4) / 5, h = 40;
         for (int i = 0; i < N_SERVICES; i++) {
             int col = i % 5, row = i / 5;
@@ -10411,12 +10437,12 @@ static void draw_pad(void) {
                        w, h, 100 + i, SERVICES[i].name, PI_NONE, 0);
         }
     } else {
-        text_at(32, 436, p.sub, 0.95f, "Numbers");
+        text_at(32, 432, p.sub, 0.95f, "Numbers");
         static const char *nums[12] = {
             "1", "2", "3", "4", "5", "6",
             "7", "8", "9", "-", "0", "Enter"
         };
-        int x0 = 128, y0 = 410, gap = 8;
+        int x0 = 128, y0 = 408, gap = 6;
         int w = (SCR_W - 32 - x0 - gap * 5) / 6, h = 40;
         for (int i = 0; i < 12; i++) {
             int col = i % 6, row = i / 6;
@@ -10424,7 +10450,7 @@ static void draw_pad(void) {
                        w, h, 150 + i, nums[i], PI_NONE, 0);
         }
     }
-    draw_footer("Cross Press   D-pad/Stick Move   L/R (Settings)   Right stick Vol/Ch   Square Search   Triangle Type   Circle Back");
+    draw_footer("Cross Press   D-pad Move   R-stick Vol/Ch   Square Search   Triangle Type   Circle Back");
 }
 static void pad_activate(int id) {
     static const char *actions[] = {
@@ -10465,83 +10491,51 @@ static void pad_activate(int id) {
  * geometrically sensible neighbour (nearest-center alone jumped from
  * the top row straight to streaming chips). */
 static void pad_focus_move(int dx, int dy) {
-    int f = g_focus, n = f;
-    if (g_pad_numbers && f >= 100 && f < 100 + N_SERVICES) f = n = 24;
-    if (!g_pad_numbers && f >= 150 && f < 162) f = n = 24;
-    if (dx < 0) {
-        if ((f >= 1 && f <= 3) || f == 6 || f == 7 ||
-            (f >= 20 && f <= 24) ||
-            (f >= 101 && f <= 104) || (f >= 106 && f <= 108) ||
-            (f >= 151 && f <= 155) || (f >= 157 && f <= 161)) n = f - 1;
-        else if (f == 9) n = 6;
-        else if (f == 10) n = 9;
-        else if (f == 11 || f == 8 || f == 12) n = f == 11 ? 10 : 9;
-        else if (f == 13) n = 8;
-        else if (f == 15) n = 11;
-        else if (f == 17) n = 12;
-        else if (f == 14 || f == 16 || f == 18) n = f - 1;
-    } else if (dx > 0) {
-        if ((f >= 0 && f <= 2) || f == 4 || f == 5 ||
-            (f >= 19 && f <= 23) ||
-            (f >= 100 && f <= 103) || (f >= 105 && f <= 107) ||
-            (f >= 150 && f <= 154) || (f >= 156 && f <= 160)) n = f + 1;
-        else if (f == 6 || f == 7) n = 9;
-        else if (f == 9) n = 10;
-        else if (f == 10) n = 11;
-        else if (f == 8 || f == 12) n = 11;
-        else if (f == 11) n = 15;
-        else if (f == 13 || f == 15 || f == 17) n = f + 1;
-    } else if (dy < 0) {
-        if (f == 4) n = 0;
-        else if (f == 6) n = 1;
-        else if (f == 5) n = 4;
-        else if (f == 7) n = 6;
-        else if (f == 8) n = 2;
-        else if (f == 9 || f == 11) n = 8;
-        else if (f == 10) n = 8;
-        else if (f == 12) n = 10;
-        else if (f == 13 || f == 14) n = 3;
-        else if (f >= 15 && f <= 18) n = f - 2;
-        else if (f == 19) n = 5;
-        else if (f == 20) n = 7;
-        else if (f == 21) n = 9;
-        else if (f == 22) n = 12;
-        else if (f == 23) n = 17;
-        else if (f == 24) n = 18;
-        else if (f >= 105 && f <= 108) n = f - 5;
-        else if (f >= 100 && f <= 104) {
-            static const int up_map[5] = { 19, 21, 22, 23, 24 };
-            n = up_map[f - 100];
-        } else if (f >= 156 && f <= 161) n = f - 6;
-        else if (f >= 150 && f <= 155) n = 19 + (f - 150);
-    } else if (dy > 0) {
-        if (f == 0) n = 4;
-        else if (f == 1) n = 6;
-        else if (f == 2) n = 8;
-        else if (f == 3) n = 14;
-        else if (f == 4) n = 5;
-        else if (f == 6) n = 7;
-        else if (f == 5) n = 19;
-        else if (f == 7) n = 20;
-        else if (f == 8) n = 10;
-        else if (f == 9 || f == 11) n = 12;
-        else if (f == 10) n = 12;
-        else if (f == 12) n = 22;
-        else if (f >= 13 && f <= 16) n = f + 2;
-        else if (f == 17) n = 23;
-        else if (f == 18) n = 24;
-        else if (f >= 19 && f <= 24) {
-            if (g_pad_numbers) n = 150 + (f - 19);
-            else {
-                static const int dn_map[6] = { 100, 100, 101, 102, 103, 104 };
-                n = dn_map[f - 19];
-            }
+    /* v01.68 (Justin video: focus stuck on Rew). Table nav for ids
+       0-24: rockers fixed (CH+ Left=VOL+, VOL+ Right=CH+), every
+       row wraps at its edges, invalid focus recovers to OK.
+       Grids: streaming 100-108, numbers 150-161, by formula. */
+    static const signed char L[25] = {3,0,1,2,14,18,4,5,9,6,9,10,9,
+                                      8,13,11,15,12,17,24,19,20,21,22,23};
+    static const signed char R[25] = {1,2,3,0,6,7,9,9,11,10,11,15,11,
+                                      14,4,16,5,18,5,20,21,22,23,24,19};
+    static const signed char U[25] = {-1,-1,-1,-1,0,4,1,6,2,8,8,8,10,
+                                      3,3,13,14,15,16,5,7,12,12,17,18};
+    static const signed char D[25] = {4,6,8,14,5,19,7,20,10,12,12,12,22,
+                                      15,16,17,18,23,24,-1,-1,-1,-1,-1,-1};
+    int f = g_focus;
+    if (g_pad_numbers && f >= 100 && f < 100 + N_SERVICES) f = 24;
+    if (!g_pad_numbers && f >= 150 && f < 162) f = 24;
+    if (f >= 0 && f <= 24) {
+        if (dx < 0) g_focus = L[f];
+        else if (dx > 0) g_focus = R[f];
+        else if (dy < 0) g_focus = f <= 3 ? (g_pad_numbers ? 156 + f
+                                               : 105 + f) : U[f];
+        else if (dy > 0) {
+            if (f >= 19) {
+                static const signed char dn[6] = {100,100,101,102,103,104};
+                g_focus = g_pad_numbers ? 150 + f - 19 : dn[f - 19];
+            } else g_focus = D[f];
         }
-        else if (f >= 100 && f <= 103) n = f + 5;
-        else if (f == 104) n = 108;
-        else if (f >= 150 && f <= 155) n = f + 6;
+        return;
     }
-    g_focus = n;
+    if (f >= 100 && f < 100 + N_SERVICES) {     /* 5-wide, rows 5+4 */
+        int c = f - 100, row = c / 5, col = c % 5, cols = row ? 4 : 5;
+        if (dx) g_focus = 100 + row * 5 + (col + dx + cols) % cols;
+        else if (dy < 0) g_focus = row ? f - 5
+            : (int[]){19,21,22,23,24}[col];
+        else if (dy > 0) g_focus = row ? col : 100 + 5 + (col > 3 ? 3 : col);
+        return;
+    }
+    if (f >= 150 && f < 162) {                  /* 6-wide, 2 rows */
+        int c = f - 150, row = c / 6, col = c % 6;
+        if (dx) g_focus = 150 + row * 6 + (col + dx + 6) % 6;
+        else if (dy < 0) g_focus = row ? f - 6 : 19 + col;
+        else if (dy > 0) g_focus = row ? (int[]){0,0,1,2,3,3}[col]
+                                       : f + 6;
+        return;
+    }
+    g_focus = 10;
 }
 
 
