@@ -5,7 +5,7 @@ The Vita has no IR blaster, so this controls **Smart TVs and smart lights
 over Wi-Fi** — same design, couch-buddy icon, colors, device model and
 protocol logic as the Android app. Native 960×544 layout.
 
-Title ID: `CCMD00001` · Version 01.27 · Config: `ux0:data/couchcommander/config.txt`
+Title ID: `CCMD00001` · Version 01.28 · Config: `ux0:data/couchcommander/config.txt`
 
 ## Install
 
@@ -22,7 +22,7 @@ true black; switch to **LCD dark** in Settings on a 2000, or Light.
 
 ## What works in v1
 
-**Update check + in-app install (v01.27)** — GitHub fetch over mbedTLS capped at TLS 1.2 (3.6's default TLS 1.3/PSA path dies on Vita; that masked failure surfaced as Sony SSL 0x80431075), embedded roots, manual-DNS fallback, one retry, failing stage shown in UI (DNS/TCP/TLS handshake/cert/request/response) with both error codes, sceHttp fallback, latest+previous notes, 40s auto-check, Download > Install now extracts + PromoteImport in place, VitaShell fallback kept.
+**Update check + in-app install (v01.28)** — GitHub fetch over mbedTLS capped at TLS 1.2 (3.6's default TLS 1.3/PSA path dies on Vita; that masked failure surfaced as Sony SSL 0x80431075), embedded roots, sceHttp fallback, latest+previous notes, 40s auto-check, Download > Install now extracts + PromoteImport in place, VitaShell fallback kept. DNS (v01.28, after hardware 'DNS lookup (mbed -13)'): waits for NetCtl CONNECTED, system resolver created with allocate/free callbacks (was NULL param), manual A queries on a bound ephemeral UDP socket to the Vita's configured primary/secondary DNS then gateway then 1.1.1.1/8.8.8.8/9.9.9.9 (id/rcode validated, retries), then hardcoded GitHub fallback IPs for api.github.com/github.com/codeload.github.com/*.githubusercontent.com appended as extra TCP/TLS candidates — SNI, Host and cert hostname always stay the real hostname. Failing stage in UI now includes detail (host, resolver/manual-DNS errno/rcode, candidate IP).
 
 **IR <-> network fallback (v01.25)** — Android v7.14 falls back
 across transports both ways on linked TVs. The Vita has no IR

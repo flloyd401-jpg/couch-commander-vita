@@ -1,6 +1,6 @@
 #define _GNU_SOURCE
 /*
- * Couch Commander for PS Vita — v01.27
+ * Couch Commander for PS Vita — v01.28
  * Network universal remote: Smart TVs + smart lights over Wi-Fi.
  * (Vita has no IR blaster; this is the no-blaster half of the Android app,
  *  reusing its design, icon, colors, device model and protocol logic.)
@@ -68,9 +68,9 @@
  * (param.sfo APP_VER, "01.19" form). Numeric components are what
  * the update checker compares against the GitHub release tag, so
  * v01.20 / v1.20 / v02.00 all read as newer than 01.19. */
-#define CC_VERSION_STR "01.27"
+#define CC_VERSION_STR "01.28"
 #define CC_VERSION_MAJOR 1
-#define CC_VERSION_MINOR 27
+#define CC_VERSION_MINOR 28
 #define CC_USER_AGENT "CouchCommander-Vita/" CC_VERSION_STR
 /* GitHub repo the update checker polls (releases?per_page=2, so
  * the panel can show the latest AND previous release notes).
@@ -2518,7 +2518,7 @@ static int g_upd_manual = 0;        /* current/last check was manual */
 static int g_upd_result = UPD_RES_NONE;
 static int g_upd_http_status = 0;
 static int g_upd_err = 0;           /* sceHttp error when no HTTP status */
-static char g_upd_stage[96] = "";   /* failing stage, shown in UI (v01.27) */
+static char g_upd_stage[192] = "";   /* failing stage, shown in UI (v01.28) */
 static int g_upd_mbed_err = 0;      /* primary mbedTLS/DNS/socket error */
 static unsigned int g_upd_verify = 0; /* cert verify flags when relevant */
 static int g_upd_no_release = 0;    /* HTTP 200 but releases list empty */
@@ -2853,84 +2853,319 @@ static int hr_exact(HttpsReader *hr, long long n, HttpsSink sink, void *ctx,
     }
     return 0;
 }
-static int resolve_host(const char *host, char *ip, int cap) {
+/* ---- DNS for update HTTPS (v01.28) ----
+ * v01.27 failed on hardware at "DNS lookup (mbed -13)": -13 was our
+ * own resolve_host() giving up. Two likely causes, both fixed:
+ *  1. sceNetResolverCreate was passed NULL param -- the API takes
+ *     allocate/free callbacks (SceNetResolverParam); supply them.
+ *  2. Manual DNS used an UNBOUND UDP socket + sceNetRecv; on Vita
+ *     an unbound datagram socket may never get its reply delivered.
+ *     Bind ephemeral INADDR_ANY:0 first, sceNetRecvfrom, validate
+ *     transaction id / QR / rcode, retry each server.
+ * Order: wait for NetCtl CONNECTED -> system resolver (allocator
+ * param) -> manual A queries to the Vita's configured primary /
+ * secondary DNS, then default gateway, then 1.1.1.1 / 8.8.8.8 /
+ * 9.9.9.9 -> hardcoded GitHub fallback IPs (api/github/codeload +
+ * *.githubusercontent.com Fastly) appended as extra candidates.
+ * https_fetch_mbed tries every candidate IP for TCP+TLS, always
+ * with SNI + Host + cert hostname = the real hostname, so a
+ * fallback IP is still fully authenticated. Stage detail (which
+ * resolver/server, errno/rcode) is kept for UI + boot.log. */
+static char g_upd_dns_detail[192] = "";
+static void *cc_resolver_alloc(unsigned int size, int rid,
+                               const char *name, void *user) {
+    (void)rid; (void)name; (void)user;
+    return malloc(size ? size : 1);
+}
+static void cc_resolver_free(void *ptr, int rid, const char *name,
+                             void *user) {
+    (void)rid; (void)name; (void)user;
+    free(ptr);
+}
+static int ip_candidate_add(char ips[][48], int max, int n,
+                            const char *ip) {
+    if (!ip || !ip[0] || n >= max) return n;
+    SceNetInAddr a;
+    if (sceNetInetPton(SCE_NET_AF_INET, ip, &a) != 1) return n;
+    for (int i = 0; i < n; i++) if (!strcmp(ips[i], ip)) return n;
+    copy_str(ips[n], 48, ip);
+    return n + 1;
+}
+static int github_fallback_ips(const char *host, char ips[][48],
+                               int max, int n) {
+    static const char *api[] = {
+        "140.82.112.5","140.82.112.6","140.82.113.5","140.82.113.6",
+        "140.82.114.5","140.82.114.6","140.82.116.5","140.82.116.6",
+        "20.205.243.168", NULL };
+    static const char *web[] = {
+        "140.82.112.3","140.82.112.4","140.82.113.3","140.82.113.4",
+        "140.82.114.3","140.82.114.4","140.82.116.3","140.82.116.4",
+        "20.205.243.166", NULL };
+    static const char *code[] = {
+        "140.82.112.9","140.82.112.10","140.82.113.9","140.82.113.10",
+        "140.82.114.9","140.82.114.10","140.82.116.9","140.82.116.10",
+        NULL };
+    static const char *cdn[] = {
+        "185.199.108.133","185.199.109.133","185.199.110.133",
+        "185.199.111.133", NULL };
+    const char **list = NULL;
+    int hl = (int)strlen(host);
+    if (!strcasecmp(host, "api.github.com")) list = api;
+    else if (!strcasecmp(host, "github.com") ||
+             !strcasecmp(host, "www.github.com")) list = web;
+    else if (!strcasecmp(host, "codeload.github.com")) list = code;
+    else if (hl > 22 &&
+             !strcasecmp(host + hl - 22, ".githubusercontent.com"))
+        list = cdn;
+    if (!list) return n;
+    int before = n;
+    for (int i = 0; list[i]; i++)
+        n = ip_candidate_add(ips, max, n, list[i]);
+    if (n > before)
+        boot_log("update dns %s: +%d hardcoded fallback IPs (SNI kept)",
+                 host, n - before);
+    return n;
+}
+/* Skip a DNS name at off (compression-aware). Returns new off/-1. */
+static int dns_skip_name(const unsigned char *m, int rn, int off) {
+    for (int hops = 0; hops < 16; hops++) {
+        if (off >= rn) return -1;
+        unsigned char c = m[off];
+        if (c == 0) return off + 1;
+        if ((c & 0xc0) == 0xc0) return off + 2 <= rn ? off + 2 : -1;
+        off += c + 1;
+    }
+    return -1;
+}
+static int manual_dns_query(const char *host, const char *server,
+                            char ips[][48], int max, int n,
+                            char *why, int why_cap) {
+    unsigned char q[512]; int qn = 0;
+    unsigned short id = (unsigned short)
+        ((now_ms() & 0xffff) ^ (unsigned int)(uintptr_t)host);
+    if (!id) id = 0x4343;
+    q[qn++] = id >> 8; q[qn++] = id & 255;
+    q[qn++] = 0x01; q[qn++] = 0x00; /* RD */
+    q[qn++] = 0; q[qn++] = 1; q[qn++] = 0; q[qn++] = 0;
+    q[qn++] = 0; q[qn++] = 0; q[qn++] = 0; q[qn++] = 0;
+    const char *hp = host;
+    while (*hp) {
+        const char *dot = strchr(hp, '.');
+        int ll = dot ? (int)(dot - hp) : (int)strlen(hp);
+        if (ll <= 0 || ll > 63 || qn + ll + 6 > (int)sizeof(q)) {
+            snprintf(why, why_cap, "bad host"); return n;
+        }
+        q[qn++] = (unsigned char)ll; memcpy(q + qn, hp, ll); qn += ll;
+        hp += ll + (dot ? 1 : 0);
+        if (!dot) break;
+    }
+    q[qn++] = 0; q[qn++] = 0; q[qn++] = 1; q[qn++] = 0; q[qn++] = 1;
+    for (int attempt = 0; attempt < 2; attempt++) {
+        int us = sceNetSocket("cc-dnsq", SCE_NET_AF_INET,
+                              SCE_NET_SOCK_DGRAM, SCE_NET_IPPROTO_UDP);
+        if (us < 0) {
+            snprintf(why, why_cap, "%s socket errno 0x%x",
+                     server, net_errno());
+            continue;
+        }
+        set_timeouts(us, 3000);
+        /* Bind ephemeral BEFORE sendto (v01.28 fix): an unbound
+           Vita UDP socket can silently never receive the reply. */
+        SceNetSockaddrIn ba;
+        memset(&ba, 0, sizeof(ba));
+        ba.sin_len = sizeof(ba);
+        ba.sin_family = SCE_NET_AF_INET;
+        ba.sin_port = sceNetHtons(0);
+        ba.sin_addr.s_addr = 0; /* INADDR_ANY */
+        int br = sceNetBind(us, (SceNetSockaddr *)&ba, sizeof(ba));
+        SceNetSockaddrIn da;
+        int sr = (br < 0 || fill_addr(&da, server, 53) < 0) ? -1 :
+            sceNetSendto(us, q, qn, 0, (SceNetSockaddr *)&da,
+                         sizeof(da));
+        if (sr < 0) {
+            snprintf(why, why_cap, "%s %s errno 0x%x", server,
+                     br < 0 ? "bind" : "send", net_errno());
+            boot_log("update dns manual %s via %s attempt %d: %s",
+                     host, server, attempt + 1, why);
+            sceNetSocketClose(us);
+            continue;
+        }
+        long long deadline = now_ms() + 3000;
+        int got = 0;
+        while (now_ms() < deadline) {
+            unsigned char resp[1024];
+            SceNetSockaddrIn from; unsigned int flen = sizeof(from);
+            memset(&from, 0, sizeof(from));
+            int rn = sceNetRecvfrom(us, resp, sizeof(resp), 0,
+                                    (SceNetSockaddr *)&from, &flen);
+            if (rn < 0) {
+                snprintf(why, why_cap, "%s recv errno 0x%x",
+                         server, net_errno());
+                break;
+            }
+            if (rn < 12) continue;
+            unsigned short rid2 = (resp[0] << 8) | resp[1];
+            if (rid2 != id || !(resp[2] & 0x80)) continue; /* not ours */
+            int rcode = resp[3] & 0x0f;
+            int qd = (resp[4] << 8) | resp[5];
+            int an = (resp[6] << 8) | resp[7];
+            if (rcode != 0) {
+                snprintf(why, why_cap, "%s rcode %d", server, rcode);
+                break;
+            }
+            int off = 12, bad = 0;
+            for (int i = 0; i < qd; i++) {
+                off = dns_skip_name(resp, rn, off);
+                if (off < 0 || off + 4 > rn) { bad = 1; break; }
+                off += 4;
+            }
+            int before = n;
+            for (int i = 0; !bad && i < an; i++) {
+                off = dns_skip_name(resp, rn, off);
+                if (off < 0 || off + 10 > rn) break;
+                int type = (resp[off] << 8) | resp[off + 1];
+                int rdlen = (resp[off + 8] << 8) | resp[off + 9];
+                off += 10;
+                if (off + rdlen > rn) break;
+                if (type == 1 && rdlen == 4) {
+                    char ip[48];
+                    snprintf(ip, sizeof(ip), "%u.%u.%u.%u", resp[off],
+                             resp[off+1], resp[off+2], resp[off+3]);
+                    n = ip_candidate_add(ips, max, n, ip);
+                }
+                off += rdlen;
+            }
+            if (n > before) {
+                boot_log("update dns %s -> %s (manual %s, %d answers)",
+                         host, ips[before], server, an);
+                got = 1;
+            } else
+                snprintf(why, why_cap, "%s no A record (an=%d)",
+                         server, an);
+            break;
+        }
+        sceNetSocketClose(us);
+        if (got) return n;
+        boot_log("update dns manual %s via %s attempt %d: %s",
+                 host, server, attempt + 1, why);
+    }
+    return n;
+}
+/* Resolve host to candidate IPs. Returns count (>=1) or 0 with
+   g_upd_dns_detail describing every stage that failed. */
+static int resolve_candidates(const char *host, char ips[][48],
+                              int max) {
+    int n = 0;
+    g_upd_dns_detail[0] = 0;
     /* literal IPv4? */
-    unsigned char m[4]; (void)m;
     int dots = 0, digits = 1;
     for (const char *p = host; *p; p++) {
         if (*p == '.') dots++;
         else if (!isdigit((unsigned char)*p)) digits = 0;
     }
-    if (digits && dots == 3) { copy_str(ip, cap, host); return 0; }
-    int rid = sceNetResolverCreate("cc-dns", NULL, 0);
+    if (digits && dots == 3)
+        return ip_candidate_add(ips, max, 0, host);
+    if (!g_net_ready) {
+        snprintf(g_upd_dns_detail, sizeof(g_upd_dns_detail),
+                 "net not ready");
+        return github_fallback_ips(host, ips, max, 0);
+    }
+    /* Wait briefly for Wi-Fi association/DHCP: resolver + manual
+       DNS both fail spuriously while NetCtl is still CONNECTING
+       (e.g. auto-check right after wake). */
+    int state = -1;
+    for (int i = 0; i < 50; i++) {
+        if (sceNetCtlInetGetState(&state) < 0) break;
+        if (state == SCE_NETCTL_STATE_CONNECTED) break;
+        sceKernelDelayThread(100 * 1000);
+    }
+    char local_ip[16] = "", dns1[16] = "", dns2[16] = "", gw[16] = "";
+    SceNetCtlInfo info;
+    memset(&info, 0, sizeof(info));
+    if (sceNetCtlInetGetInfo(SCE_NETCTL_INFO_GET_IP_ADDRESS, &info) >= 0)
+        copy_str(local_ip, sizeof(local_ip), info.ip_address);
+    memset(&info, 0, sizeof(info));
+    if (sceNetCtlInetGetInfo(SCE_NETCTL_INFO_GET_PRIMARY_DNS, &info) >= 0)
+        copy_str(dns1, sizeof(dns1), info.primary_dns);
+    memset(&info, 0, sizeof(info));
+    if (sceNetCtlInetGetInfo(SCE_NETCTL_INFO_GET_SECONDARY_DNS, &info) >= 0)
+        copy_str(dns2, sizeof(dns2), info.secondary_dns);
+    memset(&info, 0, sizeof(info));
+    if (sceNetCtlInetGetInfo(SCE_NETCTL_INFO_GET_DEFAULT_ROUTE, &info) >= 0)
+        copy_str(gw, sizeof(gw), info.default_route);
+    boot_log("update dns %s: netctl state=%d ip=%s dns=%s/%s gw=%s",
+             host, state, local_ip[0] ? local_ip : "-",
+             dns1[0] ? dns1 : "-", dns2[0] ? dns2 : "-",
+             gw[0] ? gw : "-");
+    /* 1) System resolver, WITH allocator param (was NULL). */
+    SceNetResolverParam rparam;
+    rparam.allocate = cc_resolver_alloc;
+    rparam.free = cc_resolver_free;
+    rparam.user = NULL;
+    int rid = sceNetResolverCreate("cc-dns", &rparam, 0);
     if (rid >= 0) {
         SceNetInAddr addr; memset(&addr, 0, sizeof(addr));
         int r = sceNetResolverStartNtoa(rid, host, &addr, 5, 2, 0);
+        int rerr = 0;
+        if (r < 0) sceNetResolverGetError(rid, &rerr);
         sceNetResolverDestroy(rid);
         if (r >= 0) {
             const unsigned char *b = (const unsigned char *)&addr;
-            snprintf(ip, cap, "%u.%u.%u.%u", b[0], b[1], b[2], b[3]);
+            char ip[48];
+            snprintf(ip, sizeof(ip), "%u.%u.%u.%u",
+                     b[0], b[1], b[2], b[3]);
+            n = ip_candidate_add(ips, max, n, ip);
             boot_log("update dns %s -> %s (resolver)", host, ip);
-            return 0;
+        } else {
+            snprintf(g_upd_dns_detail, sizeof(g_upd_dns_detail),
+                     "resolver 0x%08x/%d", r, rerr);
+            boot_log("update dns resolver %s failed 0x%08x err=%d, "
+                     "manual DNS", host, r, rerr);
         }
-        boot_log("update dns resolver %s failed 0x%08x, manual DNS", host, r);
-    } else boot_log("update dns resolver create failed 0x%08x, manual DNS", rid);
-    /* Manual DNS A query to public resolvers: sceNetResolver can
-       fail on some setups while plain UDP works fine. */
-    static const char *dns_srv[2] = { "1.1.1.1", "8.8.8.8" };
-    for (int srv = 0; srv < 2; srv++) {
-        unsigned char q[512]; int qn = 0;
-        unsigned short id = (unsigned short)(now_ms() & 0xffff);
-        q[qn++] = id >> 8; q[qn++] = id & 255;
-        q[qn++] = 0x01; q[qn++] = 0x00; /* RD */
-        q[qn++] = 0; q[qn++] = 1; q[qn++] = 0; q[qn++] = 0;
-        q[qn++] = 0; q[qn++] = 0; q[qn++] = 0; q[qn++] = 0;
-        const char *hp = host; int okq = 1;
-        while (*hp) {
-            const char *dot = strchr(hp, '.');
-            int ll = dot ? (int)(dot - hp) : (int)strlen(hp);
-            if (ll <= 0 || ll > 63 || qn + ll + 6 > (int)sizeof(q)) { okq = 0; break; }
-            q[qn++] = (unsigned char)ll; memcpy(q + qn, hp, ll); qn += ll;
-            hp += ll + (dot ? 1 : 0);
-            if (!dot) break;
-        }
-        if (!okq) return -12;
-        q[qn++] = 0; q[qn++] = 0; q[qn++] = 1; q[qn++] = 0; q[qn++] = 1;
-        int us = sceNetSocket("cc-dnsq", SCE_NET_AF_INET,
-                              SCE_NET_SOCK_DGRAM, SCE_NET_IPPROTO_UDP);
-        if (us < 0) continue;
-        set_timeouts(us, 4000);
-        SceNetSockaddrIn da;
-        if (fill_addr(&da, dns_srv[srv], 53) < 0 ||
-            sceNetSendto(us, q, qn, 0, (SceNetSockaddr *)&da,
-                         sizeof(da)) < 0) { sceNetSocketClose(us); continue; }
-        unsigned char resp[1024];
-        int rn = sceNetRecv(us, resp, sizeof(resp), 0);
-        sceNetSocketClose(us);
-        if (rn < 12) continue;
-        int an = (resp[6] << 8) | resp[7];
-        int off = 12;
-        /* skip question */
-        while (off < rn && resp[off]) off += resp[off] + 1;
-        off += 5;
-        for (int i = 0; i < an && off + 10 <= rn; i++) {
-            if ((resp[off] & 0xc0) == 0xc0) off += 2;
-            else { while (off < rn && resp[off]) off += resp[off] + 1; off++; }
-            if (off + 10 > rn) break;
-            int type = (resp[off] << 8) | resp[off + 1];
-            int rdlen = (resp[off + 8] << 8) | resp[off + 9];
-            off += 10;
-            if (type == 1 && rdlen == 4 && off + 4 <= rn) {
-                snprintf(ip, cap, "%u.%u.%u.%u",
-                         resp[off], resp[off+1], resp[off+2], resp[off+3]);
-                boot_log("update dns %s -> %s (manual %s)",
-                         host, ip, dns_srv[srv]);
-                return 0;
+    } else {
+        snprintf(g_upd_dns_detail, sizeof(g_upd_dns_detail),
+                 "resolver create 0x%08x", rid);
+        boot_log("update dns resolver create failed 0x%08x, manual DNS",
+                 rid);
+    }
+    /* 2) Manual DNS: configured servers first, then gateway, then
+          public resolvers. Skipped only if resolver already gave
+          an answer AND it is not a GitHub host (fallbacks below
+          still cover GitHub candidate retry). */
+    if (n == 0) {
+        const char *servers[8];
+        int ns = 0;
+        servers[ns++] = dns1; servers[ns++] = dns2; servers[ns++] = gw;
+        servers[ns++] = "1.1.1.1"; servers[ns++] = "8.8.8.8";
+        servers[ns++] = "9.9.9.9";
+        char tried[8][16]; int ntried = 0;
+        for (int i = 0; i < ns && n == 0; i++) {
+            const char *srv = servers[i];
+            if (!srv[0] || !strcmp(srv, "0.0.0.0")) continue;
+            int dup = 0;
+            for (int j = 0; j < ntried; j++)
+                if (!strcmp(tried[j], srv)) dup = 1;
+            if (dup) continue;
+            copy_str(tried[ntried++], 16, srv);
+            char why[96] = "";
+            n = manual_dns_query(host, srv, ips, max, n,
+                                 why, sizeof(why));
+            if (n == 0 && why[0]) {
+                int cur = (int)strlen(g_upd_dns_detail);
+                snprintf(g_upd_dns_detail + cur,
+                         sizeof(g_upd_dns_detail) - cur,
+                         "%s%s", cur ? "; " : "", why);
             }
-            off += rdlen;
         }
     }
-    return -13;
+    /* 3) Hardcoded GitHub IPs as extra candidates (SNI/Host/cert
+          hostname stay the real host in https_fetch_mbed). */
+    n = github_fallback_ips(host, ips, max, n);
+    if (n == 0 && !g_upd_dns_detail[0])
+        snprintf(g_upd_dns_detail, sizeof(g_upd_dns_detail),
+                 "no DNS answer, state=%d ip=%s", state,
+                 local_ip[0] ? local_ip : "-");
+    return n;
 }
 static void upd_stage(const char *stage) {
     copy_str(g_upd_stage, sizeof(g_upd_stage), stage);
@@ -2962,79 +3197,121 @@ static int https_fetch_mbed(const char *url, const char *accept,
         snprintf(host, sizeof(host), "%.*s", hlen, p);
         if (colon) port = atoi(colon + 1);
         if (slash) copy_str(path, sizeof(path), slash);
-        char ip[48] = "";
+        char ips[12][48];
         upd_stage("DNS lookup");
-        int r = resolve_host(host, ip, sizeof(ip));
-        if (r < 0) {
-            boot_log("update mbed dns %s failed 0x%08x", host, r);
-            *err_out = r; return -1;
+        int nips = resolve_candidates(host, ips, 12);
+        if (nips <= 0) {
+            char stage[192];
+            snprintf(stage, sizeof(stage), "DNS lookup %s: %s", host,
+                     g_upd_dns_detail[0] ? g_upd_dns_detail : "no answer");
+            upd_stage(stage);
+            boot_log("update mbed dns %s failed: %s", host,
+                     g_upd_dns_detail);
+            *err_out = -13; return -1;
         }
-        upd_stage("TCP connect");
-        int sock = tcp_connect(ip, port, 10000);
-        if (sock < 0) { *err_out = g_net_last_err ? g_net_last_err : -14; return -1; }
-        boot_log("update tcp %s (%s:%d) connected", host, ip, port);
-        set_timeouts(sock, 20000);
+        /* Try every candidate IP (DNS answer first, hardcoded
+           GitHub fallbacks after). SNI, Host header and cert
+           hostname verification always use the real hostname, so
+           fallback IPs cannot impersonate GitHub. */
         mbedtls_entropy_context entropy;
         mbedtls_ctr_drbg_context drbg;
         mbedtls_ssl_context ssl;
         mbedtls_ssl_config conf;
         mbedtls_x509_crt ca;
-        mbedtls_entropy_init(&entropy);
-        mbedtls_ctr_drbg_init(&drbg);
-        mbedtls_ssl_init(&ssl);
-        mbedtls_ssl_config_init(&conf);
-        mbedtls_x509_crt_init(&ca);
-        int rc = mbedtls_ctr_drbg_seed(&drbg, cc_entropy, NULL,
-                                       (const unsigned char *)"cc-upd", 6);
-        if (rc == 0)
-            rc = mbedtls_x509_crt_parse(&ca,
-                     (const unsigned char *)CC_CA_ROOTS,
-                     strlen(CC_CA_ROOTS) + 1);
-        if (rc == 0)
-            rc = mbedtls_ssl_config_defaults(&conf, MBEDTLS_SSL_IS_CLIENT,
-                     MBEDTLS_SSL_TRANSPORT_STREAM, MBEDTLS_SSL_PRESET_DEFAULT);
-        if (rc == 0) {
-            /* Cap at TLS 1.2: mbedTLS 3.6 defaults to TLS 1.3,
-               whose PSA crypto needs entropy/init the Vita port
-               lacks -- handshake dies with internal error before
-               GitHub (which happily speaks 1.2) can answer. This
-               was the masked failure behind Sony 0x80431075. */
-            mbedtls_ssl_conf_min_tls_version(&conf, MBEDTLS_SSL_VERSION_TLS1_2);
-            mbedtls_ssl_conf_max_tls_version(&conf, MBEDTLS_SSL_VERSION_TLS1_2);
-            mbedtls_ssl_conf_authmode(&conf, MBEDTLS_SSL_VERIFY_REQUIRED);
-            mbedtls_ssl_conf_ca_chain(&conf, &ca, NULL);
-            mbedtls_ssl_conf_rng(&conf, mbedtls_ctr_drbg_random, &drbg);
-            mbedtls_ssl_conf_read_timeout(&conf, 20000);
-            rc = mbedtls_ssl_setup(&ssl, &conf);
-        }
-        if (rc == 0) rc = mbedtls_ssl_set_hostname(&ssl, host);
-        if (rc != 0) upd_stage("TLS setup/CA parse");
-        if (rc == 0) {
-            upd_stage("TLS handshake");
-            mbedtls_ssl_set_bio(&ssl, &sock, cc_bio_send, cc_bio_recv, NULL);
-            long long hs_deadline = now_ms() + 25000;
-            while ((rc = mbedtls_ssl_handshake(&ssl)) != 0) {
-                if (rc != MBEDTLS_ERR_SSL_WANT_READ &&
-                    rc != MBEDTLS_ERR_SSL_WANT_WRITE) break;
-                if (now_ms() > hs_deadline) { rc = MBEDTLS_ERR_SSL_TIMEOUT; break; }
-                sceKernelDelayThread(10 * 1000);
+        int sock = -1, rc = -13;
+        char last_why[128] = "";
+        for (int cand = 0; cand < nips; cand++) {
+            const char *ip = ips[cand];
+            char stage[192];
+            snprintf(stage, sizeof(stage), "TCP connect %s (%s)",
+                     host, ip);
+            upd_stage(stage);
+            sock = tcp_connect(ip, port, 8000);
+            if (sock < 0) {
+                rc = g_net_last_err ? g_net_last_err : -14;
+                snprintf(last_why, sizeof(last_why),
+                         "TCP %s errno 0x%x", ip, rc);
+                boot_log("update tcp %s (%s:%d) failed errno 0x%x, "
+                         "next candidate", host, ip, port, rc);
+                continue;
             }
+            boot_log("update tcp %s (%s:%d) connected", host, ip, port);
+            set_timeouts(sock, 20000);
+            mbedtls_entropy_init(&entropy);
+            mbedtls_ctr_drbg_init(&drbg);
+            mbedtls_ssl_init(&ssl);
+            mbedtls_ssl_config_init(&conf);
+            mbedtls_x509_crt_init(&ca);
+            rc = mbedtls_ctr_drbg_seed(&drbg, cc_entropy, NULL,
+                                       (const unsigned char *)"cc-upd", 6);
             if (rc == 0)
-                boot_log("update tls %s ok %s %s", host,
-                         mbedtls_ssl_get_version(&ssl),
-                         mbedtls_ssl_get_ciphersuite(&ssl));
-        }
-        if (rc != 0) {
+                rc = mbedtls_x509_crt_parse(&ca,
+                         (const unsigned char *)CC_CA_ROOTS,
+                         strlen(CC_CA_ROOTS) + 1);
+            if (rc == 0)
+                rc = mbedtls_ssl_config_defaults(&conf,
+                         MBEDTLS_SSL_IS_CLIENT,
+                         MBEDTLS_SSL_TRANSPORT_STREAM,
+                         MBEDTLS_SSL_PRESET_DEFAULT);
+            if (rc == 0) {
+                /* Cap at TLS 1.2 (see v01.27: TLS 1.3/PSA dies
+                   on the Vita mbedTLS port). */
+                mbedtls_ssl_conf_min_tls_version(&conf,
+                    MBEDTLS_SSL_VERSION_TLS1_2);
+                mbedtls_ssl_conf_max_tls_version(&conf,
+                    MBEDTLS_SSL_VERSION_TLS1_2);
+                mbedtls_ssl_conf_authmode(&conf,
+                    MBEDTLS_SSL_VERIFY_REQUIRED);
+                mbedtls_ssl_conf_ca_chain(&conf, &ca, NULL);
+                mbedtls_ssl_conf_rng(&conf, mbedtls_ctr_drbg_random,
+                                     &drbg);
+                mbedtls_ssl_conf_read_timeout(&conf, 20000);
+                rc = mbedtls_ssl_setup(&ssl, &conf);
+            }
+            /* SNI + hostname verify = real host, never the IP. */
+            if (rc == 0) rc = mbedtls_ssl_set_hostname(&ssl, host);
+            if (rc != 0) upd_stage("TLS setup/CA parse");
+            if (rc == 0) {
+                snprintf(stage, sizeof(stage),
+                         "TLS handshake %s (%s)", host, ip);
+                upd_stage(stage);
+                mbedtls_ssl_set_bio(&ssl, &sock, cc_bio_send,
+                                    cc_bio_recv, NULL);
+                long long hs_deadline = now_ms() + 20000;
+                while ((rc = mbedtls_ssl_handshake(&ssl)) != 0) {
+                    if (rc != MBEDTLS_ERR_SSL_WANT_READ &&
+                        rc != MBEDTLS_ERR_SSL_WANT_WRITE) break;
+                    if (now_ms() > hs_deadline) {
+                        rc = MBEDTLS_ERR_SSL_TIMEOUT; break;
+                    }
+                    sceKernelDelayThread(10 * 1000);
+                }
+                if (rc == 0)
+                    boot_log("update tls %s via %s ok %s %s", host, ip,
+                             mbedtls_ssl_get_version(&ssl),
+                             mbedtls_ssl_get_ciphersuite(&ssl));
+            }
+            if (rc == 0) break; /* connected + authenticated */
             unsigned int flags = mbedtls_ssl_get_verify_result(&ssl);
             g_upd_verify = flags;
             if (flags) upd_stage("TLS cert verify");
-            boot_log("update mbed tls %s failed rc=-0x%04x verify=0x%x",
-                     host, -rc, flags);
-            *err_out = rc;
+            snprintf(last_why, sizeof(last_why),
+                     "TLS %s rc -0x%04x verify 0x%x", ip, -rc, flags);
+            boot_log("update mbed tls %s via %s failed rc=-0x%04x "
+                     "verify=0x%x, next candidate",
+                     host, ip, -rc, flags);
             mbedtls_x509_crt_free(&ca); mbedtls_ssl_free(&ssl);
             mbedtls_ssl_config_free(&conf); mbedtls_ctr_drbg_free(&drbg);
             mbedtls_entropy_free(&entropy);
-            sceNetSocketClose(sock);
+            sceNetSocketClose(sock); sock = -1;
+        }
+        if (rc != 0 || sock < 0) {
+            char stage[192];
+            snprintf(stage, sizeof(stage), "%s %s: %s",
+                     strstr(last_why, "TLS") ? "TLS handshake" :
+                     "TCP connect", host, last_why);
+            upd_stage(stage);
+            *err_out = rc;
             return -1;
         }
         char req[2304];
