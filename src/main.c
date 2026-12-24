@@ -1,6 +1,6 @@
 #define _GNU_SOURCE
 /*
- * Couch Commander for PS Vita — v01.41
+ * Couch Commander for PS Vita — v01.42
  * Network universal remote: Smart TVs + smart lights over Wi-Fi.
  * (Vita has no IR blaster; this is the no-blaster half of the Android app,
  *  reusing its design, icon, colors, device model and protocol logic.)
@@ -70,9 +70,9 @@
  * (param.sfo APP_VER, "01.19" form). Numeric components are what
  * the update checker compares against the GitHub release tag, so
  * v01.20 / v1.20 / v02.00 all read as newer than 01.19. */
-#define CC_VERSION_STR "01.41"
+#define CC_VERSION_STR "01.42"
 #define CC_VERSION_MAJOR 1
-#define CC_VERSION_MINOR 41
+#define CC_VERSION_MINOR 42
 #define CC_USER_AGENT "CouchCommander-Vita/" CC_VERSION_STR
 /* GitHub repo the update checker polls (releases?per_page=2, so
  * the panel can show the latest AND previous release notes).
@@ -969,6 +969,20 @@ static void set_status(const char *fmt, ...) {
     va_end(ap);
     g_status_ttl = 60 * 4;
 }
+/* Signature-only ADB probes (home power sweep / wake) must stay
+   silent: Justin kept getting a random "Fire TV unreachable (ADB)
+   ... stage 3" toast on the home screen for a TV that was simply
+   off/asleep. Probe failures land in boot.log + Power diagnostics
+   (No reply) only; the ADB error toast shows only when he actually
+   opens the Fire/Android TV pad (full connect, not sig-only). */
+static int g_adb_sig_only = 0; /* probe: never send pubkey/prompt */
+static void adb_status(const char *fmt, ...) {
+    if (g_adb_sig_only) return;
+    va_list ap; va_start(ap, fmt);
+    vsnprintf(g_status, sizeof(g_status), fmt, ap);
+    va_end(ap);
+    g_status_ttl = 60 * 4;
+}
 static void save_config(void); /* fwd */
 
 static void session_close(void) {
@@ -1506,7 +1520,6 @@ static int adb_socket_alive(void) {
     }
     return 1;
 }
-static int g_adb_sig_only = 0; /* probe: never send pubkey/prompt */
 static int adb_connect_once(int idx, int attempt) {
     Device *d = &g_devs[idx];
     if (g_adb_dev == idx && g_adb_sock >= 0) {
@@ -1514,19 +1527,19 @@ static int adb_connect_once(int idx, int attempt) {
         adb_close();
     } else adb_close();
     if (adb_key_ensure(1) < 0) {
-        set_status("ADB key unavailable - see boot.log");
+        adb_status("ADB key unavailable - see boot.log");
         return -1;
     }
     boot_log("adb connect %s (%s) %s:%d fingerprint=%s",
              d->name, PLATFORM_NAMES[d->platform], d->ip, ADB_PORT,
              g_adb_fingerprint);
-    set_status("Connecting to %s (ADB)...", d->name);
-    draw_screen();
-    int s = tcp_connect_once(d->ip, ADB_PORT, g_adb_sig_only ? 1500 : 3000); /* wrapper retries whole handshake */
+    adb_status("Connecting to %s (ADB)...", d->name);
+    if (!g_adb_sig_only) draw_screen();
+    int s = tcp_connect_once(d->ip, ADB_PORT, g_adb_sig_only ? 2200 : 3000); /* wrapper retries whole handshake */
     if (s < 0) {
         boot_log("adb tcp failed stage=%d err=0x%08x",
                  g_net_last_stage, g_net_last_err);
-        set_status("%s unreachable (ADB) - TV on? ADB debugging on? "
+        adb_status("%s unreachable (ADB) - TV on? ADB debugging on? "
                    "stage %d err 0x%08x", d->name,
                    g_net_last_stage, g_net_last_err);
         return -1;
@@ -1540,7 +1553,7 @@ static int adb_connect_once(int idx, int attempt) {
                  "errno=0x%08x", attempt, g_net_last_stage,
                  g_net_last_err);
         adb_close();
-        set_status("ADB handshake failed sending CNXN "
+        adb_status("ADB handshake failed sending CNXN "
                    "(stage %d err 0x%08x)", g_net_last_stage,
                    g_net_last_err);
         return -1;
@@ -1560,7 +1573,7 @@ static int adb_connect_once(int idx, int attempt) {
         if (r == -2) {
             boot_log("adb handshake cancelled by user");
             adb_close();
-            set_status("ADB pairing cancelled");
+            adb_status("ADB pairing cancelled");
             return -1;
         }
         if (r < 0) {
@@ -1568,7 +1581,7 @@ static int adb_connect_once(int idx, int attempt) {
                      "pubkey=%d errno=0x%08x", attempt, auth_rounds,
                      sent_pubkey, net_errno());
             adb_close();
-            set_status(sent_pubkey
+            adb_status(sent_pubkey
                 ? "No Allow on TV - wake it, tick Always allow, retry"
                 : "%s ADB handshake timed out - TV awake?", d->name);
             return -1;
@@ -1589,7 +1602,7 @@ static int adb_connect_once(int idx, int attempt) {
                 sceNetEpollControl(g_adb_epoll, SCE_NET_EPOLL_CTL_ADD,
                                    g_adb_sock, &ev);
             }
-            set_status(sent_pubkey ? "Paired with %s" :
+            adb_status(sent_pubkey ? "Paired with %s" :
                        "Connected to %s", d->name);
             return 0;
         }
@@ -1602,7 +1615,7 @@ static int adb_connect_once(int idx, int attempt) {
                 free(payload);
                 boot_log("adb AUTH rounds exceeded");
                 adb_close();
-                set_status("ADB auth looping - revoke USB debugging "
+                adb_status("ADB auth looping - revoke USB debugging "
                            "authorizations on TV, then retry");
                 return -1;
             }
@@ -1615,12 +1628,12 @@ static int adb_connect_once(int idx, int attempt) {
                 if (slen < 0) {
                     boot_log("adb sign token failed");
                     adb_close();
-                    set_status("ADB signing failed - see boot.log");
+                    adb_status("ADB signing failed - see boot.log");
                     return -1;
                 }
                 if (adb_send_packet(ADB_CMD_AUTH, 2, 0, sig, slen) < 0) {
                     adb_close();
-                    set_status("ADB signature send failed");
+                    adb_status("ADB signature send failed");
                     return -1;
                 }
                 sent_sig = 1;
@@ -1630,7 +1643,7 @@ static int adb_connect_once(int idx, int attempt) {
                 free(payload);
                 boot_log("adb sig-only probe: signature not accepted, aborting (no prompt)");
                 adb_close();
-                set_status("%s not authorized for ADB probe", d->name);
+                adb_status("%s not authorized for ADB probe", d->name);
                 return -1;
             } else if (!sent_pubkey) {
                 /* Second token: signature not recognized -> public
@@ -1639,7 +1652,7 @@ static int adb_connect_once(int idx, int attempt) {
                 unsigned char pub[524];
                 if (adb_pubkey_binary(pub, sizeof(pub)) != 524) {
                     adb_close();
-                    set_status("ADB public key build failed");
+                    adb_status("ADB public key build failed");
                     return -1;
                 }
                 char b64[720];
@@ -1649,7 +1662,7 @@ static int adb_connect_once(int idx, int attempt) {
                                     "%s couchcommander@vita", b64) + 1;
                 if (adb_send_packet(ADB_CMD_AUTH, 3, 0, body, blen) < 0) {
                     adb_close();
-                    set_status("ADB public key send failed");
+                    adb_status("ADB public key send failed");
                     return -1;
                 }
                 sent_pubkey = 1;
@@ -1657,7 +1670,7 @@ static int adb_connect_once(int idx, int attempt) {
                 path = "public key + Allow prompt";
                 boot_log("adb public key sent - waiting for Allow "
                          "on TV (fingerprint %s)", g_adb_fingerprint);
-                set_status("On TV: tick Always allow, then Allow");
+                adb_status("On TV: tick Always allow, then Allow");
                 draw_screen();
             } else {
                 /* Post-prompt re-challenge: sign again. */
@@ -1668,7 +1681,7 @@ static int adb_connect_once(int idx, int attempt) {
                 if (slen < 0 ||
                     adb_send_packet(ADB_CMD_AUTH, 2, 0, sig, slen) < 0) {
                     adb_close();
-                    set_status("ADB re-sign after prompt failed");
+                    adb_status("ADB re-sign after prompt failed");
                     return -1;
                 }
                 sent_sig = 1;
@@ -1683,7 +1696,122 @@ static int adb_connect_once(int idx, int attempt) {
     boot_log("adb handshake deadline exceeded rounds=%d pubkey=%d",
              auth_rounds, sent_pubkey);
     adb_close();
-    set_status("ADB pairing timed out - wake TV, Allow, retry");
+    adb_status("ADB pairing timed out - wake TV, Allow, retry");
+    return -1;
+}
+
+/* FireOS ADB self-heal (v01.42). Hardware: home probe kept timing
+   out "stage 3 err 0" against the saved IP. Fire TVs move under
+   DHCP and adbd drops the first SYN after sleep, so a saved-IP
+   timeout is not proof the TV is gone. Scan the /24 for open :5555
+   (parallel, ~0.6s), then identity-verify each candidate with a
+   signature-only connect: only the TV that already trusts our key
+   completes AUTH, and sig-only can never pop an Allow prompt on a
+   stranger's TV. On a verified hit at a new IP, update + save it.
+   If exactly one candidate is open but unverified (never paired),
+   adopt its IP so the caller's full connect can pair there.
+   Returns 1 = connected (socket live), 0 = IP adopted, retry full
+   connect, -1 = nothing found. Probe calls throttled to 60s/device
+   so the 30s home sweep cannot scan-storm; pad opens force it. */
+static long long g_adb_rediscover_ms[MAX_DEVICES];
+static int adb_rediscover(int idx, int force) {
+    Device *d = &g_devs[idx];
+    if (!g_local_ip[0] || !g_net_ready) return -1;
+    long long now = now_ms();
+    if (!force && g_adb_rediscover_ms[idx] &&
+        now - g_adb_rediscover_ms[idx] < 60000) return -1;
+    g_adb_rediscover_ms[idx] = now;
+    char prefix[48]; copy_str(prefix, sizeof(prefix), g_local_ip);
+    char *dot = strrchr(prefix, '.'); if (!dot) return -1; *dot = 0;
+    char cand[8][48]; int ncand = 0;
+    boot_log("adb rediscover %s old_ip=%s scan %s.0/24:5555",
+             d->name, d->ip, prefix);
+    for (int base = 1; base <= 254 && ncand < 8; base += 64) {
+        int socks[64]; char ips[64][48]; int ns = 0;
+        int eid = sceNetEpollCreate("cc-adb-scan", 0);
+        for (int i = 0; i < 64 && base + i <= 254; i++) {
+            snprintf(ips[ns], sizeof(ips[ns]), "%s.%d", prefix, base + i);
+            if (!strcmp(ips[ns], g_local_ip)) continue;
+            int sk = sceNetSocket("cc-adb-scan", SCE_NET_AF_INET,
+                                  SCE_NET_SOCK_STREAM, SCE_NET_IPPROTO_TCP);
+            if (sk < 0) continue;
+            int one = 1;
+            sceNetSetsockopt(sk, SCE_NET_SOL_SOCKET, SCE_NET_SO_NBIO,
+                             &one, sizeof(one));
+            SceNetSockaddrIn a; fill_addr(&a, ips[ns], ADB_PORT);
+            sceNetConnect(sk, (SceNetSockaddr *)&a, sizeof(a));
+            if (eid >= 0) {
+                SceNetEpollEvent ev; memset(&ev, 0, sizeof(ev));
+                ev.events = SCE_NET_EPOLLOUT | SCE_NET_EPOLLERR |
+                            SCE_NET_EPOLLHUP;
+                ev.data.fd = sk;
+                sceNetEpollControl(eid, SCE_NET_EPOLL_CTL_ADD, sk, &ev);
+            }
+            socks[ns++] = sk;
+        }
+        int done[64] = {0};
+        long long deadline = now_ms() + 600;
+        while (now_ms() < deadline && eid >= 0) {
+            SceNetEpollEvent evs[64];
+            int n = sceNetEpollWait(eid, evs, 64, 100);
+            for (int i = 0; i < n; i++) {
+                for (int j = 0; j < ns; j++) {
+                    if (done[j] || evs[i].data.fd != socks[j]) continue;
+                    done[j] = 1;
+                    int err = 1; unsigned int el = sizeof(err);
+                    sceNetGetsockopt(socks[j], SCE_NET_SOL_SOCKET,
+                                     SCE_NET_SO_ERROR, &err, &el);
+                    if ((evs[i].events & SCE_NET_EPOLLOUT) &&
+                        !(evs[i].events & (SCE_NET_EPOLLERR |
+                                           SCE_NET_EPOLLHUP)) &&
+                        err == 0 && ncand < 8) {
+                        copy_str(cand[ncand], 48, ips[j]); ncand++;
+                        boot_log("adb rediscover candidate %s:5555 open",
+                                 ips[j]);
+                    }
+                }
+            }
+        }
+        for (int i = 0; i < ns; i++) sceNetSocketClose(socks[i]);
+        if (eid >= 0) sceNetEpollDestroy(eid);
+    }
+    if (!ncand) {
+        boot_log("adb rediscover: no :5555 open (TV off/deep sleep or "
+                 "ADB debugging off)");
+        return -1;
+    }
+    char old_ip[48]; copy_str(old_ip, sizeof(old_ip), d->ip);
+    int was_sig = g_adb_sig_only;
+    g_adb_sig_only = 1;
+    for (int i = 0; i < ncand; i++) {
+        copy_str(d->ip, sizeof(d->ip), cand[i]);
+        if (adb_connect_once(idx, 1) == 0) {
+            g_adb_sig_only = was_sig;
+            if (strcmp(old_ip, cand[i])) {
+                boot_log("adb rediscover: %s IP %s -> %s (key verified)",
+                         d->name, old_ip, cand[i]);
+                save_config();
+                if (!was_sig)
+                    set_status("%s found at %s - reconnected",
+                               d->name, cand[i]);
+            } else
+                boot_log("adb rediscover: %s answered at saved IP %s "
+                         "on retry (first SYN dropped)", d->name, cand[i]);
+            return 1;
+        }
+    }
+    g_adb_sig_only = was_sig;
+    if (ncand == 1 && strcmp(old_ip, cand[0])) {
+        copy_str(d->ip, sizeof(d->ip), cand[0]);
+        save_config();
+        boot_log("adb rediscover: adopting sole candidate %s -> %s "
+                 "(unverified, pairing may be needed)",
+                 old_ip, cand[0]);
+        return 0;
+    }
+    copy_str(d->ip, sizeof(d->ip), old_ip);
+    boot_log("adb rediscover: %d candidates, none verified our key",
+             ncand);
     return -1;
 }
 /* Robust connect: up to 3 handshake attempts with backoff.
@@ -1697,7 +1825,12 @@ static int adb_connect_once(int idx, int attempt) {
 static int adb_connect(int idx) {
     if (g_adb_dev == idx && g_adb_sock >= 0 && adb_socket_alive())
         return 0;
-    if (g_adb_sig_only) return adb_connect_once(idx, 1);
+    if (g_adb_sig_only) {
+        if (adb_connect_once(idx, 1) == 0) return 0;
+        /* Saved-IP timeout may be DHCP move / dropped first SYN:
+           self-heal before reporting No reply. */
+        return adb_rediscover(idx, 0) == 1 ? 0 : -1;
+    }
     for (int attempt = 1; attempt <= 3; attempt++) {
         if (adb_connect_once(idx, attempt) == 0) return 0;
         /* Pairing-cancel / auth-loop statuses are user-actionable
@@ -1712,7 +1845,7 @@ static int adb_connect(int idx) {
             return -1;
         if (attempt < 3) {
             boot_log("adb connect attempt %d failed - retrying", attempt);
-            set_status("Retrying ADB connection to %s (%d/3)...",
+            adb_status("Retrying ADB connection to %s (%d/3)...",
                        g_devs[idx].name, attempt + 1);
             draw_screen();
             sceKernelDelayThread(attempt * 450 * 1000);
@@ -1720,6 +1853,15 @@ static int adb_connect(int idx) {
     }
     boot_log("adb connect failed after 3 attempts last_status=%s",
              g_status);
+    /* Pad open is user intent: force rediscovery. Verified hit =
+       connected; adopted sole candidate = one full pairing attempt
+       at the new IP. */
+    int rd = adb_rediscover(idx, 1);
+    if (rd == 1) return 0;
+    if (rd == 0 && adb_connect_once(idx, 1) == 0) return 0;
+    if (rd >= 0)
+        adb_status("%s unreachable (ADB) at %s - TV on? ADB debugging on?",
+                   g_devs[idx].name, g_devs[idx].ip);
     return -1;
 }
 /* One shell command on the authenticated connection. Output (if
@@ -5401,8 +5543,9 @@ static void pwr_probe_adb(int idx) {
     g_adb_sig_only = 0;
     if (ok < 0) {
         char diag[112];
-        snprintf(diag, sizeof(diag), "ADB sig-only connect failed: %.60s",
-                 g_status);
+        snprintf(diag, sizeof(diag),
+                 "ADB sig-only connect failed (stage %d err 0x%08x)",
+                 g_net_last_stage, g_net_last_err);
         pwr_finish(idx, 0, 0, diag);
         return;
     }
@@ -8315,7 +8458,11 @@ static void draw_home(void) {
         text_at(cx + 88, cy + 62, p.sub, 0.95f, meta);
         /* power button with breathing glow when on / press flash */
         int px = cx + cw - 62, py = cy + 10, pr = 27;
-        unsigned int power_c = d->power_state == PWR_ON ? accent()
+        /* Power state colors are FIXED, never the accent: green on /
+           red off / amber no reply / grey checking. (On used to be
+           accent(), so with a blue accent an active Roku showed a
+           confusing blue power button.) */
+        unsigned int power_c = d->power_state == PWR_ON ? RGBA8(0x35,0xD6,0x5A,0xFF)
             : d->power_state == PWR_OFF ? p.red
             : d->power_state == PWR_NO_REPLY ? RGBA8(0xFF,0xB0,0x2E,0xFF)
             : RGBA8(0x8A,0x8F,0x98,0xFF);
@@ -8333,7 +8480,9 @@ static void draw_home(void) {
             /* D-pad focus ring: unmistakable even on green/red power */
             int pulse = g_animations ?
                 205 + (int)(50 * sinf((float)now_ms() / 260.0f)) : 255;
-            dcircle(px + 27, py + 27, pr + 9, color_alpha(accent(), pulse));
+            /* White ring: distinct from every state color and from
+               any accent (blue/green/red accents included). */
+            dcircle(px + 27, py + 27, pr + 9, color_alpha(RGBA8(255,255,255,255), pulse));
             dcircle(px + 27, py + 27, pr + 5, card_bg);
         }
         dcircle(px + 27, py + 27, pr, power_c);
@@ -9471,7 +9620,7 @@ static void draw_diag(void) {
         text_center(SCR_W / 2, 260, p.ink, 1.2f, "No devices yet");
     for (int i = 0; i < g_ndevs && y < SCR_H - 70; i++) {
         Device *d = &g_devs[i];
-        unsigned int c = d->power_state == PWR_ON ? accent()
+        unsigned int c = d->power_state == PWR_ON ? RGBA8(0x35,0xD6,0x5A,0xFF)
             : d->power_state == PWR_OFF ? p.red
             : d->power_state == PWR_NO_REPLY ? RGBA8(0xFF,0xB0,0x2E,0xFF)
             : p.sub;
