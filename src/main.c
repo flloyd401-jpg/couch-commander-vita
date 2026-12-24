@@ -1,6 +1,6 @@
 #define _GNU_SOURCE
 /*
- * Couch Commander for PS Vita — v01.40
+ * Couch Commander for PS Vita — v01.41
  * Network universal remote: Smart TVs + smart lights over Wi-Fi.
  * (Vita has no IR blaster; this is the no-blaster half of the Android app,
  *  reusing its design, icon, colors, device model and protocol logic.)
@@ -70,9 +70,9 @@
  * (param.sfo APP_VER, "01.19" form). Numeric components are what
  * the update checker compares against the GitHub release tag, so
  * v01.20 / v1.20 / v02.00 all read as newer than 01.19. */
-#define CC_VERSION_STR "01.40"
+#define CC_VERSION_STR "01.41"
 #define CC_VERSION_MAJOR 1
-#define CC_VERSION_MINOR 40
+#define CC_VERSION_MINOR 41
 #define CC_USER_AGENT "CouchCommander-Vita/" CC_VERSION_STR
 /* GitHub repo the update checker polls (releases?per_page=2, so
  * the panel can show the latest AND previous release notes).
@@ -4222,48 +4222,53 @@ static int update_install_worker(SceSize args, void *argp) {
     sceKernelExitProcess(0); /* helper installs + relaunches us */
     return sceKernelExitDeleteThread(0);
 }
-/* Post-update boot cleanup: if the helper left a result, report
- * it and delete the helper bubble (not running now, so the
- * promoter allows it). Runs on a thread so boot stays fast. */
-static int update_cleanup_worker(SceSize args, void *argp) {
-    (void)args; (void)argp;
-    sceKernelDelayThread(3000 * 1000);
-    int sz = 0;
-    unsigned char *res = read_file_alloc(DATA_DIR "/update_result.txt",
-                                         &sz);
-    if (!res) return sceKernelExitDeleteThread(0);
-    char buf[256] = "";
-    if (sz > 0) {
-        int n = sz < (int)sizeof(buf) - 1 ? sz : (int)sizeof(buf) - 1;
-        memcpy(buf, res, n); buf[n] = 0;
-    }
-    free(res);
-    boot_log("post-update result: %s", buf);
-    int dr = promoter_run(2, HELPER_TITLEID);
-    boot_log("helper bubble delete rc=0x%08x", dr);
-    sceIoRemove(DATA_DIR "/update_result.txt");
-    sceIoRemove(DATA_DIR "/update_pending.txt");
-    buf[strcspn(buf, "\r\n")] = 0;
-    if (!strncmp(buf, "ok", 2))
-        set_status("Update installed - now on v%s", CC_VERSION_STR);
-    else
-        set_status("Helper update failed [%s] now v%s - VitaShell %s",
-                   buf, CC_VERSION_STR, UPDATE_VPK_PATH);
-    return sceKernelExitDeleteThread(0);
-}
+/* Post-update boot cleanup (v01.41 reopen fix). Hardware
+ * v01.39 -> v01.40 still closed on reopening. That transition's
+ * handoffs ran v01.39's old URI-launch code, but the reopened
+ * v01.40 main still ran a cleanup THREAD 3s after boot that
+ * loaded ScePaf + the promoter module into the live app and
+ * DeletePkg'd the helper bubble -- the only post-reopen code
+ * path that can take the whole process down with no crash
+ * dialog, and it raced the shell still tearing the helper down.
+ * Now: NO promoter/ScePaf on post-update boot at all. Read the
+ * result synchronously on the main thread, show it, skip this
+ * launch's auto-check (result OR pending file -- either proves
+ * we just updated), and leave the CC Updater bubble in place;
+ * the next Install-now worker promotes the fresh helper over
+ * it (promoter already runs there, proven on hardware). */
 static void update_cleanup_start(void) {
     SceIoStat st;
-    if (sceIoGetstat(DATA_DIR "/update_result.txt", &st) < 0) return;
-    /* Just updated (v01.40): skip this launch's 40s auto-check.
-       We already know the version is current, and on hardware
-       v01.39 the app closed right after that post-update
-       auto-check. Next normal launch auto-checks as usual. */
+    int has_result =
+        sceIoGetstat(DATA_DIR "/update_result.txt", &st) >= 0;
+    int has_pending =
+        sceIoGetstat(DATA_DIR "/update_pending.txt", &st) >= 0;
+    if (!has_result && !has_pending) return;
     g_upd_auto_done = 1;
-    boot_log("post-update boot: auto-check skipped this launch");
-    SceUID thid = sceKernelCreateThread(
-        "cc-upd-clean", update_cleanup_worker, 0x10000100,
-        256 * 1024, 0, SCE_KERNEL_CPU_MASK_USER_ALL, NULL);
-    if (thid >= 0) sceKernelStartThread(thid, 0, NULL);
+    boot_log("post-update boot: auto-check skipped this launch "
+             "(result=%d pending=%d)", has_result, has_pending);
+    if (has_result) {
+        int sz = 0;
+        unsigned char *res =
+            read_file_alloc(DATA_DIR "/update_result.txt", &sz);
+        char buf[256] = "";
+        if (res && sz > 0) {
+            int n = sz < (int)sizeof(buf) - 1 ? sz
+                                              : (int)sizeof(buf) - 1;
+            memcpy(buf, res, n); buf[n] = 0;
+        }
+        free(res);
+        boot_log("post-update result: %s", buf);
+        buf[strcspn(buf, "\r\n")] = 0;
+        if (!strncmp(buf, "ok", 2))
+            set_status("Update installed - now on v%s",
+                       CC_VERSION_STR);
+        else if (buf[0])
+            set_status("Helper update failed [%s] now v%s - "
+                       "VitaShell %s", buf, CC_VERSION_STR,
+                       UPDATE_VPK_PATH);
+    }
+    sceIoRemove(DATA_DIR "/update_result.txt");
+    sceIoRemove(DATA_DIR "/update_pending.txt");
 }
 static int update_start_thread(int downloading) {
     if (g_upd_busy || g_upd_result_ready) return -1;
@@ -10042,7 +10047,7 @@ int main(int argc, char *argv[]) {
     draw_screen();
     boot_log("first frame drawn, entering loop");
     if (g_ndevs > 0) g_focus = 200;
-    update_cleanup_start(); /* delete helper bubble post-update */
+    update_cleanup_start(); /* post-update result, no promoter */
     g_launch_ms = now_ms(); /* auto update-check counts from here */
     if (g_auto_update)
         boot_log("update auto-check scheduled in %ds (repo %s)",
