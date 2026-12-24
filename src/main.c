@@ -1,6 +1,6 @@
 #define _GNU_SOURCE
 /*
- * Couch Commander for PS Vita — v01.35
+ * Couch Commander for PS Vita — v01.36
  * Network universal remote: Smart TVs + smart lights over Wi-Fi.
  * (Vita has no IR blaster; this is the no-blaster half of the Android app,
  *  reusing its design, icon, colors, device model and protocol logic.)
@@ -55,6 +55,7 @@
 #include <mbedtls/ctr_drbg.h>
 #include <mbedtls/x509_crt.h>
 #include <psp2/promoterutil.h>
+#include <psp2/appmgr.h>
 #include <zlib.h>
 #include "ca_roots.h"
 
@@ -69,9 +70,9 @@
  * (param.sfo APP_VER, "01.19" form). Numeric components are what
  * the update checker compares against the GitHub release tag, so
  * v01.20 / v1.20 / v02.00 all read as newer than 01.19. */
-#define CC_VERSION_STR "01.35"
+#define CC_VERSION_STR "01.36"
 #define CC_VERSION_MAJOR 1
-#define CC_VERSION_MINOR 35
+#define CC_VERSION_MINOR 36
 #define CC_USER_AGENT "CouchCommander-Vita/" CC_VERSION_STR
 /* GitHub repo the update checker polls (releases?per_page=2, so
  * the panel can show the latest AND previous release notes).
@@ -4143,24 +4144,21 @@ static int promoter_run(int op, const char *arg) {
         SCE_SYSMODULE_INTERNAL_PROMOTER_UTIL);
     return r;
 }
+/* Helper-title self-update (v01.36). Hardware v01.34 -> v01.35
+ * still failed promote 0x80101114 even with generated head.bin,
+ * PromotePkgWithRif and delete-old-content retries: the promoter
+ * flatly refuses to install over the RUNNING title (VitaShell
+ * has the same limit installing itself). Proven pattern
+ * (PSVitaAlive PSVAUPDT1, NFSU2 updater): install a tiny helper
+ * bubble (CCMDUPD01, bundled as app0:updater.vpk), launch it,
+ * EXIT, helper promotes update.vpk over CCMD00001 while it is
+ * not running, relaunches Couch Commander; on that boot we read
+ * update_result.txt and delete the helper bubble. */
+#define HELPER_TITLEID "CCMDUPD01"
+static void save_config_now(void); /* defined with config below */
 static int update_install_worker(SceSize args, void *argp) {
     (void)args; (void)argp;
-    /* v01.32 -> v01.34 hardware: extract OK, promote failed
-       0x80101114. That is the known "installing over the running
-       title" promoter refusal (same error installing VitaShell
-       from VitaShell itself), aggravated by a verbatim-copied
-       head.bin. Sequence now:
-         1. stash head.bin template, extract, generate head.bin
-            (content ID + digests), PromotePkg
-         2. on failure re-extract + regenerate, PromotePkgWithRif
-         3. on failure delete old content (DeletePkg; if that is
-            refused too, rename ux0:app/CCMD00001 to a backup in
-            DATA_DIR and remove patch/addcont), re-extract,
-            regenerate, PromotePkgWithRif then PromotePkg
-         4. if everything fails and the backup exists with no app
-            dir, rename the backup back so the bubble survives. */
-    const char *pkg = "ux0:ptmp/pkg";
-    boot_log("update install start from %s", UPDATE_VPK_PATH);
+    boot_log("update install (helper) start from %s", UPDATE_VPK_PATH);
     int tr = copy_file_simple("app0:sce_sys/package/head.bin",
                               HEAD_TEMPLATE_PATH);
     if (tr < 0)
@@ -4168,73 +4166,86 @@ static int update_install_worker(SceSize args, void *argp) {
             "ux0:app/CCMD00001/sce_sys/package/head.bin",
             HEAD_TEMPLATE_PATH);
     boot_log("update install head template stash 0x%08x", tr);
+    const char *pkg = "ux0:ptmp/helper";
     int r = -1;
-    for (int attempt = 0; attempt < 4 && r < 0; attempt++) {
-        if (attempt == 2) {
-            upd_stage("delete old content");
-            int dr = promoter_run(2, "CCMD00001");
-            boot_log("update install DeletePkg rc=0x%08x", dr);
-            if (dr < 0) {
-                /* Promoter would not delete the running title;
-                   move its content aside ourselves (reversible). */
-                remove_tree(DATA_DIR "/app_backup");
-                int mr = sceIoRename("ux0:app/CCMD00001",
-                                     DATA_DIR "/app_backup");
-                boot_log("update install app dir backup rename "
-                         "0x%08x", mr);
-                if (mr < 0) {
-                    int rr = remove_tree("ux0:app/CCMD00001");
-                    boot_log("update install app dir remove 0x%08x", rr);
-                }
-                remove_tree("ux0:patch/CCMD00001");
-                remove_tree("ux0:addcont/CCMD00001");
-            }
-        }
-        upd_stage("extract VPK");
-        r = vpk_extract(UPDATE_VPK_PATH, pkg);
+    for (int attempt = 0; attempt < 2 && r < 0; attempt++) {
+        upd_stage("extract helper");
+        r = vpk_extract("app0:updater.vpk", pkg);
         if (r < 0 && attempt == 0) {
-            boot_log("update install extract to %s failed 0x%08x, "
-                     "retrying in data dir", pkg, r);
-            pkg = DATA_DIR "/update_pkg";
-            r = vpk_extract(UPDATE_VPK_PATH, pkg);
-            boot_log("update install extract fallback rc=0x%08x", r);
+            boot_log("helper extract to %s failed 0x%08x, data dir",
+                     pkg, r);
+            pkg = DATA_DIR "/helper_pkg";
+            r = vpk_extract("app0:updater.vpk", pkg);
         }
         if (r < 0) break;
         upd_stage("package head.bin");
         r = make_head_bin(pkg);
         if (r < 0) break;
-        upd_stage("promote package");
-        r = promoter_run(attempt == 0 ? 0 : 1, pkg);
-        boot_log("update install attempt %d promote rc=0x%08x",
-                 attempt, r);
-        if (r < 0 && attempt == 3) {
-            /* Last try was WithRif after content delete; one plain
-               PromotePkg on a fresh extract before giving up. */
-            upd_stage("extract VPK");
-            if (vpk_extract(UPDATE_VPK_PATH, pkg) == 0 &&
-                make_head_bin(pkg) == 0) {
-                upd_stage("promote package");
-                r = promoter_run(0, pkg);
-                boot_log("update install final PromotePkg rc=0x%08x", r);
-            }
-        }
+        upd_stage("install helper");
+        r = promoter_run(attempt == 0 ? 1 : 0, pkg);
+        boot_log("helper promote attempt %d rc=0x%08x", attempt, r);
     }
     if (r < 0) {
-        SceIoStat st;
-        if (sceIoGetstat("ux0:app/CCMD00001", &st) < 0 &&
-            sceIoGetstat(DATA_DIR "/app_backup", &st) >= 0) {
-            int mr = sceIoRename(DATA_DIR "/app_backup",
-                                 "ux0:app/CCMD00001");
-            boot_log("update install app dir restore rename 0x%08x", mr);
-        }
         g_upd_err = r;
-        boot_log("update install failed err=%d (staged VPK kept)", r);
+        boot_log("helper install failed err=0x%08x (staged VPK kept)", r);
         update_finish(UPD_RES_INSTALL_ERROR);
-    } else {
-        boot_log("update install complete - relaunch to run new version");
-        update_finish(UPD_RES_INSTALLED);
+        return sceKernelExitDeleteThread(0);
     }
+    /* Mark pending + clear any old result so next boot knows the
+       helper ran (and can delete its bubble). */
+    sceIoRemove(DATA_DIR "/update_result.txt");
+    SceUID fd = sceIoOpen(DATA_DIR "/update_pending.txt",
+                          SCE_O_WRONLY | SCE_O_CREAT | SCE_O_TRUNC, 0666);
+    if (fd >= 0) { sceIoWrite(fd, "1\n", 2); sceIoClose(fd); }
+    upd_stage("launch helper");
+    save_config_now();
+    int lr = sceAppMgrLaunchAppByUri(
+        0x20000, "psgm:play?titleid=" HELPER_TITLEID);
+    boot_log("helper launch rc=0x%08x - exiting for install", lr);
+    if (lr < 0) {
+        g_upd_err = lr;
+        update_finish(UPD_RES_INSTALL_ERROR);
+        return sceKernelExitDeleteThread(0);
+    }
+    sceKernelDelayThread(500 * 1000);
+    sceKernelExitProcess(0); /* helper installs + relaunches us */
     return sceKernelExitDeleteThread(0);
+}
+/* Post-update boot cleanup: if the helper left a result, report
+ * it and delete the helper bubble (not running now, so the
+ * promoter allows it). Runs on a thread so boot stays fast. */
+static int update_cleanup_worker(SceSize args, void *argp) {
+    (void)args; (void)argp;
+    sceKernelDelayThread(3000 * 1000);
+    int sz = 0;
+    unsigned char *res = read_file_alloc(DATA_DIR "/update_result.txt",
+                                         &sz);
+    if (!res) return sceKernelExitDeleteThread(0);
+    char buf[256] = "";
+    if (sz > 0) {
+        int n = sz < (int)sizeof(buf) - 1 ? sz : (int)sizeof(buf) - 1;
+        memcpy(buf, res, n); buf[n] = 0;
+    }
+    free(res);
+    boot_log("post-update result: %s", buf);
+    int dr = promoter_run(2, HELPER_TITLEID);
+    boot_log("helper bubble delete rc=0x%08x", dr);
+    sceIoRemove(DATA_DIR "/update_result.txt");
+    sceIoRemove(DATA_DIR "/update_pending.txt");
+    if (!strncmp(buf, "ok", 2))
+        set_status("Update installed - now on v%s", CC_VERSION_STR);
+    else
+        set_status("Auto-install failed (%s) - install %s in VitaShell",
+                   buf, UPDATE_VPK_PATH);
+    return sceKernelExitDeleteThread(0);
+}
+static void update_cleanup_start(void) {
+    SceIoStat st;
+    if (sceIoGetstat(DATA_DIR "/update_result.txt", &st) < 0) return;
+    SceUID thid = sceKernelCreateThread(
+        "cc-upd-clean", update_cleanup_worker, 0x10000100,
+        256 * 1024, 0, SCE_KERNEL_CPU_MASK_USER_ALL, NULL);
+    if (thid >= 0) sceKernelStartThread(thid, 0, NULL);
 }
 static int update_start_thread(int downloading) {
     if (g_upd_busy || g_upd_result_ready) return -1;
@@ -10013,6 +10024,7 @@ int main(int argc, char *argv[]) {
     draw_screen();
     boot_log("first frame drawn, entering loop");
     if (g_ndevs > 0) g_focus = 200;
+    update_cleanup_start(); /* delete helper bubble post-update */
     g_launch_ms = now_ms(); /* auto update-check counts from here */
     if (g_auto_update)
         boot_log("update auto-check scheduled in %ds (repo %s)",

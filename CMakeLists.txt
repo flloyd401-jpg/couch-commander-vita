@@ -13,7 +13,7 @@ include("${VITASDK}/share/vita.cmake" REQUIRED)
 
 set(VITA_APP_NAME "Couch Commander")
 set(VITA_TITLEID "CCMD00001")
-set(VITA_VERSION "01.35")
+set(VITA_VERSION "01.36")
 
 set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -Wall -Os -ffunction-sections -fdata-sections")
 # Release would append -O3 AFTER -Os, bloating .text past a page boundary
@@ -53,6 +53,36 @@ target_link_libraries(${PROJECT_NAME}
 # ENOENT 0x80010002 creating ux0:ptmp on hardware (v01.31).
 vita_create_self(${PROJECT_NAME}.self ${PROJECT_NAME} UNSAFE)
 
+# Updater helper (CCMDUPD01): promoter refuses install over the
+# running title (0x80101114), so Install now installs+launches
+# this helper, exits, and the helper promotes the update and
+# relaunches Couch Commander (PSVitaAlive/NFSU2 pattern).
+add_executable(updater src/updater.c)
+target_link_libraries(updater
+  vita2d
+  SceDisplay_stub
+  SceGxm_stub
+  SceSysmodule_stub
+  SceAppMgr_stub
+  SceCommonDialog_stub
+  ScePgf_stub
+  ScePromoterUtil_stub
+  mbedcrypto
+  z
+  m
+)
+vita_create_self(updater.self updater UNSAFE)
+vita_create_vpk(updater.vpk CCMDUPD01 updater.self
+  VERSION ${VITA_VERSION}
+  NAME "CC Updater"
+  FILE sce_sys/icon0.png sce_sys/icon0.png
+)
+
+# vita.cmake accumulates pack/mksfo flags in cache vars across
+# calls; reset so helper flags/title don't leak into main VPK.
+set(VITA_PACK_VPK_FLAGS "" CACHE STRING "" FORCE)
+set(VITA_MKSFOEX_FLAGS "" CACHE STRING "" FORCE)
+set(resources "")
 vita_create_vpk(${PROJECT_NAME}.vpk ${VITA_TITLEID} ${PROJECT_NAME}.self
   VERSION ${VITA_VERSION}
   NAME ${VITA_APP_NAME}
@@ -61,4 +91,6 @@ vita_create_vpk(${PROJECT_NAME}.vpk ${VITA_TITLEID} ${PROJECT_NAME}.self
   FILE sce_sys/livearea/contents/template.xml sce_sys/livearea/contents/template.xml
   FILE sce_sys/livearea/contents/bg.png sce_sys/livearea/contents/bg.png
   FILE sce_sys/livearea/contents/startup.png sce_sys/livearea/contents/startup.png
+  FILE ${CMAKE_BINARY_DIR}/updater.vpk updater.vpk
 )
+add_dependencies(${PROJECT_NAME}.vpk-vpk updater.vpk-vpk)
