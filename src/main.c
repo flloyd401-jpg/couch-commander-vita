@@ -2538,6 +2538,7 @@ static int g_upd_url_return = UPD_DLG_OPTIONS; /* mode View URL came from */
 static int g_upd_saved_focus = 0;
 static long long g_launch_ms = 0;   /* set in main before the loop */
 static int g_upd_auto_done = 0;     /* auto-check fired (or manual did) */
+static int g_upd_uptodate_shown = 0; /* up-to-date dialog: once per launch */
 /* Scrollable notes view (v01.19): latest notes, then previous
    release notes underneath, pre-wrapped to display lines on the
    main thread when the panel opens (update_notes_build, defined
@@ -4152,10 +4153,17 @@ static void update_pump(void) {
             update_dialog_open(UPD_DLG_OPTIONS);
             break;
         case UPD_RES_UPTODATE:
-            /* Manual: show latest + previous notes (v01.19).
-               Auto-check with no update stays completely quiet. */
-            if (g_upd_manual)
+            /* Show "You're up to date" once per launch only
+               (v01.32): first manual check opens the notes panel;
+               repeat checks (manual or auto) never reopen it --
+               just a status line. Auto-check stays quiet and
+               fires at most once per launch (g_upd_auto_done). */
+            if (g_upd_manual && !g_upd_uptodate_shown) {
+                g_upd_uptodate_shown = 1;
                 update_dialog_open(UPD_DLG_UPTODATE);
+            } else if (g_upd_manual) {
+                set_status("You're up to date: v%s", CC_VERSION_STR);
+            }
             break;
         case UPD_RES_ERROR:
             if (g_upd_manual) {
@@ -6888,10 +6896,23 @@ static void sanitize_field(char *s) {
     for (char *p = s; *p; p++)
         if (*p == '\t' || *p == '\n' || *p == '\r') *p = ' ';
 }
+/* Debounced config save (v01.32): accent/theme presses used to
+   truncate + rewrite config.txt synchronously in the input
+   handler (mkdir + many small writes on SD) before the next
+   frame could draw, so cycling accent colors lagged/froze.
+   save_config() now only marks dirty; the main loop flushes
+   once, 600ms after the last change, as a single buffered
+   write. Rapid presses coalesce into one write. */
+static volatile int g_config_dirty = 0;
+static volatile long long g_config_due_ms = 0;
 static void save_config(void) {
-    sceIoMkdir(DATA_DIR, 0777);
-    SceUID fd = sceIoOpen(CONFIG_PATH, SCE_O_WRONLY | SCE_O_CREAT | SCE_O_TRUNC, 0666);
-    if (fd < 0) return;
+    g_config_dirty = 1;
+    g_config_due_ms = now_ms() + 600;
+}
+static void save_config_now(void) {
+    g_config_dirty = 0;
+    static char out[65536];
+    int len = 0;
     char line[1024];
     /* Trailing auto_update + last_update_check fields (v01.18):
        older builds ignore them, older configs default ON/never. */
@@ -6899,12 +6920,16 @@ static void save_config(void) {
                      "settings\t%d\t%d\t%d\t%d\t%d\t%d\t%lld\n",
                      g_theme, g_accent, g_animations, g_theme_speed,
                      g_lr_mode, g_auto_update, g_last_update_check);
-    sceIoWrite(fd, line, n);
+    if (n > 0 && len + n < (int)sizeof(out)) {
+        memcpy(out + len, line, n); len += n;
+    }
     if (g_govee_key[0]) {
         sanitize_field(g_govee_key);
         n = snprintf(line, sizeof(line), "govee_key\t%s\n", g_govee_key);
         if (n > (int)sizeof(line)) n = sizeof(line);
-        if (n > 0) sceIoWrite(fd, line, n);
+        if (n > 0 && len + n < (int)sizeof(out)) {
+            memcpy(out + len, line, n); len += n;
+        }
     }
     for (int i = 0; i < g_ndevs; i++) {
         Device *d = &g_devs[i];
@@ -6917,9 +6942,25 @@ static void save_config(void) {
             PLATFORM_KEYS[d->platform], d->name, d->ip, d->room, d->extra,
             d->token, d->mac, d->assumed_on, d->brightness, d->r, d->g, d->b);
         if (n > (int)sizeof(line)) n = sizeof(line);
-        if (n > 0) sceIoWrite(fd, line, n);
+        if (n > 0 && len + n < (int)sizeof(out)) {
+            memcpy(out + len, line, n); len += n;
+        }
     }
+    SceUID fd = sceIoOpen(CONFIG_PATH, SCE_O_WRONLY | SCE_O_CREAT |
+                          SCE_O_TRUNC, 0666);
+    if (fd < 0) {
+        sceIoMkdir("ux0:data", 0777);
+        sceIoMkdir(DATA_DIR, 0777);
+        fd = sceIoOpen(CONFIG_PATH, SCE_O_WRONLY | SCE_O_CREAT |
+                       SCE_O_TRUNC, 0666);
+        if (fd < 0) return;
+    }
+    if (len > 0) sceIoWrite(fd, out, len);
     sceIoClose(fd);
+}
+static void config_pump(void) {
+    if (g_config_dirty && now_ms() >= g_config_due_ms)
+        save_config_now();
 }
 static int platform_from_key(const char *k) {
     for (int i = 0; i < PL_COUNT; i++)
@@ -9636,7 +9677,7 @@ static void handle_input(Input *in) {
                 : "Auto-check off - manual check still works");
         }
         else if (activate == 11) { g_screen = SCR_DIAG; g_focus = 0; }
-        else if (activate == 6) sceKernelExitProcess(0);
+        else if (activate == 6) { save_config_now(); sceKernelExitProcess(0); }
         break;
     case SCR_DIAG:
         if (back) { g_screen = SCR_SETTINGS; g_focus = 11; }
@@ -9803,6 +9844,7 @@ int main(int argc, char *argv[]) {
         theme_anim_pump();
         brightness_pump();
         update_pump(); /* nonblocking: polls worker result flag */
+        config_pump(); /* debounced config write, off input path */
         if (g_status_ttl > 0) g_status_ttl--;
         draw_screen();
         sceKernelDelayThread(1000); /* ~vsync via swap; tiny yield */
